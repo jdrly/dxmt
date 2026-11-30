@@ -36,6 +36,8 @@
 //   path page handed out again while a commit that reads them waits on an event: one `reuse` line of
 //   each kind; after the commit completed, none; and one handed out after its encoder and before its
 //   commit: found at the commit;
+// - a clean refill: a Set*Bytes refill mid-encoder takes a block a ring just handed out again and
+//   binds it: nothing;
 // - not early across split-off buffers: a resident buffer the chunk's first command buffer put into
 //   the chunk's set, bound as left to the device's set in its second, leaves the device's set while
 //   both wait: nothing;
@@ -583,6 +585,34 @@ main() {
             "reuse before the commit: want one AUDIT line:\n%s", text.c_str());
       section = g_audit_section(2000, 120);
       CHECK(field(section, "reuse") == 1, "reuse before the commit: AUDIT %s", section.c_str());
+    }
+
+    // --- a clean refill: a Set*Bytes that doesn't fit its arena gets a new one mid-encoder, from a
+    // block a ring hands out again (its last chunk retired), and binds it: nothing to report
+    {
+      text = captureErr([&] {
+        seq++;
+        Mtl4Encoding encoding(
+            queue, seq,
+            [](uint64_t size) {
+              id<MTLBuffer> buffer = newBuffer(size);
+              g_arenas.push_back(buffer);
+              obj_handle_t handle = H(buffer);
+              residencyAuditReused("ring", &handle, 1); // as RingBumpState rewinding a retired block
+              return Mtl4Encoding::Bytes{WMT::Buffer{handle}, 0, false};
+            },
+            seq
+        );
+        auto info = passInfo(resident_target);
+        auto encoder = encoding.renderCommandEncoder(info, WMT_MTL4_NO_ATTACHMENT_RESIDENCY);
+        std::vector<uint8_t> big(300 * 1024, 1); // past the first arena's 256 KB: a refill
+        encoder.setFragmentBytes(big.data(), big.size(), 1);
+        encoder.endEncoding();
+        encoding.commitOpen();
+        finish(queue, seq);
+      });
+      CHECK(countLines(text, "AUDIT:") == 0, "clean refill: AUDIT lines:\n%s", text.c_str());
+      g_audit_section(2000, 120);
     }
 
     // --- not early across split-off buffers: the chunk's first command buffer fills a resident buffer

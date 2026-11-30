@@ -241,6 +241,7 @@ public:
     if (seq != seq_) {
       seq_ = seq;
       encoders_.clear();
+      encoder_count_ = 0;
     }
     frame_ = frame;
     g_frame.store(frame, std::memory_order_relaxed);
@@ -251,7 +252,17 @@ public:
       noted_ += before - log_.count; // for refs=
     }
     log_.encoder = uint32_t(encoders_.size());
-    encoders_.push_back({g_clock.fetch_add(1, std::memory_order_relaxed) + 1, uint8_t(kind)});
+    encoders_.push_back({g_clock.fetch_add(1, std::memory_order_relaxed) + 1, uint8_t(kind), encoder_count_++});
+  }
+
+  void
+  epoch() override {
+    if (encoders_.empty())
+      return;
+    EncoderInfo info = encoders_.back();
+    info.clock = g_clock.fetch_add(1, std::memory_order_relaxed) + 1;
+    log_.encoder = uint32_t(encoders_.size());
+    encoders_.push_back(info);
   }
 
   void beforeCommit(
@@ -289,14 +300,16 @@ private:
     return m;
   }
 
+  // an encoder from its start, or from a bytes-arena refill on (epoch): a note's clock is its entry's
   struct EncoderInfo {
-    uint64_t clock; // the event clock when it began
+    uint64_t clock; // the event clock when it began, or when its arena was refilled
     uint8_t kind;
+    uint32_t index; // the encoder's number in the chunk
   };
 
   EncoderInfo
   encoderInfo(uint32_t index) const {
-    return index < encoders_.size() ? encoders_[index] : EncoderInfo{0, 0};
+    return index < encoders_.size() ? encoders_[index] : EncoderInfo{0, 0, 0};
   }
 
   obj_handle_t device_set_;
@@ -306,7 +319,8 @@ private:
   WMTMtl4AuditLog log_{};
   // encode thread: chunk seq_'s encoders so far
   uint64_t seq_ = 0, frame_ = 0;
-  std::vector<EncoderInfo> encoders_;
+  std::vector<EncoderInfo> encoders_; // indexed by WMTMtl4AuditRecord::encoder
+  uint32_t encoder_count_ = 0;
   struct Found {
     Violation violation;
     uint32_t index; // into records_
@@ -365,7 +379,7 @@ ResidencyAudit::beforeCommit(
       e.usage = record.usage;
       e.ref = record.ref;
       e.kind = record.kind;
-      e.encoder = record.encoder;
+      e.encoder = info.index;
       e.encoder_kind = info.kind;
       e.buffer = uint16_t(buffer);
       e.claimed = record.flags & WMT_MTL4_AUDIT_CLAIMED;
@@ -402,7 +416,7 @@ ResidencyAudit::beforeCommit(
         std::format(
             "{}: {}{}; {} encoder {} of chunk {}, command buffer {}, frame {}", what,
             allocationText(record.root, f.entry, record, record.flags & WMT_MTL4_AUDIT_CLAIMED, frame_), when,
-            encoderName(info.kind), record.encoder, seq, buffer, frame_
+            encoderName(info.kind), info.index, seq, buffer, frame_
         )
     );
   }
