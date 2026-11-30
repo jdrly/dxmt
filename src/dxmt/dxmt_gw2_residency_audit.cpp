@@ -45,7 +45,8 @@ struct Entry {
   uint8_t ref = 0, kind = 0, encoder_kind = 0;
   uint16_t buffer = 0;
   bool claimed = false;       // that commit left it to another set (the device's)
-  uint64_t claimed_value = 0; // the last commit that left it to the device's set (0: none)
+  uint64_t claimed_value = 0;    // the last commit that left it to the device's set (0: none)
+  obj_handle_t claimed_event = 0; // that commit's queue event
   bool early_logged = false;  // its removal was reported early; its free isn't again
 };
 
@@ -182,10 +183,10 @@ SectionRegistrar s_audit("AUDIT", &auditSection);
 // The text of an early violation if commit `value` (of e.event) hasn't completed, else empty. Under
 // the registry's lock, so the queue's audit can't let the event go meanwhile (~ResidencyAudit).
 std::string
-pendingText(const char *what, obj_handle_t handle, const Entry &e, uint64_t value) {
-  if (!value || !e.event)
+pendingText(const char *what, obj_handle_t handle, const Entry &e, uint64_t value, obj_handle_t event) {
+  if (!value || !event)
     return {};
-  uint64_t reached = WMT::SharedEvent{e.event}.signaledValue();
+  uint64_t reached = WMT::SharedEvent{event}.signaledValue();
   if (reached >= value)
     return {};
   WMTMtl4AuditRecord record{};
@@ -215,11 +216,16 @@ public:
       return;
     auto &r = registry();
     std::lock_guard lock(r.mutex);
-    for (auto &[handle, e] : r.entries)
+    for (auto &[handle, e] : r.entries) {
       if (e.event == event_) {
         e.event = 0;
         e.value = 0;
       }
+      if (e.claimed_event == event_) {
+        e.claimed_event = 0;
+        e.claimed_value = 0;
+      }
+    }
   }
 
   WMTMtl4AuditLog *
@@ -271,9 +277,12 @@ private:
     auto *records = records_.data();
     std::stable_sort(records, records + n, [](auto &a, auto &b) { return a.root < b.root; });
     uint32_t m = 0;
-    for (uint32_t i = 0; i < n; i++)
+    for (uint32_t i = 0; i < n; i++) {
       if (!m || records[m - 1].root != records[i].root)
         records[m++] = records[i];
+      else if (!(records[i].flags & WMT_MTL4_AUDIT_CLAIMED)) // a later note put it into the chunk's set
+        records[m - 1].flags &= ~WMT_MTL4_AUDIT_CLAIMED;
+    }
     return m;
   }
 
@@ -322,6 +331,8 @@ ResidencyAudit::beforeCommit(
       if (it != r.entries.end() && it->second.release_clock > encoderInfo(records[i].encoder).clock) {
         records[i].flags |= WMT_MTL4_AUDIT_SKIP;
         found_.push_back({Violation::Released, i, it->second});
+        if (found_.back().entry.first_frame == kNone) // its first use is this commit
+          found_.back().entry.first_frame = frame_;
       }
     }
   }
@@ -350,8 +361,10 @@ ResidencyAudit::beforeCommit(
       e.encoder_kind = info.kind;
       e.buffer = uint16_t(buffer);
       e.claimed = record.flags & WMT_MTL4_AUDIT_CLAIMED;
-      if (e.claimed)
+      if (e.claimed) {
         e.claimed_value = value;
+        e.claimed_event = event;
+      }
     }
     // a handle freed before this check can't be "freed after it was encoded" for a later command
     // buffer: its encoders begin after this commit
@@ -439,7 +452,7 @@ residencyAuditDeviceSetSlow(const obj_handle_t *handles, uint32_t count, bool ad
         e.in_device = false;
         // only a commit that left it to the device's set needs it there; the replay put it into the
         // chunk's set for the others
-        early[i] = pendingText("left the device's residency set", handles[i], e, e.claimed_value);
+        early[i] = pendingText("left the device's residency set", handles[i], e, e.claimed_value, e.claimed_event);
         e.early_logged = !early[i].empty();
       }
     }
@@ -465,7 +478,7 @@ residencyAuditFreedSlow(const obj_handle_t *handles, uint32_t count) {
       r.released.push_back(handles[i]);
       // any commit that used it needs it alive; once per allocation (its removal may have said so)
       if (!e.early_logged)
-        early[i] = pendingText("freed by DXMT", handles[i], e, e.value);
+        early[i] = pendingText("freed by DXMT", handles[i], e, e.value, e.event);
     }
   }
   for (auto &text : early)

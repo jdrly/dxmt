@@ -29,6 +29,8 @@
 // - allocator: a chunk that begins on the ring slot of one that hasn't retired, whose two command
 //   buffers wait on an event; then retire() of a chunk whose command buffer waits on an event, so its
 //   allocator is reset under a pending commit (last: Metal may then fault the queue);
+// - not early: the same remove for a buffer that a blit of that commit also put into the chunk's set
+//   logs nothing;
 // - the AUDIT section counts one of each;
 // - repeats: 40,000 notes of 10 resident textures in one command buffer, past the log's 32,768, and
 //   an attachment in no set in its last encoder: one line for it, nothing dropped.
@@ -459,6 +461,38 @@ main() {
                            "buffer") == 1 &&
               countLines(text, "AUDIT:") == 1,
           "early: want one AUDIT line, for the bound buffer:\n%s", text.c_str());
+
+    // --- not early: a resident buffer bound as left to the device's set and also filled by a blit (so the
+    // chunk's set holds it) leaves the device's set while its commit waits: nothing to report
+    id<MTLBuffer> both = newBuffer(16384);
+    deviceAdd(both);
+    id<MTLSharedEvent> both_gate = [g_device newSharedEvent];
+    text = captureErr([&] {
+      seq++;
+      Mtl4Encoding encoding(queue, seq, bytesAllocator(), seq);
+      encoding.encodeWaitForEvent(WMT::Event{H(both_gate)}, 1);
+      auto info = passInfo(resident_target);
+      auto encoder = encoding.renderCommandEncoder(info, WMT_MTL4_NO_ATTACHMENT_RESIDENCY);
+      auto bind = setFragmentBuffer(both, 3, WMT_CMD_RESIDENT);
+      encoder.encodeCommands((const wmtcmd_render_nop *)&bind);
+      encoder.endEncoding();
+      auto blit = encoding.blitCommandEncoder();
+      wmtcmd_blit_fillbuffer cmd{};
+      cmd.type = WMTBlitCommandFillBuffer;
+      cmd.next.set(nullptr);
+      cmd.buffer = H(both);
+      cmd.offset = 0;
+      cmd.length = 4096;
+      cmd.value = 5;
+      blit.encodeCommands((const wmtcmd_blit_nop *)&cmd);
+      blit.endEncoding();
+      encoding.commitOpen();
+      deviceRemove(both);
+      both_gate.signaledValue = 1;
+      finish(queue, seq);
+    });
+    CHECK(countLines(text, "AUDIT:") == 0, "not early: AUDIT lines for a buffer the chunk's set holds:\n%s",
+          text.c_str());
 
     section = g_audit_section(2000, 120);
     std::printf("planted: AUDIT %s\n", section.c_str());
