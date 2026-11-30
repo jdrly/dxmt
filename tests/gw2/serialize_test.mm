@@ -13,19 +13,23 @@
 // gw2 (#382): DXMT_MTL4_SERIALIZE on a real Metal 4 queue: Mtl4Queue and Mtl4Encoding as DXMT runs
 // them, the bridge's unix side through the real table. No Wine, no game. The shaders are MSL.
 //
-// A writer is one thread that spins for a few milliseconds and then writes a token; a reader is a
-// copy of that word that starts right after it. What it checks, with the queue's enableSerialize():
-// - in one command buffer (Mtl4Encoding): writer (compute), reader (blit) and a render pass. The
-//   reader's queue barrier holds it until the writer finished, so it copies the token, every round;
-//   METAL4's serialize field counts one barrier per encoder;
+// A writer is one thread that spins for a few milliseconds and then writes a token; a reader copies
+// that word in an encoder that starts right after it. What it checks, with the queue's
+// enableSerialize():
+// - in one command buffer (Mtl4Encoding): the writer (compute), then a reader of each encoder kind,
+//   each in an encoder of its own: a compute dispatch, a render pass whose fragments copy it, and a
+//   blit. Each reader's queue barrier holds it until the writer finished, so each copies the token,
+//   every round; METAL4's serialize field counts one barrier per encoder;
 // - across two command buffers of one chunk (Mtl4Queue only, so no encoder barrier orders them):
-//   the second waits for the first, so the reader copies the token every round and the second
-//   starts on the GPU after the first ended; METAL4 counts one wait per commit but the queue's first.
-// The same rounds without it run first and print how often the reader came too early: Metal 4 runs
-// such passes at once, which is what the switch takes away. They aren't checked.
+//   the second waits for the first, so the reader copies the token every round, and the second
+//   starts on the GPU after the first ended (both with GPU times); METAL4 counts one wait per commit
+//   but the queue's first.
+// The same rounds without it run first and print how often each reader came too early: Metal 4
+// runs such passes at once, which is what the switch takes away. They aren't checked.
 // Then the cost, as a RESULT line: chunks of 46 independent compute encoders (each 4,096 threads of
-// arithmetic) in two command buffers, as GW2's aerodrome frame has, alternately with the switch and
-// without; the GPU span of a chunk and its encoding time on the CPU, medians.
+// arithmetic into words of its own) in two command buffers, as GW2's aerodrome frame has,
+// alternately with the switch and without; the GPU span of a chunk and its encoding time on the
+// CPU, medians.
 
 #import <Metal/Metal.h>
 #include <algorithm>
@@ -92,6 +96,19 @@ kernel void writer(device uint *data [[buffer(0)]]) {
   data[3] = x;
   data[1] = data[4];
 }
+// a compute reader: the token into out[0]
+kernel void reader(device const uint *data [[buffer(0)]], device uint *out [[buffer(1)]]) {
+  out[0] = data[1];
+}
+// a full-screen triangle whose fragments copy the token into out[0] (a render reader)
+vertex float4 fullscreen(uint vid [[vertex_id]]) {
+  float2 p = float2((vid << 1) & 2, vid & 2);
+  return float4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+fragment float4 copy_token(device const uint *data [[buffer(0)]], device uint *out [[buffer(1)]]) {
+  out[0] = data[1];
+  return float4(0.0);
+}
 // the cost's pass: every thread does n[0] steps and writes its word
 kernel void work(device uint *out [[buffer(0)]], device const uint *n [[buffer(1)]],
                  uint tid [[thread_position_in_grid]]) {
@@ -106,7 +123,8 @@ constexpr uint32_t kRounds = 12;
 constexpr uint32_t kSpin = 4'000'000; // the writer's steps: milliseconds on an M1
 
 static id<MTLDevice> g_device;
-static id<MTLComputePipelineState> g_writer, g_work;
+static id<MTLComputePipelineState> g_writer, g_reader, g_work;
+static id<MTLRenderPipelineState> g_copy_token;
 
 static id<MTLBuffer>
 newBuffer(NSUInteger length) {
@@ -124,13 +142,15 @@ bytesAllocator() {
   };
 }
 
-// one dispatch of `pso` with `buffers` at 0.. (packets alive while the replay reads them)
+// one dispatch of `pso` with `buffers` at 0.. (packets alive while the replay reads them); `offset`:
+// the first buffer's
 struct Dispatch {
   wmtcmd_compute_setpso pso{};
   wmtcmd_compute_setbuffer buffers[2]{};
   wmtcmd_compute_dispatch dispatch{};
 
-  Dispatch(id<MTLComputePipelineState> pipeline, std::vector<id<MTLBuffer>> bound, WMTSize groups, WMTSize group) {
+  Dispatch(id<MTLComputePipelineState> pipeline, std::vector<id<MTLBuffer>> bound, WMTSize groups, WMTSize group,
+           uint64_t offset = 0) {
     pso.type = WMTComputeCommandSetPSO;
     pso.pso = H(pipeline);
     pso.threadgroup_size = group;
@@ -139,6 +159,7 @@ struct Dispatch {
       buffers[i].type = WMTComputeCommandSetBuffer;
       buffers[i].buffer = H(bound[i]);
       buffers[i].index = uint8_t(i);
+      buffers[i].offset = i ? 0 : offset;
       last->next.set(&buffers[i]);
       last = (wmtcmd_base *)&buffers[i];
     }
@@ -166,6 +187,35 @@ copyToken(id<MTLBuffer> data, id<MTLBuffer> out, uint32_t slot) {
   copy.copy_length = 4;
   return copy;
 }
+
+// the render reader's draw: its pipeline, data at fragment buffer 0 and out at 1, one triangle
+struct Draw {
+  wmtcmd_render_setpso pso{};
+  wmtcmd_render_setbuffer buffers[2]{};
+  wmtcmd_render_draw draw{};
+
+  Draw(id<MTLBuffer> data, id<MTLBuffer> out, uint32_t slot) {
+    pso.type = WMTRenderCommandSetPSO;
+    pso.pso = H(g_copy_token);
+    pso.next.set(&buffers[0]);
+    for (unsigned i = 0; i < 2; i++) {
+      buffers[i].type = WMTRenderCommandSetFragmentBuffer;
+      buffers[i].buffer = H(i ? out : data);
+      buffers[i].offset = i ? slot * 4 : 0;
+      buffers[i].index = uint8_t(i);
+      buffers[i].next.set(i ? (void *)&draw : (void *)&buffers[1]);
+    }
+    draw.type = WMTRenderCommandDraw;
+    draw.next.set(nullptr);
+    draw.primitive_type = WMTPrimitiveTypeTriangle;
+    draw.vertex_count = 3;
+    draw.instance_count = 1;
+  }
+  const wmtcmd_render_nop *
+  head() const {
+    return (const wmtcmd_render_nop *)&pso;
+  }
+};
 
 static void
 armWriter(id<MTLBuffer> data, uint32_t token) {
@@ -204,25 +254,34 @@ serialField(const std::string &section, long &barriers, long &waits) {
     waits = std::strtol(end + 7, nullptr, 10);
 }
 
-// writer, reader and a render pass in one command buffer, through Mtl4Encoding; how many rounds the
-// reader copied the token
-static uint32_t
+// the writer, then a compute, a render and a blit reader, each in an encoder of its own, in one
+// command buffer through Mtl4Encoding; how many rounds each reader copied the token
+struct Readers {
+  uint32_t compute = 0, render = 0, blit = 0;
+};
+
+static Readers
 oneBuffer(Mtl4Queue &queue, uint64_t &seq, id<MTLTexture> target) {
-  id<MTLBuffer> data = newBuffer(64), out = newBuffer(4 * kRounds);
-  std::memset(out.contents, 0, 4 * kRounds);
-  uint32_t ordered = 0;
+  enum { kCompute, kRender, kBlit, kKinds };
+  id<MTLBuffer> data = newBuffer(64), out = newBuffer(4 * kKinds * kRounds);
+  std::memset(out.contents, 0, 4 * kKinds * kRounds);
+  const uint32_t *seen = (const uint32_t *)out.contents;
+  Readers readers;
   for (uint32_t r = 0; r < kRounds; r++, seq++) {
     armWriter(data, r + 1);
     Dispatch writer(g_writer, {data}, {1, 1, 1}, {1, 1, 1});
-    auto copy = copyToken(data, out, r);
+    Dispatch compute_reader(g_reader, {data, out}, {1, 1, 1}, {1, 1, 1});
+    compute_reader.buffers[1].offset = (kCompute * kRounds + r) * 4;
+    Draw render_reader(data, out, kRender * kRounds + r);
+    auto copy = copyToken(data, out, kBlit * kRounds + r);
     {
       Mtl4Encoding encoding(queue, seq, bytesAllocator(), seq);
       auto compute = encoding.computeCommandEncoder(false);
       compute.encodeCommands(writer.head());
       compute.endEncoding();
-      auto blit = encoding.blitCommandEncoder();
-      blit.encodeBlitCommands((const wmtcmd_blit_nop *)&copy);
-      blit.endEncoding();
+      auto compute2 = encoding.computeCommandEncoder(false);
+      compute2.encodeCommands(compute_reader.head());
+      compute2.endEncoding();
       WMTRenderPassInfo info{};
       info.colors[0].texture = H(target);
       info.colors[0].load_action = WMTLoadActionClear;
@@ -231,14 +290,19 @@ oneBuffer(Mtl4Queue &queue, uint64_t &seq, id<MTLTexture> target) {
       info.render_target_width = uint32_t(target.width);
       info.render_target_height = uint32_t(target.height);
       auto render = encoding.renderCommandEncoder(info);
+      render.encodeCommands(render_reader.head());
       render.endEncoding();
+      auto blit = encoding.blitCommandEncoder();
+      blit.encodeBlitCommands((const wmtcmd_blit_nop *)&copy);
+      blit.endEncoding();
       encoding.commitOpen();
     }
     CHECK(finish(queue, seq), "one buffer, chunk %llu: a GPU error", (unsigned long long)seq);
-    if (((uint32_t *)out.contents)[r] == r + 1)
-      ordered++;
+    readers.compute += seen[kCompute * kRounds + r] == r + 1;
+    readers.render += seen[kRender * kRounds + r] == r + 1;
+    readers.blit += seen[kBlit * kRounds + r] == r + 1;
   }
-  return ordered;
+  return readers;
 }
 
 // writer in a chunk's first command buffer, reader in its second, straight on Mtl4Queue (no
@@ -273,6 +337,8 @@ twoBuffers(Mtl4Queue &queue, uint64_t &seq, uint32_t &overlapped) {
     }
     auto &commits = queue.wait(seq);
     CHECK(commits.size() == 2, "two buffers, chunk %llu: %zu commits", (unsigned long long)seq, commits.size());
+    CHECK(commits.size() == 2 && commits[0]->gpuStartNs() && commits[0]->gpuEndNs() && commits[1]->gpuStartNs(),
+          "two buffers, chunk %llu: no GPU times", (unsigned long long)seq);
     if (commits.size() == 2 && commits[1]->gpuStartNs() < commits[0]->gpuEndNs())
       overlapped++;
     bool ok = true;
@@ -294,7 +360,11 @@ struct Cost {
 static void
 costChunk(Mtl4Queue &queue, uint64_t seq, id<MTLBuffer> out, id<MTLBuffer> steps, Cost &cost) {
   constexpr unsigned kEncoders = 46, kSplit = 43;
-  Dispatch work(g_work, {out, steps}, {64, 1, 1}, {64, 1, 1});
+  std::vector<Dispatch> work;
+  work.reserve(kEncoders);
+  for (unsigned e = 0; e < kEncoders; e++) // each into 4,096 words of its own
+    work.emplace_back(g_work, std::vector<id<MTLBuffer>>{out, steps}, WMTSize{64, 1, 1}, WMTSize{64, 1, 1},
+                      uint64_t(e) * 4 * 4096);
   {
     Mtl4Encoding encoding(queue, seq, bytesAllocator(), seq);
     encoding.open();
@@ -303,7 +373,7 @@ costChunk(Mtl4Queue &queue, uint64_t seq, id<MTLBuffer> out, id<MTLBuffer> steps
       if (e == kSplit)
         encoding.commitOpen();
       auto encoder = encoding.computeCommandEncoder(false);
-      encoder.encodeCommands(work.head());
+      encoder.encodeCommands(work[e].head());
       encoder.endEncoding();
     }
     encoding.commitOpen();
@@ -352,9 +422,15 @@ main() {
     if (!lib)
       return 1;
     g_writer = [g_device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"writer"] error:&err];
+    g_reader = [g_device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"reader"] error:&err];
     g_work = [g_device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"work"] error:&err];
-    CHECK(g_writer && g_work, "compute pipelines: %s", err.description.UTF8String);
-    if (!g_writer || !g_work)
+    MTLRenderPipelineDescriptor *rd = [[MTLRenderPipelineDescriptor alloc] init];
+    rd.vertexFunction = [lib newFunctionWithName:@"fullscreen"];
+    rd.fragmentFunction = [lib newFunctionWithName:@"copy_token"];
+    rd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    g_copy_token = [g_device newRenderPipelineStateWithDescriptor:rd error:&err];
+    CHECK(g_writer && g_reader && g_work && g_copy_token, "pipelines: %s", err.description.UTF8String);
+    if (!g_writer || !g_reader || !g_work || !g_copy_token)
       return 1;
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
                                                                                   width:16
@@ -370,15 +446,15 @@ main() {
       CHECK(queue.valid() && !queue.serialize(), "the queue without the switch isn't valid, or serializes");
       uint64_t seq = 1;
       uint32_t overlapped = 0;
-      uint32_t one = oneBuffer(queue, seq, target);
+      Readers one = oneBuffer(queue, seq, target);
       uint32_t two = twoBuffers(queue, seq, overlapped);
       long barriers, waits;
       serialField(metal4Section(), barriers, waits);
       CHECK(barriers == -1, "METAL4 has a serialize field without the switch");
-      std::printf("RESULT without DXMT_MTL4_SERIALIZE: the reader saw the token in %u of %u rounds in one command "
-                  "buffer and %u of %u across two; the second started before the first ended in %u of %u (not "
-                  "checked)\n",
-                  one, kRounds, two, kRounds, overlapped, kRounds);
+      std::printf("RESULT without DXMT_MTL4_SERIALIZE: the readers saw the token in %u (compute), %u (render) and "
+                  "%u (blit) of %u rounds in one command buffer and %u of %u across two; the second started "
+                  "before the first ended in %u of %u (not checked)\n",
+                  one.compute, one.render, one.blit, kRounds, two, kRounds, overlapped, kRounds);
       queue.waitIdle();
     }
 
@@ -388,12 +464,16 @@ main() {
       CHECK(queue.valid() && queue.enableSerialize() && queue.serialize(), "enableSerialize failed");
       metal4Section(); // the window so far
       uint64_t seq = 1;
-      uint32_t one = oneBuffer(queue, seq, target);
-      CHECK(one == kRounds, "one buffer: the reader saw the token in %u of %u rounds", one, kRounds);
+      Readers one = oneBuffer(queue, seq, target);
+      CHECK(one.compute == kRounds, "one buffer: the compute reader saw the token in %u of %u rounds", one.compute,
+            kRounds);
+      CHECK(one.render == kRounds, "one buffer: the render reader saw the token in %u of %u rounds", one.render,
+            kRounds);
+      CHECK(one.blit == kRounds, "one buffer: the blit reader saw the token in %u of %u rounds", one.blit, kRounds);
       long barriers, waits;
       serialField(metal4Section(), barriers, waits);
-      CHECK(barriers == 3 * kRounds, "one buffer: %ld queue barriers, want %u (one per encoder)", barriers,
-            3 * kRounds);
+      CHECK(barriers == 4 * kRounds, "one buffer: %ld queue barriers, want %u (one per encoder)", barriers,
+            4 * kRounds);
       // one command buffer a chunk, so each waits for the one before, but the queue's first
       CHECK(waits == kRounds - 1, "one buffer: %ld commit waits, want %u", waits, kRounds - 1);
       uint32_t overlapped = 0;
@@ -404,9 +484,9 @@ main() {
       serialField(metal4Section(), barriers, waits);
       CHECK(barriers == 0, "two buffers: %ld queue barriers without Mtl4Encoding", barriers);
       CHECK(waits == 2 * kRounds, "two buffers: %ld commit waits, want %u", waits, 2 * kRounds);
-      std::printf("with DXMT_MTL4_SERIALIZE: the token in %u of %u rounds in one command buffer and %u of %u across "
-                  "two, the second never before the first ended\n",
-                  one, kRounds, two, kRounds);
+      std::printf("with DXMT_MTL4_SERIALIZE: the token in %u, %u and %u of %u rounds in one command buffer (compute, "
+                  "render, blit) and %u of %u across two, the second never before the first ended\n",
+                  one.compute, one.render, one.blit, kRounds, two, kRounds);
       queue.waitIdle();
     }
 
@@ -414,7 +494,7 @@ main() {
     {
       Mtl4Queue off(device, 4), on(device, 4);
       CHECK(off.valid() && on.valid() && on.enableSerialize(), "the cost's queues");
-      id<MTLBuffer> out = newBuffer(4 * 4096), steps = newBuffer(4);
+      id<MTLBuffer> out = newBuffer(46 * 4 * 4096), steps = newBuffer(4);
       *(uint32_t *)steps.contents = 2000;
       Cost cost_off, cost_on;
       for (uint64_t seq = 1; seq <= 40; seq++) {

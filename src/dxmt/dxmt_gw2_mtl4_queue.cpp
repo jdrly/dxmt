@@ -328,15 +328,16 @@ Mtl4Queue::commit(uint64_t seq) {
   s.extra_set = 0;
   // gw2 (#382): DXMT_MTL4_SERIALIZE=1: it starts after the command buffer committed before it ended
   // (every commit goes through here, one value apart), and it raises the event for the next one
-  const bool serial_wait = serialize() && commit->value > 1;
-  if (serial_wait)
+  const bool serial = serialize();
+  if (serial && commit->value > 1) {
     queue_.waitForEvent(serial_event_, commit->value - 1);
+    if (statsEnabled())
+      g_serial_waits.fetch_add(1, std::memory_order_relaxed);
+  }
   WMT::MTL4CommandBuffer cmdbuf = commit->cmdbuf;
   queue_.commit(&cmdbuf, 1, &commit->feedback, event_, commit->value);
-  if (serialize())
+  if (serial)
     queue_.signalEvent(serial_event_, commit->value);
-  if (serial_wait && statsEnabled())
-    g_serial_waits.fetch_add(1, std::memory_order_relaxed);
   committed_value_.store(commit->value, std::memory_order_release);
   if (statsEnabled())
     g_commits.fetch_add(1, std::memory_order_relaxed);

@@ -49,6 +49,8 @@ const char *mtl4PresentFencesState();
 // every Metal 4 encoder begins with a queue barrier from all stages to all stages, and every command
 // buffer waits for the one committed before it (gw2::Mtl4Queue::enableSerialize).
 bool mtl4Serialize();
+// gw2 (#382): a queue couldn't create the event; the startup line shows `failed`
+void mtl4SerializeFailed();
 
 // gw2 (#204): DXMT_MTL4_ALLOCATOR_POOL (on unless exactly "0"), read on each call: the command queue
 // reads it once, for its Metal 4 queue (gw2::Mtl4Queue's allocator_pool).

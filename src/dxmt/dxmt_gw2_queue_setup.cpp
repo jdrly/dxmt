@@ -125,11 +125,11 @@ CommandQueue::gw2AttachSubmission(WMT::Device device) {
       gw2::metal4Failed("creating the two events of DXMT_MTL4_PRESENT=mtl3");
     else if (!gw2::residencyAttachMtl4Queue(device, mtl4->queue()))
       gw2::metal4Failed("attaching the residency set to the Metal 4 queue");
-    else if (gw2::mtl4Serialize() && !mtl4->enableSerialize()) // gw2 (#382), before the first chunk
-      gw2::metal4Failed("creating the event of DXMT_MTL4_SERIALIZE=1");
     else {
       if (gw2::residencyAuditRequested()) // gw2 (#375): DXMT_MTL4_RESIDENCY_AUDIT, before the first chunk
         mtl4->setAudit(gw2::newResidencyAudit(gw2::residencySetHandle()));
+      // gw2 (#382): DXMT_MTL4_SERIALIZE, before the first chunk
+      const bool serialize_failed = gw2::mtl4Serialize() && !mtl4->enableSerialize();
       submission_ = std::make_unique<Metal4Submission>(std::move(mtl4), event); // gw2 (#78)
       metal4_ = true;
       // gw2 (#204): the allocator policy in effect
@@ -168,8 +168,13 @@ CommandQueue::gw2AttachSubmission(WMT::Device device) {
       if (gw2::mtl4PresentMetal3() && gw2::mtl4PresentFences())
         Logger::info("Metal 4: a present's fence waits and update go to the Metal 4 queue, in an encoder of their "
                      "own before the frame's commit (DXMT_MTL4_PRESENT_FENCES=1)");
-      // gw2 (#382): a diagnostic, off by default; unset, no line
-      if (gw2::mtl4Serialize())
+      // gw2 (#382): a diagnostic, off by default; unset, no line. Without its event the device stays on
+      // Metal 4, unserialized, and says so (that session can't answer the question)
+      if (serialize_failed) {
+        gw2::mtl4SerializeFailed();
+        Logger::err("Metal 4: DXMT_MTL4_SERIALIZE=1 couldn't create its event; this device's passes are NOT "
+                    "serialized");
+      } else if (gw2::mtl4Serialize())
         Logger::warn("Metal 4: every encoder begins with a queue barrier after all earlier work, and every command "
                      "buffer waits for the one committed before it (DXMT_MTL4_SERIALIZE=1, a diagnostic)");
     }
