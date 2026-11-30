@@ -22,7 +22,7 @@ sw::Switch<bool> kAudit{"DXMT_MTL4_RESIDENCY_AUDIT", false, sw::legacy::exactlyO
 
 constexpr uint64_t kNone = ~0ull;
 constexpr uint32_t kLines = 20;          // AUDIT: lines per process
-constexpr uint32_t kRecords = 32 * 1024; // notes per command buffer (1 MB); more count in dropped
+constexpr uint32_t kRecords = 32 * 1024; // notes per command buffer (1.25 MiB); more count in dropped
 
 enum class Violation : unsigned { NoSet, Removed, Released, Early, Reuse, Allocator, Count };
 constexpr const char *kViolationNames[] = {"noset", "removed", "released", "early", "reuse", "allocator"};
