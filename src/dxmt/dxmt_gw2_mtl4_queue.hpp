@@ -36,7 +36,8 @@
 //
 // The METAL4 section (2 s, with DXMT_STATS): commits= buffers=<per chunk, max> allocmb=<largest
 // allocator at reset> allocators=<alive now> allocheld=<their sizes at their last reset, MB>
-// slow=<chunks the finish thread waited for over 1 s> errors=.
+// slow=<chunks the finish thread waited for over 1 s> errors=. gw2 (#382), with DXMT_MTL4_SERIALIZE=1:
+// serialize=barriers:<queue barriers, one per encoder>,waits:<commits that waited for the one before>.
 
 #include "Metal4.hpp"
 #include "dxmt_gw2_shown_wait.hpp"
@@ -110,6 +111,9 @@ public:
 
 // part 3: a chunk's binding-state counters, into the METAL4 section (encode thread)
 void metal4EncodeCounters(const WMTMtl4BindingState &state);
+// gw2 (#382), DXMT_MTL4_SERIALIZE=1, encode thread: a chunk's queue barriers, one per encoder (METAL4
+// serialize barriers)
+void metal4SerialBarriers(uint64_t barriers);
 
 // gw2 (#271): DXMT_MTL4_SHOWN_WAIT=write is in effect on a queue: METAL4 gets its shown field
 void metal4ShownWaitInUse();
@@ -196,6 +200,15 @@ public:
   }
   // gw2 (#375): chunk `seq`'s open command buffer uses `set` (the layer's, for a Metal 4 present)
   void useResidencySet(uint64_t seq, WMT::ResidencySet set);
+
+  // gw2 (#382): DXMT_MTL4_SERIALIZE=1, before the first chunk: makes the event that orders commits.
+  // From then on every command buffer waits at the queue for the one committed before it (commit),
+  // and Mtl4Encoding begins every encoder with a queue barrier. False if Metal gave no event.
+  bool enableSerialize();
+  bool
+  serialize() const {
+    return serial_event_.handle != 0;
+  }
 
   // The residency set of chunk `seq`'s slot (WMTMtl4BindingState::residency_set)
   WMT::ResidencySet
@@ -294,6 +307,7 @@ private:
   WMT::Device device_;
   // gw2 (#227)
   WMT::Reference<WMT::SharedEvent> frame_event_, shown_event_;
+  WMT::Reference<WMT::SharedEvent> serial_event_; // gw2 (#382): reaches each commit's value on the GPU
   ShownRepair shown_repair_; // gw2 (#316): finish thread, then waitIdle
   bool metal3_present_ = false;
   uint64_t metal3_value_ = 0; // encode thread

@@ -54,12 +54,25 @@ sw::Switch<std::string> kMtl4ShownWait{"DXMT_MTL4_SHOWN_WAIT", "write", mtl4Show
 sw::Effective kMtl4ShownWaitLine{"DXMT_MTL4_SHOWN_WAIT", [] {
   if (kMtl4ShownWait() != "write")
     return std::string("next");
-  return std::string(mtl4ShownWaitWrite() && metal4Active() ? "write" : "unused");
+  if (!mtl4PresentMetal3() || !metal4Active())
+    return std::string("unused");
+  return std::string(mtl4ShownWaitWrite() ? "write" : "next"); // gw2 (#382): `next` under DXMT_MTL4_SERIALIZE=1
 }};
 // gw2 (#353): =1 only, off by default (ADR 0018). The startup line shows `unused` for 1 without
 // DXMT_MTL4_PRESENT=mtl3 on Metal 4
 sw::Switch<bool> kMtl4PresentFences{"DXMT_MTL4_PRESENT_FENCES", false, sw::legacy::exactlyOne};
 sw::Effective kMtl4PresentFencesLine{"DXMT_MTL4_PRESENT_FENCES", [] { return std::string(mtl4PresentFencesState()); }};
+// gw2 (#382): =1 only, off by default. The startup line shows `unused` for 1 off Metal 4, and
+// `failed` when a queue couldn't create its event
+sw::Switch<bool> kMtl4Serialize{"DXMT_MTL4_SERIALIZE", false, sw::legacy::exactlyOne};
+std::atomic<bool> g_serialize_failed{false};
+sw::Effective kMtl4SerializeLine{"DXMT_MTL4_SERIALIZE", [] {
+  if (!mtl4Serialize())
+    return std::string("0");
+  if (g_serialize_failed.load(std::memory_order_relaxed))
+    return std::string("failed");
+  return std::string(metal4Active() ? "1" : "unused");
+}};
 } // namespace
 
 bool
@@ -81,7 +94,8 @@ mtl4PresentMetal3() {
 
 bool
 mtl4ShownWaitWrite() {
-  static const bool on = kMtl4ShownWait() == "write" && mtl4PresentMetal3();
+  // gw2 (#382): DXMT_MTL4_SERIALIZE=1 orders the next frame after each Metal 3 present, as `next` does
+  static const bool on = kMtl4ShownWait() == "write" && mtl4PresentMetal3() && !mtl4Serialize();
   return on;
 }
 
@@ -96,6 +110,17 @@ mtl4PresentFencesState() {
   if (!mtl4PresentFences())
     return "0";
   return mtl4PresentMetal3() && metal4Active() ? "1" : "unused";
+}
+
+bool
+mtl4Serialize() {
+  static const bool on = kMtl4Serialize();
+  return on;
+}
+
+void
+mtl4SerializeFailed() {
+  g_serialize_failed.store(true, std::memory_order_relaxed);
 }
 
 bool

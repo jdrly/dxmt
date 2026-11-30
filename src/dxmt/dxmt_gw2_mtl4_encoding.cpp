@@ -92,6 +92,12 @@ Encoder
 Mtl4Encoding::withRefill(Encoder encoder) {
   encoder.refill = &Mtl4Encoding::refill;
   encoder.refill_context = this;
+  // gw2 (#382): DXMT_MTL4_SERIALIZE=1: nothing of the encoder starts before everything the queue ran
+  // before it finished, its writes visible to the device
+  if (queue_.serialize() && encoder.handle) {
+    encoder.barrier(WMTMtl4BarrierAfterQueue, WMTStageAll, WMTStageAll, WMTMtl4VisibilityDevice);
+    metal4SerialBarriers(1);
+  }
   return encoder;
 }
 

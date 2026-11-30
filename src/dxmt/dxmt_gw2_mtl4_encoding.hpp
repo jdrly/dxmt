@@ -15,6 +15,8 @@
 //   gw2 (#153): an arena in the device's residency set stays out of the chunk's
 //   (WMT_MTL4_BYTES_RESIDENT).
 // - The binding state's counters go to the METAL4 section when the chunk is done.
+// - gw2 (#382), DXMT_MTL4_SERIALIZE=1 (the queue's serialize()): every encoder begins with a queue
+//   barrier from all stages to all stages, with device visibility.
 
 #include "Metal4.hpp"
 #include "dxmt_gw2_mtl4_queue.hpp"
@@ -127,6 +129,7 @@ private:
   // a new bytes arena of at least `size` (the old one stays with the chunk until it retires)
   void newArena(uint64_t size);
   static void refill(void *context, WMTMtl4BindingState *state);
+  // a new encoder's refill hook; gw2 (#382), with the queue's serialize(): its queue barrier first
   template <typename Encoder> Encoder withRefill(Encoder encoder);
 
   Mtl4Queue &queue_;

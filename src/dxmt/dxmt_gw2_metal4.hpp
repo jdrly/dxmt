@@ -45,6 +45,14 @@ bool mtl4PresentFences();
 // For the startup line and the device-error line: "0", "1", or "unused" (on without mtl3 on Metal 4)
 const char *mtl4PresentFencesState();
 
+// gw2 (#382): DXMT_MTL4_SERIALIZE=1 (exactly), read once per process. A diagnostic, off by default:
+// every Metal 4 encoder begins with a queue barrier from all stages to all stages, and every command
+// buffer waits for the one committed before it (gw2::Mtl4Queue::enableSerialize). With
+// DXMT_MTL4_PRESENT=mtl3 it also turns DXMT_MTL4_SHOWN_WAIT=write into `next` (mtl4ShownWaitWrite).
+bool mtl4Serialize();
+// gw2 (#382): a queue couldn't create the event; the startup line shows `failed`
+void mtl4SerializeFailed();
+
 // gw2 (#204): DXMT_MTL4_ALLOCATOR_POOL (on unless exactly "0"), read on each call: the command queue
 // reads it once, for its Metal 4 queue (gw2::Mtl4Queue's allocator_pool).
 // On (the default), the queue's command allocators come from a pool; =0: one per chunk slot.
