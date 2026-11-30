@@ -328,6 +328,7 @@ struct replay {
   struct WMTMtl4BindingState *state;
   struct WMTMtl4AuditLog *audit; /* gw2 (#375): state->audit, or NULL */
   uint8_t ref;                   /* gw2 (#375): enum WMTMtl4AuditRef of what is named next */
+  obj_handle_t audit_bytes;      /* gw2 (#375): the bytes buffer last noted as left to another set */
   obj_handle_t recent[64];
 };
 
@@ -589,8 +590,10 @@ set_bytes(struct replay *r, unsigned stage, const void *bytes, uint64_t length, 
   r->ref = WMTMtl4AuditBytes; /* gw2 (#375) */
   if (!(state->flags & WMT_MTL4_BYTES_RESIDENT)) /* gw2 (#153) */
     resident_buffer(r, state->bytes_buffer);
-  else if (!residency_seen(r, state->bytes_buffer)) /* gw2 (#375): once per call */
+  else if (r->audit && r->audit_bytes != state->bytes_buffer) { /* gw2 (#375): once per arena and call */
+    r->audit_bytes = state->bytes_buffer;
     audit_claimed_buffer(r, state->bytes_buffer);
+  }
   if (index < WMT_MTL4_MAX_BUFFERS)
     state->buffer_base[stage][index] = 0; /* an offset at this index has no buffer to move in */
   set_address(state, stage, index, [buffer gpuAddress] + offset);
@@ -626,19 +629,22 @@ resident_attachments(struct WMTMtl4BindingState *state, const struct WMTRenderPa
   if (!state->residency_set)
     return;
   struct replay replay = {.state = state, .audit = state->audit.ptr}, *r = &replay;
-  /* gw2 (#375): with WMT_MTL4_NO_ATTACHMENT_RESIDENCY they are noted as left to another set */
-  void (*attachment)(struct replay *, obj_handle_t) =
-      (state->flags & WMT_MTL4_NO_ATTACHMENT_RESIDENCY) ? audit_claimed_texture : resident_texture;
-  for (unsigned i = 0; i < 8; i++) {
-    r->ref = WMTMtl4AuditColor;
-    attachment(r, info->colors[i].texture);
-    r->ref = WMTMtl4AuditResolve;
-    attachment(r, info->colors[i].resolve_texture);
+  /* gw2 (#375): with WMT_MTL4_NO_ATTACHMENT_RESIDENCY they are noted as left to another set, and
+     without the audit not walked, as before */
+  const bool claimed = state->flags & WMT_MTL4_NO_ATTACHMENT_RESIDENCY;
+  void (*attachment)(struct replay *, obj_handle_t) = claimed ? audit_claimed_texture : resident_texture;
+  if (!claimed || r->audit) {
+    for (unsigned i = 0; i < 8; i++) {
+      r->ref = WMTMtl4AuditColor;
+      attachment(r, info->colors[i].texture);
+      r->ref = WMTMtl4AuditResolve;
+      attachment(r, info->colors[i].resolve_texture);
+    }
+    r->ref = WMTMtl4AuditDepth;
+    attachment(r, info->depth.texture);
+    r->ref = WMTMtl4AuditStencil;
+    attachment(r, info->stencil.texture);
   }
-  r->ref = WMTMtl4AuditDepth;
-  attachment(r, info->depth.texture);
-  r->ref = WMTMtl4AuditStencil;
-  attachment(r, info->stencil.texture);
   r->ref = WMTMtl4AuditVisibility;
   resident_buffer(r, info->visibility_buffer);
 }

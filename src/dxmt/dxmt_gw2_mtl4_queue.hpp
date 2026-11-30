@@ -273,6 +273,7 @@ private:
     Mtl4Commit *open = nullptr;        // begun, not committed
     std::vector<Metal3Present> metal3; // gw2 (#227): committed Metal 3 presents, in order
     obj_handle_t extra_set = 0;        // gw2 (#375): a set the open command buffer uses directly
+    uint64_t seq = 0;                  // gw2 (#375), with the audit: the chunk that began on it last
   };
 
   Slot &

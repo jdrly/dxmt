@@ -40,9 +40,10 @@ I decided:
   no audit object and checks one null pointer per begin, commit and retire, and the hooks in
   `residency.cpp` and the two frees are one relaxed load each. `Metal4.hpp`'s `UseResource` now zeroes
   its packet flags, which the replay reads for `UseResource` since this change.
-- On, the check cost 0.6 to 1.7 ms per commit for about 2,400 allocations on the rented M1, across
-  runs of `residency_audit_test` (x86_64 and arm64), on the encode thread. That can change the timing
-  of a race, so a session with the audit that doesn't fault says less than one without it.
+- On, a command buffer that names about 2,400 allocations costs the encode thread 1.0 to 1.5 ms more
+  in the replays and 1.6 to 1.9 ms more at the commit on the rented M1 (`residency_audit_test`,
+  x86_64 and arm64). That can change the timing of a race, so a session with the audit that doesn't
+  fault says less than one without it.
 - `residency_audit_test` plants each kind and a clean frame on a real Metal 4 queue. It joins the Mac
   run's Metal 4 tests.
 - A rename that hands an allocation back alive (the rename queues, the `Map` fast path's pages) is no

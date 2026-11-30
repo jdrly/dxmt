@@ -26,13 +26,15 @@
 // - released: the same, freed by DXMT after it was encoded (the test keeps the Metal object alive:
 //   the audit sees DXMT's free, and a real release could fault the queue);
 // - early: a buffer that leaves the device's set while a commit that uses it waits on an event;
-// - allocator: retire() of a chunk whose command buffer waits on an event, so its allocator is
-//   reset under a pending commit (last: Metal may then fault the queue);
+// - allocator: a chunk that begins on the ring slot of one that hasn't retired, whose two command
+//   buffers wait on an event; then retire() of a chunk whose command buffer waits on an event, so its
+//   allocator is reset under a pending commit (last: Metal may then fault the queue);
 // - the AUDIT section counts one of each.
 // Then the cost, as a RESULT line: command buffers of 40 render encoders with 60 argument-buffer
 // textures each (out of 3,000 in the device's set) and two bound buffers, on a queue with the audit
-// and one without, alternating; the replays' and the commit's time per command buffer, and the
-// check's own time from the AUDIT section.
+// and one without (and without the audit's UseResource packets, as DXMT then encodes none),
+// alternating; the replays' and the commit's time per command buffer, and the check's own time
+// from the AUDIT section.
 
 #import <Metal/Metal.h>
 #include <algorithm>
@@ -247,7 +249,7 @@ struct Times {
 
 static Times
 costRun(Mtl4Queue &queue, uint64_t first_seq, unsigned chunks, const std::vector<id<MTLTexture>> &textures,
-        id<MTLTexture> target, id<MTLBuffer> bound) {
+        id<MTLTexture> target, id<MTLBuffer> bound, bool audit_packets) {
   constexpr unsigned kEncoders = 40, kPerEncoder = 60;
   std::vector<wmtcmd_render_useresource> uses(kEncoders * kPerEncoder);
   std::vector<wmtcmd_render_setbuffer> binds(kEncoders * 2);
@@ -264,7 +266,8 @@ costRun(Mtl4Queue &queue, uint64_t first_seq, unsigned chunks, const std::vector
       binds[e * 2] = setFragmentBuffer(bound, 0, WMT_CMD_RESIDENT);
       binds[e * 2 + 1] = setFragmentBuffer(bound, 1, WMT_CMD_RESIDENT);
       binds[e * 2].next.set(&binds[e * 2 + 1]);
-      binds[e * 2 + 1].next.set(&uses[e * kPerEncoder]);
+      // the UseResource packets exist only with the audit on (gw2::auditResident)
+      binds[e * 2 + 1].next.set(audit_packets ? &uses[e * kPerEncoder] : nullptr);
     }
     {
       Mtl4Encoding encoding(queue, seq, bytesAllocator(), 1000 + seq);
@@ -481,10 +484,10 @@ main() {
         for (unsigned round = 0; round < 8; round++) {
           for (unsigned half = 0; half < 2; half++) {
             if ((round + half) % 2 == 0) {
-              add(on, costRun(queue, seq + 1, 25, many, resident_target, resident_buffer));
+              add(on, costRun(queue, seq + 1, 25, many, resident_target, resident_buffer, true));
               seq += 25;
             } else {
-              add(off, costRun(plain, plain_seq + 1, 25, many, resident_target, resident_buffer));
+              add(off, costRun(plain, plain_seq + 1, 25, many, resident_target, resident_buffer, false));
               plain_seq += 25;
             }
           }
@@ -500,6 +503,46 @@ main() {
                 field(section, "refs") / 200, field(section, "unique") / 200, median(off.replay), median(on.replay),
                 median(off.commit), median(on.commit), fieldDouble(section, "us"), fieldDouble(section, "max"));
 
+    // --- ring slot: a chunk begins on the slot of one that hasn't retired, whose two command buffers
+    // (as the present split commits them) wait on an event
+    auto fill = [&](Mtl4Encoding &encoding, uint8_t value) {
+      auto blit = encoding.blitCommandEncoder();
+      wmtcmd_blit_fillbuffer cmd{};
+      cmd.type = WMTBlitCommandFillBuffer;
+      cmd.next.set(nullptr);
+      cmd.buffer = H(chunk_only);
+      cmd.offset = 0;
+      cmd.length = 4096;
+      cmd.value = value;
+      blit.encodeCommands((const wmtcmd_blit_nop *)&cmd);
+      blit.endEncoding();
+    };
+    id<MTLSharedEvent> slot_gate = [g_device newSharedEvent];
+    text = captureErr([&] {
+      uint64_t first = ++seq;
+      {
+        Mtl4Encoding encoding(queue, first, bytesAllocator(), first);
+        encoding.encodeWaitForEvent(WMT::Event{H(slot_gate)}, 1);
+        fill(encoding, 1);
+        encoding.commitOpen();
+        fill(encoding, 2);
+        encoding.commitOpen();
+      }
+      seq = first + 4; // the same slot of the ring of 4, while `first` hasn't retired
+      {
+        Mtl4Encoding encoding(queue, seq, bytesAllocator(), seq);
+        fill(encoding, 3);
+        encoding.commitOpen();
+      }
+      slot_gate.signaledValue = 1;
+      finish(queue, seq); // waits for the slot's three commits, then resets its allocator once
+    });
+    std::printf("ring slot: %s", text.c_str());
+    CHECK(countLines(text, "AUDIT: a chunk began on a ring slot whose chunk hadn't retired, with its command "
+                           "allocator") == 1 &&
+              countLines(text, "AUDIT:") == 1,
+          "ring slot: want one AUDIT line:\n%s", text.c_str());
+
     // --- allocator: retire() while the chunk's command buffer waits on an event
     id<MTLSharedEvent> hold = [g_device newSharedEvent];
     text = captureErr([&] {
@@ -507,16 +550,7 @@ main() {
       {
         Mtl4Encoding encoding(queue, seq, bytesAllocator(), seq);
         encoding.encodeWaitForEvent(WMT::Event{H(hold)}, 1);
-        auto blit = encoding.blitCommandEncoder();
-        wmtcmd_blit_fillbuffer fill{};
-        fill.type = WMTBlitCommandFillBuffer;
-        fill.next.set(nullptr);
-        fill.buffer = H(chunk_only);
-        fill.offset = 0;
-        fill.length = 4096;
-        fill.value = 9;
-        blit.encodeCommands((const wmtcmd_blit_nop *)&fill);
-        blit.endEncoding();
+        fill(encoding, 9);
         encoding.commitOpen();
       }
       queue.retire(seq); // without wait(): the allocator is reset under the pending commit
@@ -530,7 +564,7 @@ main() {
 
     section = g_audit_section(2000, 120);
     std::printf("allocator: AUDIT %s\n", section.c_str());
-    CHECK(field(section, "noset") == 0 && field(section, "allocator") == 1,
+    CHECK(field(section, "noset") == 0 && field(section, "allocator") == 2,
           "the allocator case: AUDIT %s", section.c_str());
   }
   std::printf("%s (%d failures)\n", failures ? "FAILED" : "passed", failures);

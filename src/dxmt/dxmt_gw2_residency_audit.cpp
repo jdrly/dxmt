@@ -30,6 +30,7 @@ constexpr const char *kViolationNames[] = {"noset", "removed", "released", "earl
 // What happened to one Metal handle. Under g_registry.mutex.
 struct Entry {
   uint64_t created_frame = kNone; // its first add to the device's set
+  uint64_t first_frame = kNone;   // the first commit that used it
   uint64_t add_frame = kNone, remove_frame = kNone;
   uint64_t remove_clock = 0;  // the event clock at its last remove from the device's set (0: none)
   uint64_t release_clock = 0; // at DXMT's free (0: not freed)
@@ -43,6 +44,7 @@ struct Entry {
   uint32_t format = 0, usage = 0, encoder = 0;
   uint8_t ref = 0, kind = 0, encoder_kind = 0;
   uint16_t buffer = 0;
+  bool claimed = false; // that commit left it to another set (the device's)
 };
 
 struct Registry {
@@ -138,15 +140,19 @@ line(Violation v, const std::string &text) {
     Logger::err(std::format("AUDIT: {}{}", text, n + 1 == kLines ? " (the 20th AUDIT line: later ones only count in the AUDIT section)" : ""));
 }
 
-// the allocation part of a line, from what the last commit that used it noted (or `record`)
+// the allocation part of a line: `record` (what a commit noted), `e` (its history before that
+// commit), `chunk_frame` (the frame whose chunk's set the replay added it to, unless claimed)
 std::string
-allocationText(obj_handle_t root, const Entry *e, const WMTMtl4AuditRecord &record, bool claimed) {
+allocationText(obj_handle_t root, const Entry &e, const WMTMtl4AuditRecord &record, bool claimed, uint64_t chunk_frame) {
+  std::string created = e.created_frame != kNone ? std::format("created in frame {}", e.created_frame)
+                        : e.first_frame != kNone ? std::format("created before frame {} (first used then)", e.first_frame)
+                                                 : std::string("created in frame -");
   return std::format(
-      "{} {:#x} ({}{}, {} bytes, format {}, usage {:#x}), created in frame {}, last added to the device's "
-      "set in frame {}, last removed from it in frame {}",
+      "{} {:#x} ({}{}, {} bytes, format {}, usage {:#x}), {}, last added to the device's set in frame {}, last "
+      "removed from it in frame {}{}",
       refName(record.ref), root, kindName(record.kind), claimed ? ", left to another set" : "", record.bytes,
-      record.format, record.usage, frameText(e ? e->created_frame : kNone), frameText(e ? e->add_frame : kNone),
-      frameText(e ? e->remove_frame : kNone)
+      record.format, record.usage, created, frameText(e.add_frame), frameText(e.remove_frame),
+      claimed ? std::string() : std::format(", added to the chunk's set in frame {}", chunk_frame)
   );
 }
 
@@ -191,7 +197,7 @@ checkPending(const char *what, obj_handle_t handle, const Entry &e) {
       std::format(
           "{} while a commit that uses it may still run: {}; used by {} encoder {} in command buffer {} of chunk "
           "{} (frame {}), committed at {}, the queue's event at {}; now frame {}",
-          what, allocationText(handle, &e, record, false), encoderName(e.encoder_kind), e.encoder, e.buffer, e.seq,
+          what, allocationText(handle, e, record, e.claimed, e.frame), encoderName(e.encoder_kind), e.encoder, e.buffer, e.seq,
           e.frame, e.value, reached, g_frame.load(std::memory_order_relaxed)
       )
   );
@@ -202,6 +208,19 @@ public:
   explicit ResidencyAudit(obj_handle_t device_set) : device_set_(device_set), records_(kRecords) {
     log_.records.set(records_.data());
     log_.capacity = kRecords;
+  }
+
+  // the queue goes, and its event with it: no later free or remove may ask that event
+  ~ResidencyAudit() override {
+    if (!event_)
+      return;
+    auto &r = registry();
+    std::lock_guard lock(r.mutex);
+    for (auto &[handle, e] : r.entries)
+      if (e.event == event_) {
+        e.event = 0;
+        e.value = 0;
+      }
   }
 
   WMTMtl4AuditLog *
@@ -251,6 +270,7 @@ private:
   }
 
   obj_handle_t device_set_;
+  obj_handle_t event_ = 0; // the queue's event, once it committed
   std::vector<WMTMtl4AuditRecord> records_;
   WMTMtl4AuditLog log_{};
   // encode thread: chunk seq_'s encoders so far
@@ -269,6 +289,7 @@ ResidencyAudit::beforeCommit(
     uint64_t seq, unsigned buffer, obj_handle_t chunk_set, obj_handle_t extra_set, uint64_t value, obj_handle_t event
 ) {
   auto start = std::chrono::steady_clock::now();
+  event_ = event;
   uint32_t n = std::min(log_.count, log_.capacity);
   auto *records = records_.data();
   // one record per allocation: its first note in the command buffer
@@ -312,6 +333,9 @@ ResidencyAudit::beforeCommit(
       e.encoder = record.encoder;
       e.encoder_kind = info.kind;
       e.buffer = uint16_t(buffer);
+      e.claimed = record.flags & WMT_MTL4_AUDIT_CLAIMED;
+      if (e.first_frame == kNone)
+        e.first_frame = frame_;
     }
     // a handle freed before this check can't be "freed after it was encoded" for a later command
     // buffer: its encoders begin after this commit
@@ -335,7 +359,7 @@ ResidencyAudit::beforeCommit(
         f.violation,
         std::format(
             "{}: {}{}; {} encoder {} of chunk {}, command buffer {}, frame {}", what,
-            allocationText(record.root, &f.entry, record, record.flags & WMT_MTL4_AUDIT_CLAIMED), when,
+            allocationText(record.root, f.entry, record, record.flags & WMT_MTL4_AUDIT_CLAIMED, frame_), when,
             encoderName(info.kind), record.encoder, seq, buffer, frame_
         )
     );
@@ -398,7 +422,9 @@ residencyAuditDeviceSetSlow(const obj_handle_t *handles, uint32_t count, bool ad
         e.remove_frame = frame;
         e.remove_clock = clock;
         e.in_device = false;
-        if (e.value && n < 2) {
+        // only a commit that left it to the device's set needs it there; the replay put the others
+        // into the chunk's set
+        if (e.value && e.claimed && n < 2) {
           pending[n] = e;
           pending_handles[n++] = handles[i];
         }
