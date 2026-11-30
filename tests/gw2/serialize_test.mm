@@ -105,12 +105,14 @@ vertex float4 fullscreen(uint vid [[vertex_id]]) {
   float2 p = float2((vid << 1) & 2, vid & 2);
   return float4(p * 2.0 - 1.0, 0.0, 1.0);
 }
-// data[5]: fragments done, data[6]: fragments in all, data[7]: steps each. The last one writes data[1].
-fragment float4 writer_fs(float4 pos [[position]], device uint *data [[buffer(0)]]) {
+// data[5]: fragments done, data[6]: fragments in all, data[7]: steps each, data[8]: the target's
+// width. Each fragment keeps its result in a scratch word of its own; the last one writes data[1].
+fragment float4 writer_fs(float4 pos [[position]], device uint *data [[buffer(0)]],
+                          device uint *scratch [[buffer(1)]]) {
   uint x = data[2] + uint(pos.x) * 31u + uint(pos.y);
   for (uint i = 0; i < data[7]; i++)
     x = x * 1664525u + 1013904223u;
-  data[3] = x;
+  scratch[uint(pos.y) * data[8] + uint(pos.x)] = x;
   uint done = atomic_fetch_add_explicit((device atomic_uint *)&data[5], 1u, memory_order_relaxed);
   if (done + 1u == data[6])
     data[1] = data[4];
@@ -144,6 +146,7 @@ static id<MTLDevice> g_device;
 static id<MTLComputePipelineState> g_writer, g_reader, g_work;
 static id<MTLRenderPipelineState> g_writer_fs, g_reader_fs;
 static id<MTLTexture> g_writer_target; // kWriterSize square
+static id<MTLBuffer> g_scratch;        // a word per render-writer fragment
 
 static id<MTLBuffer>
 newBuffer(NSUInteger length) {
@@ -248,6 +251,7 @@ armWriter(id<MTLBuffer> data, uint32_t token) {
   d[5] = 0;
   d[6] = kWriterSize * kWriterSize;
   d[7] = kFragmentSteps;
+  d[8] = kWriterSize;
 }
 
 // waits for chunk `seq` and retires it; false if a commit failed (the first failure says why)
@@ -341,7 +345,7 @@ pairCase(Mtl4Queue &queue, uint64_t &seq, Kind w, Kind r, id<MTLTexture> target,
     const uint32_t token = round + 1;
     armWriter(data, token);
     Dispatch compute_writer(g_writer, {data}, {1, 1, 1}, {1, 1, 1});
-    Draw render_writer(g_writer_fs, data, 0);
+    Draw render_writer(g_writer_fs, data, 0, g_scratch, 0);
     wmtcmd_blit_fillbuffer fill{};
     fill.type = WMTBlitCommandFillBuffer;
     fill.next.set(nullptr);
@@ -527,6 +531,8 @@ main() {
     id<MTLTexture> target = [g_device newTextureWithDescriptor:td]; // 1x1: the render reader's one fragment
     td.width = td.height = kWriterSize;
     g_writer_target = [g_device newTextureWithDescriptor:td];
+    g_scratch = [g_device newBufferWithLength:4 * kWriterSize * kWriterSize
+                                      options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
     id<MTLBuffer> big = [g_device newBufferWithLength:kFill
                                               options:MTLResourceStorageModePrivate |
                                                       MTLResourceHazardTrackingModeUntracked];

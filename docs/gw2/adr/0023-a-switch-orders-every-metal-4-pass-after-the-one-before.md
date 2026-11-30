@@ -15,8 +15,9 @@ I decided:
 
 - **One question, one session.** `DXMT_MTL4_SERIALIZE=1` makes every pass start after everything
   before it finished, the Metal 3 present included. If the tester's one-minute repro stays clean with
-  it, a missing order between passes is the likely cause. If it still hangs, nothing overlapped, so
-  order isn't the cause. Which pair of passes is missing it is a later issue, found by narrowing the barrier (only between
+  it, a missing order between passes is the likely cause. If it still hangs, no two passes
+  overlapped, so order between passes isn't the cause; commands inside one pass keep the order they
+  have today (a compute encoder's dispatches, a render pass's draws, the blit replay's barriers). Which pair of passes is missing it is a later issue, found by narrowing the barrier (only between
   encoder kinds, only around blits and compute).
 - **A queue barrier before every encoder.** `Mtl4Encoding` creates every Metal 4 encoder (render,
   compute, and blit on a compute encoder), and each gets `barrierAfterQueueStages:MTLStageAll
@@ -30,7 +31,8 @@ I decided:
 - **Off by default, turned on by a line.** The tester's `compatdb.local` sets it; the app gets
   nothing. One log line per device when on, and `METAL4 serialize=barriers:,waits:` counts both. If
   Metal gives no event for it, the device stays on Metal 4 unserialized and says so in an error line
-  and in the startup line (`failed`): a diagnostic doesn't take Metal 4 away.
+  and in the startup line (`failed`): a diagnostic doesn't take Metal 4 away. The present's `next`
+  wait still applies then, since it is decided per process before any queue exists.
 - **The Metal 3 present is ordered too.** With `DXMT_MTL4_PRESENT=mtl3` the present's command buffer
   is on the other queue. It already waits for the frame's Metal 4 work (`frame`). With the switch the
   next frame's Metal 4 work waits for the present buffer's `shown` right after it, as
@@ -44,8 +46,8 @@ I decided:
 - Off, the encoders and the commit test one flag the queue holds (whether its event exists); nothing
   else changes.
 - On, the GPU loses the overlap between passes. On the rented M1 a chunk of 46 independent compute
-  encoders in two command buffers took 0.5 to 0.6 ms more GPU time (2.7 to 3.2 ms without, 3.2 to
-  3.8 with, over four runs) and 9 to 67 µs more to encode (`serialize_test`). GW2's passes depend on each other more than these, so a frame
+  encoders in two command buffers took 0.5 to 0.7 ms more GPU time (2.7 to 3.2 ms without, 3.2 to
+  3.8 with, over six runs) and 9 to 67 µs more to encode (`serialize_test`). GW2's passes depend on each other more than these, so a frame
   should lose less than that share, but on the M2 at 75 Hz a lost frame now and then is expected.
   With the Metal 3 present the next frame also waits for each present pass, whose drawable comes
   back about a refresh late on 0.2 (#271), so expect frame rates like 0.2 before ADR 0017. Slower
