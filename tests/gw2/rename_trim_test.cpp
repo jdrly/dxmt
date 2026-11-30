@@ -1,5 +1,5 @@
 // gw2-test: pure
-// gw2-build: clang++ -std=c++20 -O1 -g -Wall -Wextra -Wno-unused-parameter -fsanitize=address -DGW2_TEST_REAL_ENV -DDXMT_PAGE_SIZE=4096 -include optional -Itests/gw2/shim -Isrc/dxmt -Isrc/util -Isrc/winemetal -Iinclude tests/gw2/rename_trim_test.cpp src/dxmt/dxmt_dynamic.cpp src/dxmt/dxmt_allocation.cpp src/dxmt/dxmt_gw2_map.cpp src/dxmt/dxmt_gw2_stats.cpp src/dxmt/dxmt_gw2_switches.cpp -o $OUT
+// gw2-build: clang++ -std=c++20 -O1 -g -Wall -Wextra -Wno-unused-parameter -fsanitize=address -DGW2_TEST_REAL_ENV -DDXMT_PAGE_SIZE=4096 -include optional -Itests/gw2/shim -Isrc/dxmt -Isrc/util -Isrc/winemetal -Iinclude tests/gw2/rename_trim_test.cpp src/dxmt/dxmt_dynamic.cpp src/dxmt/dxmt_allocation.cpp src/dxmt/dxmt_gw2_map.cpp src/dxmt/dxmt_gw2_stats.cpp src/dxmt/dxmt_gw2_switches.cpp src/dxmt/dxmt_staging.cpp -o $OUT
 // gw2-run: env DXMT_RENAME_TRIM=600 DXMT_STATS=0 "$OUT" on
 // gw2-run: env -u DXMT_RENAME_TRIM DXMT_STATS=1 "$OUT" off
 // gw2-run: env -u DXMT_RENAME_TRIM DXMT_STATS=0 "$OUT" none
@@ -21,12 +21,14 @@
 // - off (DXMT_RENAME_TRIM unset, DXMT_STATS=1): the same burst and clock: the queue stays at its peak,
 //   swept is 0, nothing is freed. gw2 (#375): first, an allocation a rename queue hands out again is
 //   reported to the residency audit's reuse hook with its kind (rename, or map-page on the Map fast
-//   path's renameImmediate), and a new one isn't.
+//   path's renameImmediate; a staging resource's queue, src/dxmt/dxmt_staging.cpp: rename), and a new
+//   one isn't.
 // - none (both off): nothing is listed, so a walk counts nothing.
 //
 // Run it from the checkout's root (or through tests/gw2/run.zsh).
 
 #include "dxmt_dynamic.hpp"
+#include "dxmt_staging.hpp"
 #include "dxmt_gw2_map.hpp"
 #include <algorithm>
 #include <atomic>
@@ -135,6 +137,16 @@ Buffer::allocate(Flags<BufferAllocationFlag> flags, uint32_t page_size) {
   WMTBufferInfo info{};
   info.length = length_;
   return new BufferAllocation(device_, info, flags, page_size);
+}
+// gw2 (#375): a staging resource holds its Buffer by reference count
+void
+Buffer::incRef() {
+  refcount_.fetch_add(1u, std::memory_order_acquire);
+}
+void
+Buffer::decRef() {
+  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
+    delete this;
 }
 Rc<BufferAllocation>
 Buffer::rename(Rc<BufferAllocation> &&allocation) {
@@ -410,6 +422,14 @@ reuseReported() {
   t.dynamic->updateImmediateName(2, t.dynamic->allocate(1, &clock), false);
   std::vector<std::string> want = {"rename", "map-page", "rename"};
   CHECK(g_reused == want, "reuse kinds: %zu reported, want rename, map-page, rename", g_reused.size());
+  // a staging resource's own queue (StagingResource::allocate, a Map that renames)
+  g_reused.clear();
+  Rc<StagingResource> staging = new StagingResource(WMT::Device{}, kPage, kPage, kPage);
+  auto fresh = staging->allocate(0); // nothing queued: new
+  CHECK(g_reused.empty(), "staging: a new allocation was reported as reused");
+  staging->updateImmediateName(1, fresh); // queues the first name, free at 1
+  staging->allocate(1);
+  CHECK(g_reused == std::vector<std::string>{"rename"}, "staging: %zu reported, want rename", g_reused.size());
 }
 
 int

@@ -24,11 +24,13 @@
 //     noset     in no set at the commit;
 //     removed   in no set at the commit, and it left the device's set after it was encoded;
 //     released  DXMT freed it after it was encoded (Metal isn't asked: the handle may dangle);
-//     early     it left the device's set while a commit that left it to that set hadn't completed,
+//     early     it left the device's set while a commit for which only that set held it (by Metal's
+//               answer at the commit) hadn't completed,
 //               or DXMT freed it while any commit that used it hadn't (the queue's event is below
 //               that commit's value);
-//     reuse     a rename queue, the Map fast path or a ring handed it out again for new contents
-//               while a commit that used it hadn't completed (residencyAuditReused);
+//     reuse     a rename queue (dynamic and staging resources), the Map fast path or a ring handed
+//               it out again for new contents while a commit that used it hadn't completed, or after
+//               an encoder that uses it and before its commit (residencyAuditReused);
 //     allocator the chunk's command allocator was reset while one of its command buffers (any of
 //               the chunk's, the split-off ones too) hadn't completed or was still open, or a chunk
 //               began on an allocator that wasn't reset since its last use.

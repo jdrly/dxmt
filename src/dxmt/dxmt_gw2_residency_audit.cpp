@@ -48,6 +48,9 @@ struct Entry {
   uint64_t claimed_value = 0;    // the last commit that left it to the device's set (0: none)
   obj_handle_t claimed_event = 0; // that commit's queue event
   bool early_logged = false;  // its removal was reported early; its free isn't again
+  uint64_t reuse_clock = 0;   // the event clock when a ring, rename queue or Map page handed it out again
+  const char *reuse_kind = "";
+  uint64_t reuse_frame = kNone;
 };
 
 struct Registry {
@@ -336,7 +339,9 @@ ResidencyAudit::beforeCommit(
       }
     }
   }
-  const obj_handle_t sets[3] = {device_set_, chunk_set, extra_set};
+  // the chunk's set first: an allocation it holds doesn't rely on the device's (the sets' bit is the
+  // first that holds it)
+  const obj_handle_t sets[3] = {chunk_set, extra_set, device_set_};
   MTL4Audit_check(sets, 3, records, m);
   {
     std::lock_guard lock(r.mutex);
@@ -348,6 +353,9 @@ ResidencyAudit::beforeCommit(
         e.first_frame = frame_;
       if (!(record.flags & WMT_MTL4_AUDIT_SKIP) && !record.sets)
         found_.push_back({e.remove_clock > info.clock ? Violation::Removed : Violation::NoSet, i, e});
+      // handed out again for new contents after it was encoded, before this commit
+      if (e.reuse_clock > info.clock)
+        found_.push_back({Violation::Reuse, i, e});
       e.value = value;
       e.event = event;
       e.seq = seq;
@@ -361,7 +369,8 @@ ResidencyAudit::beforeCommit(
       e.encoder_kind = info.kind;
       e.buffer = uint16_t(buffer);
       e.claimed = record.flags & WMT_MTL4_AUDIT_CLAIMED;
-      if (e.claimed) {
+      // relies on the device's set: only it held the allocation (Metal's answer, not the flag)
+      if (record.sets == 4) {
         e.claimed_value = value;
         e.claimed_event = event;
       }
@@ -378,12 +387,16 @@ ResidencyAudit::beforeCommit(
   for (auto &f : found_) {
     auto &record = records[f.index];
     auto info = encoderInfo(record.encoder);
+    std::string reuse = std::format("reuse ({}): handed out again for new contents after it was encoded, before "
+                                    "the commit", f.entry.reuse_kind);
     const char *what = f.violation == Violation::Released ? "freed by DXMT after it was encoded"
                        : f.violation == Violation::Removed
                            ? "in no residency set at the commit: it left the device's set after it was encoded"
-                           : "in no residency set at the commit";
+                       : f.violation == Violation::Reuse ? reuse.c_str()
+                                                         : "in no residency set at the commit";
     std::string when = f.violation == Violation::Released ? std::format(", freed in frame {}", frameText(f.entry.release_frame))
-                                                         : std::string();
+                       : f.violation == Violation::Reuse  ? std::format(", handed out in frame {}", frameText(f.entry.reuse_frame))
+                                                          : std::string();
     line(
         f.violation,
         std::format(
@@ -464,6 +477,7 @@ residencyAuditDeviceSetSlow(const obj_handle_t *handles, uint32_t count, bool ad
 
 void
 residencyAuditReusedSlow(const char *kind, const obj_handle_t *handles, uint32_t count) {
+  uint64_t frame = g_frame.load(std::memory_order_relaxed);
   auto &r = registry();
   std::string text[2];
   {
@@ -471,10 +485,13 @@ residencyAuditReusedSlow(const char *kind, const obj_handle_t *handles, uint32_t
     for (uint32_t i = 0; i < count && i < 2; i++) {
       if (!handles[i])
         continue;
-      auto it = r.entries.find(handles[i]);
-      if (it != r.entries.end())
-        text[i] = pendingText(std::format("reuse ({}): handed out again for new contents", kind).c_str(), handles[i],
-                              it->second, it->second.value, it->second.event);
+      // a commit that used it may still run; one encoded and not committed yet sees it at its commit
+      auto &e = r.entries[handles[i]];
+      text[i] = pendingText(std::format("reuse ({}): handed out again for new contents", kind).c_str(), handles[i], e,
+                            e.value, e.event);
+      e.reuse_clock = g_clock.fetch_add(1, std::memory_order_relaxed) + 1;
+      e.reuse_kind = kind;
+      e.reuse_frame = frame;
     }
   }
   for (auto &t : text)

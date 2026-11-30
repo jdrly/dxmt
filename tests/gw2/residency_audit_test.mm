@@ -34,7 +34,11 @@
 // - the AUDIT section counts one of each;
 // - reuse: a ring block (DXMT's RingBumpState rewinds it), a rename queue's allocation and a Map fast
 //   path page handed out again while a commit that reads them waits on an event: one `reuse` line of
-//   each kind; after the commit completed, none;
+//   each kind; after the commit completed, none; and one handed out after its encoder and before its
+//   commit: found at the commit;
+// - not early across split-off buffers: a resident buffer the chunk's first command buffer put into
+//   the chunk's set, bound as left to the device's set in its second, leaves the device's set while
+//   both wait: nothing;
 // - repeats: 40,000 notes of 10 resident textures in one command buffer, past the log's 32,768, and
 //   an attachment in no set in its last encoder: one line for it, nothing dropped.
 // Then the cost, as a RESULT line: command buffers of 40 render encoders with 60 argument-buffer
@@ -556,6 +560,65 @@ main() {
       section = g_audit_section(2000, 120);
       std::printf("reuse: AUDIT %s\n", section.c_str());
       CHECK(field(section, "reuse") == 3, "reuse: AUDIT %s", section.c_str());
+
+      // handed out again after its encoder and before the commit: found at the commit
+      id<MTLBuffer> page2 = newBuffer(4096);
+      text = captureErr([&] {
+        seq++;
+        Mtl4Encoding encoding(queue, seq, bytesAllocator(), seq);
+        auto info = passInfo(resident_target);
+        auto encoder = encoding.renderCommandEncoder(info, WMT_MTL4_NO_ATTACHMENT_RESIDENCY);
+        auto bind = setFragmentBuffer(page2, 0, 0);
+        encoder.encodeCommands((const wmtcmd_render_nop *)&bind);
+        encoder.endEncoding();
+        obj_handle_t p2 = H(page2);
+        residencyAuditReused("map-page", &p2, 1);
+        encoding.commitOpen();
+        finish(queue, seq);
+      });
+      std::printf("reuse before the commit: %s", text.c_str());
+      CHECK(countLines(text, "AUDIT: reuse (map-page): handed out again for new contents after it was encoded, before "
+                             "the commit") == 1 &&
+                countLines(text, "AUDIT:") == 1,
+            "reuse before the commit: want one AUDIT line:\n%s", text.c_str());
+      section = g_audit_section(2000, 120);
+      CHECK(field(section, "reuse") == 1, "reuse before the commit: AUDIT %s", section.c_str());
+    }
+
+    // --- not early across split-off buffers: the chunk's first command buffer fills a resident buffer
+    // (into the chunk's set), its second binds it as left to the device's set; it leaves the device's
+    // set while both wait on an event: the chunk's set still holds it, nothing to report
+    {
+      id<MTLBuffer> split = newBuffer(16384);
+      deviceAdd(split);
+      id<MTLSharedEvent> split_gate = [g_device newSharedEvent];
+      text = captureErr([&] {
+        seq++;
+        Mtl4Encoding encoding(queue, seq, bytesAllocator(), seq);
+        encoding.encodeWaitForEvent(WMT::Event{H(split_gate)}, 1);
+        auto blit = encoding.blitCommandEncoder();
+        wmtcmd_blit_fillbuffer cmd{};
+        cmd.type = WMTBlitCommandFillBuffer;
+        cmd.next.set(nullptr);
+        cmd.buffer = H(split);
+        cmd.offset = 0;
+        cmd.length = 4096;
+        cmd.value = 6;
+        blit.encodeCommands((const wmtcmd_blit_nop *)&cmd);
+        blit.endEncoding();
+        encoding.commitOpen();
+        auto info = passInfo(resident_target);
+        auto encoder = encoding.renderCommandEncoder(info, WMT_MTL4_NO_ATTACHMENT_RESIDENCY);
+        auto bind = setFragmentBuffer(split, 3, WMT_CMD_RESIDENT);
+        encoder.encodeCommands((const wmtcmd_render_nop *)&bind);
+        encoder.endEncoding();
+        encoding.commitOpen();
+        deviceRemove(split);
+        split_gate.signaledValue = 1;
+        finish(queue, seq);
+      });
+      CHECK(countLines(text, "AUDIT:") == 0, "not early across splits: AUDIT lines:\n%s", text.c_str());
+      g_audit_section(2000, 120);
     }
 
     // --- repeats: 40 encoders that name the same 10 resident textures 1,000 times each (40,000 notes,

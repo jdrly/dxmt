@@ -52,7 +52,7 @@ I decided:
   GPU garbage: an index or indirect-argument buffer overwritten under a pending commit fetches out of
   bounds (a page fault) or runs garbage draws (a hang), and two of 0.2.1's four errors were hangs.
   The check compares the allocation's last commit with the queue's event at the moment DXMT hands it
-  out. The GPU-private copy-temp ring's blocks report their free as well.
+  out, and a commit with any reuse after its encoder. Staging resources' own queue counts as `rename`. The GPU-private copy-temp ring's blocks report their free as well.
 - The Metal 3 present's command buffer and MetalFX's encode aren't audited: Metal 3 retains what it
   uses, and MetalFX puts its two textures into the chunk's set itself.
 
