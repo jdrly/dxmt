@@ -125,8 +125,11 @@ struct WMTMtl4BindingState {
   uint32_t bytes_overflow;       /* Set*Bytes with no bytes buffer at all (skipped) */
   uint32_t blit_barriers;        /* barriers between dependent copies (see encodeBlitCommands) */
   uint32_t residency_adds;       /* allocations added to residency_set (repeats within a call skipped) */
+  /* gw2 (#375): a struct WMTMtl4AuditLog (DXMT_MTL4_RESIDENCY_AUDIT) that the replay notes every
+     allocation it names in, or 0 (nothing noted, nothing asked of Metal) */
+  struct WMTMemoryPointer audit;
 };
-STATIC_ASSERT(sizeof(struct WMTMtl4BindingState) == 1120); /* the same on i386 and x86_64 */
+STATIC_ASSERT(sizeof(struct WMTMtl4BindingState) == 1128); /* the same on i386 and x86_64 */
 /* the attachments (colors, resolves, depth, stencil) stay out of residency_set: another set holds
    them. A drawable: the layer's set, which the present pass's command buffer uses (gw2 #184; it was
    on the queue before). gw2 #153: other attachments: the device's set, on the queue. The visibility
@@ -218,6 +221,74 @@ WINEMETAL_API void MTL4ComputeCommandEncoder_encodeBlitCommands(
 WINEMETAL_API void MTL4CommandEncoder_barrier(
     obj_handle_t encoder, enum WMTMtl4BarrierScope scope, uint64_t after_stages, uint64_t before_stages,
     uint64_t visibility
+);
+
+/*
+ * gw2 (#375): DXMT_MTL4_RESIDENCY_AUDIT. With WMTMtl4BindingState::audit set, the replays and the
+ * render encoder's creation note each allocation they name, and MTL4Audit_check asks Metal at the
+ * commit which residency sets hold each one. Nothing of this runs with audit 0.
+ */
+/* what named the allocation */
+enum WMTMtl4AuditRef : uint8_t {
+  WMTMtl4AuditColor = 1,      /* a color attachment */
+  WMTMtl4AuditResolve = 2,    /* a color attachment's resolve texture */
+  WMTMtl4AuditDepth = 3,      /* the depth attachment */
+  WMTMtl4AuditStencil = 4,    /* the stencil attachment */
+  WMTMtl4AuditVisibility = 5, /* the visibility result buffer */
+  WMTMtl4AuditBuffer = 6,     /* Set*Buffer */
+  WMTMtl4AuditTexture = 7,    /* Set*Texture */
+  WMTMtl4AuditIndex = 8,      /* an index buffer */
+  WMTMtl4AuditIndirect = 9,   /* an indirect argument buffer */
+  WMTMtl4AuditPipeline = 10,  /* SetPSO */
+  WMTMtl4AuditBytes = 11,     /* the bytes buffer of Set*Bytes */
+  WMTMtl4AuditResource = 12,  /* UseResource: what an argument buffer points at */
+  WMTMtl4AuditBlit = 13,      /* a blit operand */
+  WMTMtl4AuditObject = 14,    /* an indirect command buffer */
+};
+/* what the allocation is */
+enum WMTMtl4AuditKind : uint8_t {
+  WMTMtl4AuditKindBuffer = 0,
+  WMTMtl4AuditKindTexture = 1,
+  WMTMtl4AuditKindHeap = 2,
+  WMTMtl4AuditKindObject = 3, /* a pipeline state, an indirect command buffer */
+};
+/* the replay left it out of residency_set: another set should hold it (a packet's
+   WMT_CMD_RESIDENT, WMT_MTL4_BYTES_RESIDENT, WMT_MTL4_NO_ATTACHMENT_RESIDENCY) */
+#define WMT_MTL4_AUDIT_CLAIMED 0x1u
+/* set by the caller before MTL4Audit_check: not asked about (DXMT freed it; root may dangle) */
+#define WMT_MTL4_AUDIT_SKIP 0x2u
+struct WMTMtl4AuditRecord {
+  obj_handle_t root; /* the allocation: a view's parent, a buffer-backed texture's buffer, a heap */
+  uint64_t bytes;    /* its allocatedSize */
+  uint32_t format;   /* a texture's MTLPixelFormat, else 0 */
+  uint32_t usage;    /* a texture's MTLTextureUsage, else 0 */
+  uint32_t encoder;  /* the log's encoder when noted */
+  uint8_t ref;       /* enum WMTMtl4AuditRef */
+  uint8_t kind;      /* enum WMTMtl4AuditKind */
+  uint8_t flags;     /* WMT_MTL4_AUDIT_* */
+  uint8_t sets;      /* out (MTL4Audit_check): bit i: sets[i] is the first set that contains root */
+};
+STATIC_ASSERT(sizeof(struct WMTMtl4AuditRecord) == 32);
+/* the caller's memory; the replay appends at records[count] while count < capacity, else counts dropped */
+struct WMTMtl4AuditLog {
+  struct WMTMemoryPointer records; /* struct WMTMtl4AuditRecord[capacity] */
+  uint32_t count;
+  uint32_t capacity;
+  uint32_t dropped;
+  uint32_t encoder; /* the caller's index of the encoder being replayed */
+};
+STATIC_ASSERT(sizeof(struct WMTMtl4AuditLog) == 24);
+struct unixcall_mtl4_audit_check {
+  struct WMTConstMemoryPointer sets; /* obj_handle_t[set_count], at most 8; 0 entries are skipped */
+  uint64_t set_count;
+  struct WMTMemoryPointer records; /* struct WMTMtl4AuditRecord[count] */
+  uint64_t count;
+};
+/* for each record without WMT_MTL4_AUDIT_SKIP, sets = the bit of the first of `sets` that contains
+   its root, 0 if none does (containsAllocation: what the set holds after its last add or remove,
+   committed or not) */
+WINEMETAL_API void MTL4Audit_check(
+    const obj_handle_t *sets, uint32_t set_count, struct WMTMtl4AuditRecord *records, uint32_t count
 );
 
 /* gw2 (#56): MetalFX spatial upscaling of GW2's Subsample pass (DXMT_SUBSAMPLE_METALFX), slots

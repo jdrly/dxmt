@@ -915,8 +915,10 @@ struct wmtcmd_base {
 /* gw2 (#153): every allocation the packet names is in the device's residency set (on the queue),
    so Metal 4's replay adds none of them to the chunk's set (WMTMtl4BindingState::residency_set).
    Only these packets read it: Set*PSO, Set*Buffer, DrawIndexed (with its index_buffer_address and
-   _length) and DrawIndexedIndirect. Metal 3's replay ignores it. A builder that doesn't know leaves
-   flags 0 (DXMT's packet allocator zeroes it). */
+   _length) and DrawIndexedIndirect; gw2 (#375): and UseResource, which DXMT flags only with
+   DXMT_MTL4_RESIDENCY_AUDIT on, so the replay notes the resource for the audit and adds nothing.
+   Metal 3's replay ignores it. A builder that doesn't know leaves flags 0 (DXMT's packet allocator
+   zeroes it). */
 #define WMT_CMD_RESIDENT 0x1u
 
 struct wmtcmd_blit_nop {

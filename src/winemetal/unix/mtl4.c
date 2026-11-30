@@ -326,8 +326,73 @@ _MTL4CommandBuffer_computeCommandEncoder(void *obj) {
    WMT_MTL4_BYTES_RESIDENT. */
 struct replay {
   struct WMTMtl4BindingState *state;
+  struct WMTMtl4AuditLog *audit; /* gw2 (#375): state->audit, or NULL */
+  uint8_t ref;                   /* gw2 (#375): enum WMTMtl4AuditRef of what is named next */
   obj_handle_t recent[64];
 };
+
+/* gw2 (#375): the allocation that holds a buffer's or a texture's memory, as the residency sets see
+   it: a heap-placed resource's heap, a view's parent, a buffer-backed texture's buffer */
+static inline id<MTLAllocation>
+buffer_root(id<MTLBuffer> buffer, uint8_t *kind) {
+  id<MTLHeap> heap = buffer.heap;
+  *kind = heap ? WMTMtl4AuditKindHeap : WMTMtl4AuditKindBuffer;
+  return heap ? (id<MTLAllocation>)heap : (id<MTLAllocation>)buffer;
+}
+
+static inline id<MTLAllocation>
+texture_root(id<MTLTexture> texture, uint8_t *kind) {
+  while (texture.parentTexture)
+    texture = texture.parentTexture;
+  if (texture.buffer)
+    return buffer_root(texture.buffer, kind);
+  id<MTLHeap> heap = texture.heap;
+  *kind = heap ? WMTMtl4AuditKindHeap : WMTMtl4AuditKindTexture;
+  return heap ? (id<MTLAllocation>)heap : (id<MTLAllocation>)texture;
+}
+
+/* gw2 (#375): notes `root` in the audit log (the caller checked r->audit) */
+static void
+audit_note(struct replay *r, id<MTLAllocation> root, uint8_t kind, uint8_t flags) {
+  struct WMTMtl4AuditLog *log = r->audit;
+  if (log->count >= log->capacity) {
+    log->dropped++;
+    return;
+  }
+  struct WMTMtl4AuditRecord *record = (struct WMTMtl4AuditRecord *)log->records.ptr + log->count++;
+  record->root = (obj_handle_t)root;
+  record->bytes = root.allocatedSize;
+  record->format = 0;
+  record->usage = 0;
+  if (kind == WMTMtl4AuditKindTexture) {
+    record->format = (uint32_t)((id<MTLTexture>)root).pixelFormat;
+    record->usage = (uint32_t)((id<MTLTexture>)root).usage;
+  }
+  record->encoder = log->encoder;
+  record->ref = r->ref;
+  record->kind = kind;
+  record->flags = flags;
+  record->sets = 0;
+}
+
+/* gw2 (#375): a buffer or texture the replay leaves to another set (WMT_MTL4_AUDIT_CLAIMED) */
+static inline void
+audit_claimed_buffer(struct replay *r, obj_handle_t handle) {
+  if (!r->audit || !handle)
+    return;
+  uint8_t kind;
+  id<MTLAllocation> root = buffer_root((id<MTLBuffer>)handle, &kind);
+  audit_note(r, root, kind, WMT_MTL4_AUDIT_CLAIMED);
+}
+
+static inline void
+audit_claimed_texture(struct replay *r, obj_handle_t handle) {
+  if (!r->audit || !handle)
+    return;
+  uint8_t kind;
+  id<MTLAllocation> root = texture_root((id<MTLTexture>)handle, &kind);
+  audit_note(r, root, kind, WMT_MTL4_AUDIT_CLAIMED);
+}
 
 static inline bool
 residency_seen(struct replay *r, obj_handle_t handle) {
@@ -344,33 +409,47 @@ residency_add(struct replay *r, id<MTLAllocation> allocation) {
   r->state->residency_adds++;
 }
 
-/* a pipeline state, an indirect command buffer: an allocation of its own */
+/* a pipeline state, an indirect command buffer: an allocation of its own (gw2 #375: `ref` names it
+   in the audit log) */
 static inline void
-resident_object(struct replay *r, obj_handle_t handle) {
+resident_object(struct replay *r, obj_handle_t handle, uint8_t ref) {
   if (!handle || !r->state->residency_set || residency_seen(r, handle))
     return;
   residency_add(r, (id<MTLAllocation>)handle);
+  if (r->audit) {
+    r->ref = ref;
+    audit_note(r, (id<MTLAllocation>)handle, WMTMtl4AuditKindObject, 0);
+  }
+}
+
+/* gw2 (#375): a pipeline state of a WMT_CMD_RESIDENT packet, left to the device's set */
+static inline void
+audit_claimed_object(struct replay *r, obj_handle_t handle) {
+  if (!r->audit || !handle)
+    return;
+  r->ref = WMTMtl4AuditPipeline;
+  audit_note(r, (id<MTLAllocation>)handle, WMTMtl4AuditKindObject, WMT_MTL4_AUDIT_CLAIMED);
 }
 
 /* a buffer: itself, or its heap if it was placed in one (after the cache check) */
 static inline void
 add_buffer(struct replay *r, id<MTLBuffer> buffer) {
-  id<MTLHeap> heap = buffer.heap;
-  residency_add(r, heap ? (id<MTLAllocation>)heap : (id<MTLAllocation>)buffer);
+  uint8_t kind;
+  id<MTLAllocation> root = buffer_root(buffer, &kind);
+  residency_add(r, root);
+  if (r->audit) /* gw2 (#375) */
+    audit_note(r, root, kind, 0);
 }
 
 /* a texture: a view's parent (the memory), a buffer-backed texture's buffer, or its heap (after the
    cache check) */
 static inline void
 add_texture(struct replay *r, id<MTLTexture> texture) {
-  while (texture.parentTexture)
-    texture = texture.parentTexture;
-  if (texture.buffer) {
-    add_buffer(r, texture.buffer);
-    return;
-  }
-  id<MTLHeap> heap = texture.heap;
-  residency_add(r, heap ? (id<MTLAllocation>)heap : (id<MTLAllocation>)texture);
+  uint8_t kind;
+  id<MTLAllocation> root = texture_root(texture, &kind);
+  residency_add(r, root);
+  if (r->audit) /* gw2 (#375) */
+    audit_note(r, root, kind, 0);
 }
 
 static inline void
@@ -387,11 +466,21 @@ resident_texture(struct replay *r, obj_handle_t handle) {
   add_texture(r, (id<MTLTexture>)handle);
 }
 
-/* UseResource: a buffer or a texture (the packets don't say which) */
+/* UseResource: a buffer or a texture (the packets don't say which). gw2 (#375): `claimed`, a
+   WMT_CMD_RESIDENT packet, which DXMT encodes only with the audit on: what the device's set holds
+   and an argument buffer points at, noted and not added */
 static inline void
-resident_resource(struct replay *r, obj_handle_t handle) {
+resident_resource(struct replay *r, obj_handle_t handle, bool claimed) {
   if (!handle)
     return;
+  r->ref = WMTMtl4AuditResource;
+  if (claimed) {
+    if ([(id<MTLResource>)handle conformsToProtocol:@protocol(MTLTexture)])
+      audit_claimed_texture(r, handle);
+    else
+      audit_claimed_buffer(r, handle);
+    return;
+  }
   if (!r->state->residency_set) {
     r->state->use_resource_dropped++;
     return;
@@ -427,6 +516,8 @@ buffer_lookup(struct replay *r, struct buffer_cache *cache, obj_handle_t buffer,
   cache->length = buffer ? [(id<MTLBuffer>)buffer length] : 0;
   if (!resident)
     resident_buffer(r, buffer);
+  else
+    audit_claimed_buffer(r, buffer); /* gw2 (#375) */
 }
 
 /* gw2 (#153): a resident indexed draw carries its index buffer's address and length; Metal isn't
@@ -436,7 +527,10 @@ index_lookup(
     struct replay *r, struct buffer_cache *cache, obj_handle_t buffer, bool resident, uint64_t address,
     uint64_t length
 ) {
+  r->ref = WMTMtl4AuditIndex; /* gw2 (#375) */
   if (resident && buffer) {
+    if (cache->buffer != buffer)
+      audit_claimed_buffer(r, buffer); /* gw2 (#375) */
     cache->buffer = buffer;
     cache->address = address;
     cache->length = length;
@@ -461,6 +555,7 @@ set_buffer(
     struct replay *r, struct buffer_cache *cache, unsigned stage, obj_handle_t buffer, uint64_t offset,
     unsigned index, bool resident
 ) {
+  r->ref = WMTMtl4AuditBuffer; /* gw2 (#375) */
   buffer_lookup(r, cache, buffer, resident);
   if (index < WMT_MTL4_MAX_BUFFERS)
     r->state->buffer_base[stage][index] = cache->address;
@@ -491,8 +586,11 @@ set_bytes(struct replay *r, unsigned stage, const void *bytes, uint64_t length, 
   id<MTLBuffer> buffer = (id<MTLBuffer>)state->bytes_buffer;
   memcpy((char *)[buffer contents] + offset, bytes, length);
   state->bytes_offset = offset + length;
+  r->ref = WMTMtl4AuditBytes; /* gw2 (#375) */
   if (!(state->flags & WMT_MTL4_BYTES_RESIDENT)) /* gw2 (#153) */
     resident_buffer(r, state->bytes_buffer);
+  else if (!residency_seen(r, state->bytes_buffer)) /* gw2 (#375): once per call */
+    audit_claimed_buffer(r, state->bytes_buffer);
   if (index < WMT_MTL4_MAX_BUFFERS)
     state->buffer_base[stage][index] = 0; /* an offset at this index has no buffer to move in */
   set_address(state, stage, index, [buffer gpuAddress] + offset);
@@ -509,12 +607,14 @@ set_texture(struct replay *r, unsigned stage, obj_handle_t texture, unsigned ind
   MTLResourceID rid = {0};
   if (texture)
     rid = [(id<MTLTexture>)texture gpuResourceID];
+  r->ref = WMTMtl4AuditTexture; /* gw2 (#375) */
   resident_texture(r, texture);
   [table setTexture:rid atIndex:index];
 }
 
 static inline uint64_t
 buffer_address(struct replay *r, struct buffer_cache *cache, obj_handle_t buffer, uint64_t offset, bool resident) {
+  r->ref = WMTMtl4AuditIndirect; /* gw2 (#375) */
   buffer_lookup(r, cache, buffer, resident);
   return cache->address + offset;
 }
@@ -525,15 +625,21 @@ static void
 resident_attachments(struct WMTMtl4BindingState *state, const struct WMTRenderPassInfo *info) {
   if (!state->residency_set)
     return;
-  struct replay replay = {.state = state}, *r = &replay;
-  if (!(state->flags & WMT_MTL4_NO_ATTACHMENT_RESIDENCY)) {
-    for (unsigned i = 0; i < 8; i++) {
-      resident_texture(r, info->colors[i].texture);
-      resident_texture(r, info->colors[i].resolve_texture);
-    }
-    resident_texture(r, info->depth.texture);
-    resident_texture(r, info->stencil.texture);
+  struct replay replay = {.state = state, .audit = state->audit.ptr}, *r = &replay;
+  /* gw2 (#375): with WMT_MTL4_NO_ATTACHMENT_RESIDENCY they are noted as left to another set */
+  void (*attachment)(struct replay *, obj_handle_t) =
+      (state->flags & WMT_MTL4_NO_ATTACHMENT_RESIDENCY) ? audit_claimed_texture : resident_texture;
+  for (unsigned i = 0; i < 8; i++) {
+    r->ref = WMTMtl4AuditColor;
+    attachment(r, info->colors[i].texture);
+    r->ref = WMTMtl4AuditResolve;
+    attachment(r, info->colors[i].resolve_texture);
   }
+  r->ref = WMTMtl4AuditDepth;
+  attachment(r, info->depth.texture);
+  r->ref = WMTMtl4AuditStencil;
+  attachment(r, info->stencil.texture);
+  r->ref = WMTMtl4AuditVisibility;
   resident_buffer(r, info->visibility_buffer);
 }
 
@@ -551,7 +657,7 @@ _MTL4RenderCommandEncoder_encodeCommands(void *obj) {
   struct WMTMtl4BindingState *state = params->state.ptr;
   state->resume.ptr = NULL;
   const struct wmtcmd_base *next = params->cmd_head.ptr;
-  struct replay replay = {.state = state}, *r = &replay;
+  struct replay replay = {.state = state, .audit = state->audit.ptr}, *r = &replay; /* gw2 (#375): audit */
   id<MTL4RenderCommandEncoder> encoder = (id<MTL4RenderCommandEncoder>)params->encoder;
   struct buffer_cache bound = {0}, index = {0}, indirect = {0};
   enum { V = WMTMtl4TableVertex, F = WMTMtl4TableFragment, O = WMTMtl4TableObject, M = WMTMtl4TableMesh };
@@ -563,7 +669,7 @@ _MTL4RenderCommandEncoder_encodeCommands(void *obj) {
     case WMTRenderCommandNop:
       break;
     case WMTRenderCommandUseResource:
-      resident_resource(r, ((struct wmtcmd_render_useresource *)next)->resource);
+      resident_resource(r, ((struct wmtcmd_render_useresource *)next)->resource, packet_resident(next));
       break;
     case WMTRenderCommandSetVertexBuffer: {
       struct wmtcmd_render_setbuffer *body = (struct wmtcmd_render_setbuffer *)next;
@@ -640,7 +746,9 @@ _MTL4RenderCommandEncoder_encodeCommands(void *obj) {
     case WMTRenderCommandSetPSO: {
       struct wmtcmd_render_setpso *body = (struct wmtcmd_render_setpso *)next;
       if (!packet_resident(next))
-        resident_object(r, body->pso);
+        resident_object(r, body->pso, WMTMtl4AuditPipeline);
+      else
+        audit_claimed_object(r, body->pso); /* gw2 (#375) */
       [encoder setRenderPipelineState:(id<MTLRenderPipelineState>)body->pso];
       break;
     }
@@ -913,7 +1021,7 @@ _MTL4RenderCommandEncoder_encodeCommands(void *obj) {
     }
     case WMTRenderCommandExecuteCommandsInBuffer: {
       struct wmtcmd_render_executecommands *body = (struct wmtcmd_render_executecommands *)next;
-      resident_object(r, body->indirect_command_buffer);
+      resident_object(r, body->indirect_command_buffer, WMTMtl4AuditObject);
       [encoder executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)body->indirect_command_buffer
                              withRange:NSMakeRange(body->location, body->length)];
       break;
@@ -930,7 +1038,7 @@ _MTL4ComputeCommandEncoder_encodeCommands(void *obj) {
   struct WMTMtl4BindingState *state = params->state.ptr;
   state->resume.ptr = NULL;
   const struct wmtcmd_base *next = params->cmd_head.ptr;
-  struct replay replay = {.state = state}, *r = &replay;
+  struct replay replay = {.state = state, .audit = state->audit.ptr}, *r = &replay; /* gw2 (#375): audit */
   id<MTL4ComputeCommandEncoder> encoder = (id<MTL4ComputeCommandEncoder>)params->encoder;
   struct buffer_cache bound = {0}, indirect = {0};
   enum { C = WMTMtl4TableCompute };
@@ -966,7 +1074,9 @@ _MTL4ComputeCommandEncoder_encodeCommands(void *obj) {
     case WMTComputeCommandSetPSO: {
       struct wmtcmd_compute_setpso *body = (struct wmtcmd_compute_setpso *)next;
       if (!packet_resident(next))
-        resident_object(r, body->pso);
+        resident_object(r, body->pso, WMTMtl4AuditPipeline);
+      else
+        audit_claimed_object(r, body->pso); /* gw2 (#375) */
       [encoder setComputePipelineState:(id<MTLComputePipelineState>)body->pso];
       state->threadgroup_size = body->threadgroup_size;
       break;
@@ -982,7 +1092,7 @@ _MTL4ComputeCommandEncoder_encodeCommands(void *obj) {
       break;
     }
     case WMTComputeCommandUseResource:
-      resident_resource(r, ((struct wmtcmd_compute_useresource *)next)->resource);
+      resident_resource(r, ((struct wmtcmd_compute_useresource *)next)->resource, packet_resident(next));
       break;
     case WMTComputeCommandSetBytes: {
       struct wmtcmd_compute_setbytes *body = (struct wmtcmd_compute_setbytes *)next;
@@ -1014,7 +1124,7 @@ _MTL4ComputeCommandEncoder_encodeCommands(void *obj) {
       break;
     case WMTComputeCommandExecuteCommandsInBuffer: {
       struct wmtcmd_compute_executecommands *body = (struct wmtcmd_compute_executecommands *)next;
-      resident_object(r, body->indirect_command_buffer);
+      resident_object(r, body->indirect_command_buffer, WMTMtl4AuditObject);
       [encoder executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)body->indirect_command_buffer
                              withRange:NSMakeRange(body->location, body->length)];
       break;
@@ -1030,7 +1140,7 @@ _MTL4ComputeCommandEncoder_encodeBlitCommands(void *obj) {
   struct unixcall_mtl4_encode *params = obj;
   struct WMTMtl4BindingState *state = params->state.ptr;
   const struct wmtcmd_base *next = params->cmd_head.ptr;
-  struct replay replay = {.state = state}, *r = &replay;
+  struct replay replay = {.state = state, .audit = state->audit.ptr, .ref = WMTMtl4AuditBlit}, *r = &replay; /* gw2 (#375) */
   id<MTL4ComputeCommandEncoder> encoder = (id<MTL4ComputeCommandEncoder>)params->encoder;
   bool copied = false; /* a copy of this call is before the next one: order them */
 #define BLIT_ORDER()                                                                                                   \
@@ -1173,7 +1283,7 @@ _MTL4ComputeCommandEncoder_encodeBlitCommands(void *obj) {
     case WMTBlitCommandResetCommandsInBuffer: {
       struct wmtcmd_blit_resetcommands *body = (struct wmtcmd_blit_resetcommands *)next;
       BLIT_ORDER();
-      resident_object(r, body->indirect_command_buffer);
+      resident_object(r, body->indirect_command_buffer, WMTMtl4AuditObject);
       [encoder resetCommandsInBuffer:(id<MTLIndirectCommandBuffer>)body->indirect_command_buffer
                            withRange:NSMakeRange(body->location, body->length)];
       break;
@@ -1209,6 +1319,27 @@ _MTL4CommandEncoder_barrier(void *obj) {
   default:
     [encoder barrierAfterEncoderStages:after beforeEncoderStages:before visibilityOptions:visibility];
     break;
+  }
+  return STATUS_SUCCESS;
+}
+
+/* gw2 (#375): DXMT_MTL4_RESIDENCY_AUDIT's question at a commit: which of the sets hold each root */
+NTSTATUS
+_MTL4Audit_check(void *obj) {
+  struct unixcall_mtl4_audit_check *params = obj;
+  const obj_handle_t *sets = params->sets.ptr;
+  struct WMTMtl4AuditRecord *records = params->records.ptr;
+  unsigned set_count = params->set_count < 8 ? (unsigned)params->set_count : 8;
+  for (uint64_t i = 0; i < params->count; i++) {
+    struct WMTMtl4AuditRecord *record = &records[i];
+    record->sets = 0;
+    if (record->flags & WMT_MTL4_AUDIT_SKIP)
+      continue;
+    for (unsigned k = 0; k < set_count; k++)
+      if (sets[k] && [(id<MTLResidencySet>)sets[k] containsAllocation:(id<MTLAllocation>)record->root]) {
+        record->sets = (uint8_t)(1u << k);
+        break;
+      }
   }
   return STATUS_SUCCESS;
 }

@@ -1,0 +1,538 @@
+// gw2-test: metal
+// gw2-build: U=($(sed -n "/^winemetal_unix_src = files(/,/^)/s/^ *'\([a-z0-9_]*\.c\)'.*/\1/p" src/winemetal/unix/meson.build))
+// gw2-build: (( ${#U} >= 1 ))
+// gw2-build: [[ " ${U[*]} " == *" winemetal_unix.c "* ]]
+// gw2-build: for arch in x86_64 arm64; do
+// gw2-build:   for f in $U; do [[ -s $T/u_${f:r}_$arch.o ]] || clang -c -x objective-c -std=gnu17 -fblocks -fno-objc-arc -arch $arch -mmacosx-version-min=26.0 -DDXMT_NATIVE=1 -Wno-unused-function -Isrc/airconv -Isrc/nativemetal -Isrc/winemetal src/winemetal/unix/$f -o $T/u_${f:r}_$arch.o; done
+// gw2-build:   [[ -s $T/thunks_$arch.o ]] || clang -c -std=gnu17 -arch $arch -mmacosx-version-min=26.0 -DDXMT_NATIVE=1 -Isrc/nativemetal -Isrc/winemetal src/winemetal/winemetal_thunks.c -o $T/thunks_$arch.o
+// gw2-build:   [[ -s $T/airconv_absent_$arch.o ]] || clang -c -std=gnu17 -arch $arch -mmacosx-version-min=26.0 -Wno-ignored-attributes -Isrc/airconv tests/gw2/shim/airconv_absent.c -o $T/airconv_absent_$arch.o
+// gw2-build:   clang++ -std=c++20 -fobjc-arc -Wall -Wextra -arch $arch -mmacosx-version-min=26.0 -Itests/gw2/shim -Isrc/winemetal -Isrc/dxmt -Isrc/util -Iinclude tests/gw2/residency_audit_test.mm src/dxmt/dxmt_gw2_residency_audit.cpp src/dxmt/dxmt_gw2_residency.cpp src/dxmt/dxmt_gw2_switches.cpp src/dxmt/dxmt_gw2_mtl4_queue.cpp src/dxmt/dxmt_gw2_mtl4_encoding.cpp $T/thunks_$arch.o $T/u_*_$arch.o $T/airconv_absent_$arch.o -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework CoreGraphics -framework ColorSync -framework Cocoa -lsqlite3 -o ${OUT}_$arch
+// gw2-build: done
+// gw2-run: ${OUT}_x86_64 && ${OUT}_arm64
+//
+// gw2 (#375): DXMT_MTL4_RESIDENCY_AUDIT on a real Metal 4 queue: the device's residency set
+// (dxmt_gw2_residency.cpp), Mtl4Queue and Mtl4Encoding as DXMT runs them, the bridge's unix side
+// (the replays that note what they name, MTL4Audit_check) through the real table. No Wine, no game.
+//
+// What it checks, one chunk each, in this order (each AUDIT: line is read back from stderr):
+// - a clean frame logs nothing: a render pass whose attachment the device's set holds (left out of
+//   the chunk's set), a buffer the device's set holds bound with WMT_CMD_RESIDENT, a texture an
+//   argument buffer points at (a WMT_CMD_RESIDENT UseResource), Set*Bytes into the bytes arena, and
+//   a fill of a buffer only the chunk's set holds;
+// - noset: a render pass whose attachment no set holds, left out of the chunk's set
+//   (WMT_MTL4_NO_ATTACHMENT_RESIDENCY);
+// - removed: a WMT_CMD_RESIDENT buffer that leaves the device's set after it was encoded and before
+//   the commit;
+// - released: the same, freed by DXMT after it was encoded (the test keeps the Metal object alive:
+//   the audit sees DXMT's free, and a real release could fault the queue);
+// - early: a buffer that leaves the device's set while a commit that uses it waits on an event;
+// - allocator: retire() of a chunk whose command buffer waits on an event, so its allocator is
+//   reset under a pending commit (last: Metal may then fault the queue);
+// - the AUDIT section counts one of each.
+// Then the cost, as a RESULT line: command buffers of 40 render encoders with 60 argument-buffer
+// textures each (out of 3,000 in the device's set) and two bound buffers, on a queue with the audit
+// and one without, alternating; the replays' and the commit's time per command buffer, and the
+// check's own time from the AUDIT section.
+
+#import <Metal/Metal.h>
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+#include "dxmt_gw2_mtl4_encoding.hpp"
+#include "dxmt_gw2_mtl4_queue.hpp"
+#include "dxmt_gw2_residency.hpp"
+#include "dxmt_gw2_residency_audit.hpp"
+#include "dxmt_gw2_stats.hpp"
+extern "C" {
+#include "winemetal_thunks.h"
+}
+
+using namespace dxmt::gw2;
+
+static int failures = 0;
+#define CHECK(cond, ...)                                                                           \
+  do {                                                                                             \
+    if (!(cond)) {                                                                                 \
+      std::printf("FAIL %s:%d: %s: ", __FILE__, __LINE__, #cond);                                  \
+      std::printf(__VA_ARGS__);                                                                    \
+      std::printf("\n");                                                                           \
+      failures++;                                                                                  \
+    }                                                                                              \
+  } while (0)
+
+// --- what DXMT's statistics and Metal 4 modules provide
+static SectionFn g_audit_section = nullptr;
+namespace dxmt::gw2 {
+void
+registerSection(const char *name, SectionFn fn) {
+  if (std::string(name) == "AUDIT")
+    g_audit_section = fn;
+}
+bool
+statsEnabled() {
+  return true;
+}
+bool
+metal4Active() {
+  return true;
+}
+} // namespace dxmt::gw2
+
+template <typename T>
+static obj_handle_t
+H(T object) {
+  return (obj_handle_t)(uintptr_t)(__bridge void *)object;
+}
+
+// stderr (the shim's Logger::err) into a file while `fn` runs; returns what it wrote
+template <typename Fn>
+static std::string
+captureErr(Fn fn) {
+  std::fflush(stderr);
+  FILE *tmp = std::tmpfile();
+  int saved = dup(2);
+  dup2(fileno(tmp), 2);
+  fn();
+  std::fflush(stderr);
+  dup2(saved, 2);
+  close(saved);
+  std::string text;
+  std::rewind(tmp);
+  char buf[4096];
+  size_t n;
+  while ((n = std::fread(buf, 1, sizeof(buf), tmp)) > 0)
+    text.append(buf, n);
+  std::fclose(tmp);
+  return text;
+}
+
+template <typename T>
+static std::string
+hex(T object) {
+  char text[32];
+  std::snprintf(text, sizeof(text), "%#llx", (unsigned long long)H(object));
+  return text;
+}
+
+static unsigned
+countLines(const std::string &text, const char *needle) {
+  unsigned n = 0;
+  for (size_t at = text.find(needle); at != std::string::npos; at = text.find(needle, at + 1))
+    n++;
+  return n;
+}
+
+static id<MTLDevice> g_device;
+
+static id<MTLTexture>
+newTexture(NSUInteger size) {
+  MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                              width:size
+                                                                             height:size
+                                                                          mipmapped:NO];
+  d.storageMode = MTLStorageModePrivate;
+  d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+  d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+  return [g_device newTextureWithDescriptor:d];
+}
+
+static id<MTLBuffer>
+newBuffer(NSUInteger length) {
+  return [g_device newBufferWithLength:length
+                               options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+}
+
+// into the device's set, as BufferAllocation and Texture::allocate add them
+static void
+deviceAdd(id<MTLResource> resource) {
+  obj_handle_t handles[2] = {H(resource), 0};
+  bool added = residencyAdd(WMT::Device{H(g_device)}, handles, 2, resource.allocatedSize);
+  CHECK(added, "residencyAdd refused an allocation");
+}
+
+static void
+deviceRemove(id<MTLResource> resource) {
+  obj_handle_t handles[2] = {H(resource), 0};
+  residencyRemove(handles, 2, resource.allocatedSize);
+}
+
+// the bytes arenas: shared buffers in no set but the chunk's, alive until the test ends
+static std::vector<id<MTLBuffer>> g_arenas;
+static Mtl4Encoding::BytesAllocator
+bytesAllocator() {
+  return [](uint64_t size) {
+    id<MTLBuffer> buffer = newBuffer(size);
+    g_arenas.push_back(buffer);
+    return Mtl4Encoding::Bytes{WMT::Buffer{H(buffer)}, 0, false};
+  };
+}
+
+static WMTRenderPassInfo
+passInfo(id<MTLTexture> target) {
+  WMTRenderPassInfo info{};
+  info.colors[0].texture = H(target);
+  info.colors[0].load_action = WMTLoadActionClear;
+  info.colors[0].store_action = WMTStoreActionStore;
+  info.default_raster_sample_count = 1;
+  info.render_target_array_length = 0;
+  info.render_target_width = uint32_t(target.width);
+  info.render_target_height = uint32_t(target.height);
+  return info;
+}
+
+// packets that live as long as the replay reads them
+static wmtcmd_render_setbuffer
+setFragmentBuffer(id<MTLBuffer> buffer, uint8_t index, uint16_t flags) {
+  wmtcmd_render_setbuffer cmd{};
+  cmd.type = WMTRenderCommandSetFragmentBuffer;
+  WMT::setPacketFlags(cmd, flags);
+  cmd.next.set(nullptr);
+  cmd.buffer = H(buffer);
+  cmd.offset = 0;
+  cmd.index = index;
+  return cmd;
+}
+
+static wmtcmd_render_useresource
+useResource(id<MTLResource> resource, uint16_t flags) {
+  wmtcmd_render_useresource cmd{};
+  cmd.type = WMTRenderCommandUseResource;
+  WMT::setPacketFlags(cmd, flags);
+  cmd.next.set(nullptr);
+  cmd.resource = H(resource);
+  cmd.usage = WMTResourceUsageRead;
+  cmd.stages = WMTRenderStageFragment;
+  return cmd;
+}
+
+// waits for chunk `seq` and retires it; false if a commit failed
+static bool
+finish(Mtl4Queue &queue, uint64_t seq) {
+  bool ok = true;
+  for (auto *commit : queue.wait(seq))
+    ok = ok && !commit->feedback.error;
+  queue.retire(seq);
+  return ok;
+}
+
+// the AUDIT section's field `name`, or -1
+static long
+field(const std::string &section, const char *name) {
+  std::string key = std::string(" ") + name + "=";
+  size_t at = (" " + section).find(key);
+  if (at == std::string::npos)
+    return -1;
+  return std::strtol(section.c_str() + at + key.size() - 1, nullptr, 10);
+}
+
+static double
+fieldDouble(const std::string &section, const char *name) {
+  std::string key = std::string(" ") + name + "=";
+  size_t at = (" " + section).find(key);
+  return at == std::string::npos ? -1 : std::strtod(section.c_str() + at + key.size() - 1, nullptr);
+}
+
+// --- the cost: `encoders` render encoders, each with `per_encoder` argument-buffer textures of
+// `textures` (a WMT_CMD_RESIDENT UseResource each, as DXMT encodes them with the audit on) and two
+// bound buffers; one command buffer per chunk
+// each command buffer's replays (encoders created, packets replayed, ended) and its commit, in µs
+struct Times {
+  std::vector<double> replay, commit;
+};
+
+static Times
+costRun(Mtl4Queue &queue, uint64_t first_seq, unsigned chunks, const std::vector<id<MTLTexture>> &textures,
+        id<MTLTexture> target, id<MTLBuffer> bound) {
+  constexpr unsigned kEncoders = 40, kPerEncoder = 60;
+  std::vector<wmtcmd_render_useresource> uses(kEncoders * kPerEncoder);
+  std::vector<wmtcmd_render_setbuffer> binds(kEncoders * 2);
+  Times times;
+  for (unsigned c = 0; c < chunks; c++) {
+    uint64_t seq = first_seq + c;
+    for (unsigned e = 0; e < kEncoders; e++) {
+      for (unsigned i = 0; i < kPerEncoder; i++) {
+        auto &cmd = uses[e * kPerEncoder + i];
+        cmd = useResource(textures[(c * 977 + e * kPerEncoder + i) % textures.size()], WMT_CMD_RESIDENT);
+        if (i)
+          uses[e * kPerEncoder + i - 1].next.set(&cmd);
+      }
+      binds[e * 2] = setFragmentBuffer(bound, 0, WMT_CMD_RESIDENT);
+      binds[e * 2 + 1] = setFragmentBuffer(bound, 1, WMT_CMD_RESIDENT);
+      binds[e * 2].next.set(&binds[e * 2 + 1]);
+      binds[e * 2 + 1].next.set(&uses[e * kPerEncoder]);
+    }
+    {
+      Mtl4Encoding encoding(queue, seq, bytesAllocator(), 1000 + seq);
+      encoding.open(); // the command buffer and its arena outside the times
+      auto start = std::chrono::steady_clock::now();
+      auto info = passInfo(target);
+      for (unsigned e = 0; e < kEncoders; e++) {
+        info.colors[0].load_action = e ? WMTLoadActionLoad : WMTLoadActionClear;
+        auto encoder = encoding.renderCommandEncoder(info, WMT_MTL4_NO_ATTACHMENT_RESIDENCY);
+        encoder.encodeCommands((const wmtcmd_render_nop *)&binds[e * 2]);
+        encoder.endEncoding();
+      }
+      auto replayed = std::chrono::steady_clock::now();
+      encoding.commitOpen();
+      auto committed = std::chrono::steady_clock::now();
+      times.replay.push_back(std::chrono::duration<double, std::micro>(replayed - start).count());
+      times.commit.push_back(std::chrono::duration<double, std::micro>(committed - replayed).count());
+    }
+    CHECK(finish(queue, seq), "cost chunk %llu: a GPU error", (unsigned long long)seq);
+  }
+  return times;
+}
+
+static double
+median(std::vector<double> v) {
+  std::sort(v.begin(), v.end());
+  return v.empty() ? 0 : v[v.size() / 2];
+}
+
+int
+main() {
+  @autoreleasepool {
+    g_device = MTLCreateSystemDefaultDevice();
+    if (!g_device) {
+      std::printf("no Metal device: skipped\n");
+      return 77;
+    }
+    WMT::Device device{H(g_device)};
+    if (device.metal4Support() != WMTMetal4Supported) {
+      std::printf("no Metal 4 here: skipped\n");
+      return 77;
+    }
+    // the device's set, as a D3D11 device's first queue makes it
+    id<MTLCommandQueue> queue3 = [g_device newCommandQueue];
+    residencyAttachQueue(device, WMT::CommandQueue{H(queue3)});
+    CHECK(residencySetHandle() != 0, "no device residency set");
+    if (!residencySetHandle())
+      return 1;
+
+    Mtl4Queue queue(device, 4, true);
+    CHECK(queue.valid(), "Mtl4Queue isn't valid");
+    if (!queue.valid())
+      return 1;
+    CHECK(residencyAttachMtl4Queue(device, queue.queue()), "the device's set wasn't attached to the Metal 4 queue");
+    CHECK(!residencyAuditOn(), "the audit's hooks are on before any queue took it");
+    queue.setAudit(newResidencyAudit(residencySetHandle()));
+    CHECK(residencyAuditOn() && g_audit_section, "the audit isn't on, or has no AUDIT section");
+    if (!g_audit_section)
+      return 1;
+    g_audit_section(2000, 120); // start the window
+
+    uint64_t seq = 0;
+    id<MTLTexture> resident_target = newTexture(256);
+    deviceAdd(resident_target);
+    id<MTLBuffer> resident_buffer = newBuffer(4096);
+    deviceAdd(resident_buffer);
+    id<MTLTexture> sampled = newTexture(64);
+    deviceAdd(sampled);
+    id<MTLBuffer> chunk_only = newBuffer(4096);
+
+    // --- a clean frame
+    std::string text = captureErr([&] {
+      seq++;
+      Mtl4Encoding encoding(queue, seq, bytesAllocator(), seq);
+      auto info = passInfo(resident_target);
+      auto encoder = encoding.renderCommandEncoder(info, WMT_MTL4_NO_ATTACHMENT_RESIDENCY);
+      auto bind = setFragmentBuffer(resident_buffer, 0, WMT_CMD_RESIDENT);
+      auto use = useResource(sampled, WMT_CMD_RESIDENT);
+      bind.next.set(&use);
+      encoder.encodeCommands((const wmtcmd_render_nop *)&bind);
+      float bytes[4] = {1, 2, 3, 4};
+      encoder.setFragmentBytes(bytes, sizeof(bytes), 1);
+      encoder.endEncoding();
+      auto blit = encoding.blitCommandEncoder();
+      wmtcmd_blit_fillbuffer fill{};
+      fill.type = WMTBlitCommandFillBuffer;
+      fill.next.set(nullptr);
+      fill.buffer = H(chunk_only);
+      fill.offset = 0;
+      fill.length = 4096;
+      fill.value = 7;
+      blit.encodeCommands((const wmtcmd_blit_nop *)&fill);
+      blit.endEncoding();
+      encoding.commitOpen();
+      CHECK(finish(queue, seq), "clean frame: a GPU error");
+    });
+    CHECK(countLines(text, "AUDIT:") == 0, "clean frame: %u AUDIT lines:\n%s", countLines(text, "AUDIT:"),
+          text.c_str());
+    std::string section = g_audit_section(2000, 120);
+    std::printf("clean frame: AUDIT %s\n", section.c_str());
+    CHECK(field(section, "commits") == 1 && field(section, "unique") >= 5,
+          "clean frame: the section saw %ld commits and %ld allocations, want 1 and at least 5 (target, buffer, "
+          "sampled texture, arena, fill)",
+          field(section, "commits"), field(section, "unique"));
+    for (const char *name : {"noset", "removed", "released", "early", "allocator", "dropped"})
+      CHECK(field(section, name) == 0, "clean frame: %s=%ld", name, field(section, name));
+
+    // --- noset: an attachment no set holds, left out of the chunk's set
+    id<MTLTexture> loose_target = newTexture(256);
+    text = captureErr([&] {
+      seq++;
+      Mtl4Encoding encoding(queue, seq, bytesAllocator(), seq);
+      auto info = passInfo(loose_target);
+      auto encoder = encoding.renderCommandEncoder(info, WMT_MTL4_NO_ATTACHMENT_RESIDENCY);
+      encoder.endEncoding();
+      encoding.commitOpen();
+      finish(queue, seq); // no GPU error expected or required: an attachment outside every set didn't fault (#353's probes)
+    });
+    std::printf("noset: %s", text.c_str());
+    CHECK(countLines(text, "AUDIT: in no residency set at the commit: color attachment") == 1 &&
+              text.find("left to another set") != std::string::npos,
+          "noset: want one AUDIT line for the color attachment:\n%s", text.c_str());
+
+    // --- removed: a WMT_CMD_RESIDENT buffer that leaves the device's set before the commit
+    id<MTLBuffer> leaving = newBuffer(8192);
+    deviceAdd(leaving);
+    text = captureErr([&] {
+      seq++;
+      Mtl4Encoding encoding(queue, seq, bytesAllocator(), seq);
+      auto info = passInfo(resident_target);
+      auto encoder = encoding.renderCommandEncoder(info, WMT_MTL4_NO_ATTACHMENT_RESIDENCY);
+      auto bind = setFragmentBuffer(leaving, 0, WMT_CMD_RESIDENT);
+      encoder.encodeCommands((const wmtcmd_render_nop *)&bind);
+      encoder.endEncoding();
+      deviceRemove(leaving);
+      encoding.commitOpen();
+      finish(queue, seq);
+    });
+    std::printf("removed: %s", text.c_str());
+    CHECK(countLines(text, "AUDIT: in no residency set at the commit: it left the device's set after it was encoded: "
+                           "bound buffer") == 1 &&
+              text.find(hex(leaving)) != std::string::npos,
+          "removed: want one AUDIT line for the bound buffer %s:\n%s", hex(leaving).c_str(), text.c_str());
+
+    // --- released: freed by DXMT after it was encoded
+    id<MTLBuffer> freed = newBuffer(12288);
+    deviceAdd(freed);
+    text = captureErr([&] {
+      seq++;
+      Mtl4Encoding encoding(queue, seq, bytesAllocator(), seq);
+      auto info = passInfo(resident_target);
+      auto encoder = encoding.renderCommandEncoder(info, WMT_MTL4_NO_ATTACHMENT_RESIDENCY);
+      auto bind = setFragmentBuffer(freed, 2, WMT_CMD_RESIDENT);
+      encoder.encodeCommands((const wmtcmd_render_nop *)&bind);
+      encoder.endEncoding();
+      deviceRemove(freed); // as BufferAllocation::free: out of the set, then DXMT's reference goes
+      obj_handle_t handle = H(freed);
+      residencyAuditFreed(&handle, 1);
+      encoding.commitOpen();
+      finish(queue, seq);
+    });
+    std::printf("released: %s", text.c_str());
+    CHECK(countLines(text, "AUDIT: freed by DXMT after it was encoded: bound buffer") == 1 &&
+              countLines(text, "AUDIT:") == 1,
+          "released: want one AUDIT line, for the freed bound buffer:\n%s", text.c_str());
+
+    // --- early: a buffer leaves the device's set while a commit that uses it waits on an event
+    id<MTLBuffer> early = newBuffer(16384);
+    deviceAdd(early);
+    id<MTLSharedEvent> gate = [g_device newSharedEvent];
+    text = captureErr([&] {
+      seq++;
+      Mtl4Encoding encoding(queue, seq, bytesAllocator(), seq);
+      encoding.encodeWaitForEvent(WMT::Event{H(gate)}, 1);
+      auto info = passInfo(resident_target);
+      auto encoder = encoding.renderCommandEncoder(info, WMT_MTL4_NO_ATTACHMENT_RESIDENCY);
+      auto bind = setFragmentBuffer(early, 3, WMT_CMD_RESIDENT);
+      encoder.encodeCommands((const wmtcmd_render_nop *)&bind);
+      encoder.endEncoding();
+      encoding.commitOpen();
+      deviceRemove(early); // the GPU hasn't started the commit: the event holds it
+      gate.signaledValue = 1;
+      finish(queue, seq);
+    });
+    std::printf("early: %s", text.c_str());
+    CHECK(countLines(text, "AUDIT: left the device's residency set while a commit that uses it may still run: bound "
+                           "buffer") == 1 &&
+              countLines(text, "AUDIT:") == 1,
+          "early: want one AUDIT line, for the bound buffer:\n%s", text.c_str());
+
+    // --- the cost, before the allocator case (after it, Metal may refuse this queue's work)
+    std::vector<id<MTLTexture>> many;
+    for (unsigned i = 0; i < 3000; i++) {
+      many.push_back(newTexture(16));
+      deviceAdd(many.back());
+    }
+    section = g_audit_section(2000, 120);
+    std::printf("planted: AUDIT %s\n", section.c_str());
+    for (const char *name : {"noset", "removed", "released", "early"})
+      CHECK(field(section, name) == 1, "the planted cases: %s=%ld, want 1", name, field(section, name));
+    CHECK(field(section, "allocator") == 0, "the planted cases: allocator=%ld", field(section, "allocator"));
+    // alternating rounds of 25 chunks on the audited queue and on one without the audit (the replays
+    // get no log); medians per command buffer
+    Times on, off;
+    {
+      Mtl4Queue plain(device, 4, true);
+      CHECK(residencyAttachMtl4Queue(device, plain.queue()), "second queue: the device's set wasn't attached");
+      uint64_t plain_seq = 0;
+      text = captureErr([&] {
+        auto add = [](Times &to, const Times &from) {
+          to.replay.insert(to.replay.end(), from.replay.begin(), from.replay.end());
+          to.commit.insert(to.commit.end(), from.commit.begin(), from.commit.end());
+        };
+        for (unsigned round = 0; round < 8; round++) {
+          for (unsigned half = 0; half < 2; half++) {
+            if ((round + half) % 2 == 0) {
+              add(on, costRun(queue, seq + 1, 25, many, resident_target, resident_buffer));
+              seq += 25;
+            } else {
+              add(off, costRun(plain, plain_seq + 1, 25, many, resident_target, resident_buffer));
+              plain_seq += 25;
+            }
+          }
+        }
+      });
+    }
+    section = g_audit_section(2000, 120);
+    CHECK(countLines(text, "AUDIT:") == 0, "cost run: AUDIT lines:\n%s", text.c_str());
+    CHECK(field(section, "commits") == 200 && field(section, "dropped") == 0, "cost run: AUDIT %s", section.c_str());
+    std::printf("RESULT cost per command buffer (40 encoders, %ld allocations noted, %ld after merging repeats; medians "
+                "of 200, alternating): replay %.0f us without the audit, %.0f with it; commit %.0f us without, %.0f "
+                "with; the check inside the commit %.0f us (mean; max %.0f)\n",
+                field(section, "refs") / 200, field(section, "unique") / 200, median(off.replay), median(on.replay),
+                median(off.commit), median(on.commit), fieldDouble(section, "us"), fieldDouble(section, "max"));
+
+    // --- allocator: retire() while the chunk's command buffer waits on an event
+    id<MTLSharedEvent> hold = [g_device newSharedEvent];
+    text = captureErr([&] {
+      seq++;
+      {
+        Mtl4Encoding encoding(queue, seq, bytesAllocator(), seq);
+        encoding.encodeWaitForEvent(WMT::Event{H(hold)}, 1);
+        auto blit = encoding.blitCommandEncoder();
+        wmtcmd_blit_fillbuffer fill{};
+        fill.type = WMTBlitCommandFillBuffer;
+        fill.next.set(nullptr);
+        fill.buffer = H(chunk_only);
+        fill.offset = 0;
+        fill.length = 4096;
+        fill.value = 9;
+        blit.encodeCommands((const wmtcmd_blit_nop *)&fill);
+        blit.endEncoding();
+        encoding.commitOpen();
+      }
+      queue.retire(seq); // without wait(): the allocator is reset under the pending commit
+      hold.signaledValue = 1;
+      queue.waitIdle();
+    });
+    std::printf("allocator: %s", text.c_str());
+    CHECK(countLines(text, "AUDIT: the command allocator was reset while a command buffer that took memory from it "
+                           "hadn't completed") == 1,
+          "allocator: want one AUDIT line:\n%s", text.c_str());
+
+    section = g_audit_section(2000, 120);
+    std::printf("allocator: AUDIT %s\n", section.c_str());
+    CHECK(field(section, "noset") == 0 && field(section, "allocator") == 1,
+          "the allocator case: AUDIT %s", section.c_str());
+  }
+  std::printf("%s (%d failures)\n", failures ? "FAILED" : "passed", failures);
+  return failures ? 1 : 0;
+}

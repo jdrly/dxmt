@@ -600,12 +600,41 @@ public:
       cmd.stages = GetStagesFromResidencyMask(requested);
     }
   }
+  // gw2 (#375): DXMT_MTL4_RESIDENCY_AUDIT: `resource` is in the device's residency set, so makeResident
+  // emits nothing for it; with the audit on, a UseResource that Metal 4's replay only notes
+  // (WMT_CMD_RESIDENT), once per encoder as makeResident's own (`state`: one the set makes unused)
+  template <PipelineStage stage, PipelineKind kind>
+  void
+  gw2AuditResident(WMT::Resource resource, DXMT_RESOURCE_RESIDENCY_STATE &state, bool read, bool write) {
+    if (!gw2::residencyAuditOn())
+      return;
+    DXMT_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, read, write);
+    if (!CheckResourceResidency(state, currentEncoder()->id, requested))
+      return;
+    if constexpr (stage == PipelineStage::Compute) {
+      auto &cmd = encodeComputeCommand<wmtcmd_compute_useresource>();
+      cmd.type = WMTComputeCommandUseResource;
+      cmd.resource = resource;
+      cmd.usage = GetUsageFromResidencyMask(requested);
+      WMT::setPacketFlags(cmd, WMT_CMD_RESIDENT);
+    } else {
+      auto &cmd = encodeRenderCommand<wmtcmd_render_useresource>();
+      cmd.type = WMTRenderCommandUseResource;
+      cmd.resource = resource;
+      cmd.usage = GetUsageFromResidencyMask(requested);
+      cmd.stages = GetStagesFromResidencyMask(requested);
+      WMT::setPacketFlags(cmd, WMT_CMD_RESIDENT);
+    }
+  }
+
   template <PipelineStage stage, PipelineKind kind>
   void
   makeResident(Counter *counter) {
     auto allocation = getCounterAllocation(counter)->buffer();
-    if (allocation->gw2Resident) // gw2 (#29): the residency set keeps it resident
+    if (allocation->gw2Resident) { // gw2 (#29): the residency set keeps it resident
+      gw2AuditResident<stage, kind>(allocation->buffer(), allocation->residencyState, true, true); // gw2 (#375)
       return;
+    }
     uint64_t encoder_id = currentEncoder()->id;
     DXMT_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, true, true);
     if (CheckResourceResidency(allocation->residencyState, encoder_id, requested)) {
@@ -616,8 +645,10 @@ public:
   void
   makeResident(Buffer *buffer, bool read = true, bool write = false) {
     auto allocation = buffer->current();
-    if (allocation->gw2Resident) // gw2 (#29)
+    if (allocation->gw2Resident) { // gw2 (#29)
+      gw2AuditResident<stage, kind>(allocation->buffer(), allocation->residencyState, read, write); // gw2 (#375)
       return;
+    }
     uint64_t encoder_id = currentEncoder()->id;
     DXMT_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, read, write);
     if (CheckResourceResidency(allocation->residencyState, encoder_id, requested)) {
@@ -628,8 +659,10 @@ public:
   void
   makeResident(Buffer *buffer, uint64_t viewId, bool read = true, bool write = false) {
     auto allocation = buffer->current();
-    if (allocation->gw2Resident) // gw2 (#29): a view of a buffer in the set
+    if (allocation->gw2Resident) { // gw2 (#29): a view of a buffer in the set
+      gw2AuditResident<stage, kind>(allocation->buffer(), allocation->residencyState, read, write); // gw2 (#375)
       return;
+    }
     uint64_t encoder_id = currentEncoder()->id;
     DXMT_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, read, write);
     if (CheckResourceResidency(buffer->residency(viewId, allocation), encoder_id, requested)) {
@@ -640,8 +673,13 @@ public:
   void
   makeResident(Texture *texture, uint64_t viewId, bool read = true, bool write = false) {
     auto allocation = texture->current();
-    if (allocation->gw2Resident) // gw2 (#29): views share the texture's memory, which the set holds
+    if (allocation->gw2Resident) { // gw2 (#29): views share the texture's memory, which the set holds
+      if (gw2::residencyAuditOn()) { // gw2 (#375)
+        auto &view = texture->view(viewId, allocation);
+        gw2AuditResident<stage, kind>(view.texture, view.residency, read, write);
+      }
       return;
+    }
     uint64_t encoder_id = currentEncoder()->id;
     DXMT_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, read, write);
     auto &view = texture->view(viewId, allocation);

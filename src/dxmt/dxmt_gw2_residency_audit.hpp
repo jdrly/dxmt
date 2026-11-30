@@ -1,0 +1,82 @@
+#pragma once
+
+// gw2 (#375): DXMT_MTL4_RESIDENCY_AUDIT (off unless exactly "1"): on the Metal 4 path, DXMT checks
+// what each command buffer uses against what Metal holds resident for it, in the player's own
+// session (#353: page faults in the frame's first command buffer that nobody can reproduce, and
+// Metal's validation layer stops GW2 before DXMT makes a device).
+//
+// - What a command buffer uses: Metal 4's replays (src/winemetal/unix/mtl4.c) note every allocation
+//   their packets and render passes name, as the residency sets see it (a view's parent, a
+//   buffer-backed texture's buffer, a heap), including what they leave to another set: attachments
+//   under WMT_MTL4_NO_ATTACHMENT_RESIDENCY, WMT_CMD_RESIDENT packets, the bytes arena with
+//   WMT_MTL4_BYTES_RESIDENT. What an argument buffer points at and the device's set holds has no
+//   packet otherwise: with the audit on, ArgumentEncodingContext encodes a WMT_CMD_RESIDENT
+//   UseResource for it (once per encoder), which the replay notes and Metal never sees.
+// - At each commit (Mtl4Queue::commit, after the device set's and the chunk set's commits, before the
+//   queue commit) one bridge call asks Metal which of the sets this command buffer sees hold each
+//   allocation: the device's set (on the queue), the chunk's set (if the command buffer uses it), and
+//   a set the command buffer uses directly (the layer's, for a Metal 4 present). In none: a violation.
+// - What happened to an allocation is kept per Metal handle: its device-set adds and removes
+//   (residency.cpp) and DXMT's frees (BufferAllocation::free, TextureAllocation::free), each with
+//   the frame (the encode thread's last chunk's) and an event clock, and the last commit that used
+//   it. A violation is one of:
+//     noset     in no set at the commit;
+//     removed   in no set at the commit, and it left the device's set after it was encoded;
+//     released  DXMT freed it after it was encoded (Metal isn't asked: the handle may dangle);
+//     early     it left the device's set, or DXMT freed it, while a commit that used it hadn't
+//               completed (the queue's event is below that commit's value);
+//     allocator the chunk's command allocator was reset while one of its command buffers (any of
+//               the chunk's, the split-off ones too) hadn't completed or was still open, or a chunk
+//               began on an allocator that wasn't reset since its last use.
+//   A rename (rename queues, the Map fast path's pages) that hands an allocation back reuses it
+//   alive, which is no residency change; one that frees it (the trim) is a free.
+// - The first 20 violations of the process each log one `AUDIT:` line (Logger::err); after them only
+//   the AUDIT section counts.
+// - The AUDIT section (2 s, with DXMT_STATS): commits= refs=<allocations noted> unique=<after
+//   merging repeats> noset= removed= released= early= allocator= dropped=<notes past the log's
+//   capacity> us=<the check's mean µs per commit> max=<its longest>.
+// - Off: the replays get no log (one null check where they name an allocation), the queue has no
+//   audit object (one null check per commit, begin and retire), and the hooks below are one relaxed
+//   load each.
+
+#include "winemetal.h"
+#include <atomic>
+#include <cstdint>
+#include <memory>
+
+namespace dxmt::gw2 {
+
+class Mtl4Audit;
+
+extern std::atomic<bool> g_residency_audit;
+
+// DXMT_MTL4_RESIDENCY_AUDIT=1 (read once)
+bool residencyAuditRequested();
+
+// The audit runs: requested, and a Metal 4 queue took it (newResidencyAudit)
+inline bool
+residencyAuditOn() {
+  return g_residency_audit.load(std::memory_order_relaxed);
+}
+
+// A Metal 4 queue's checks (Mtl4Queue::setAudit), with `device_set` the device's residency set (0:
+// none). Turns the hooks on and logs once.
+std::unique_ptr<Mtl4Audit> newResidencyAudit(obj_handle_t device_set);
+
+// residency.cpp: `count` handles (0s skipped) entered (`added`) or left the device's set
+void residencyAuditDeviceSetSlow(const obj_handle_t *handles, uint32_t count, bool added);
+inline void
+residencyAuditDeviceSet(const obj_handle_t *handles, uint32_t count, bool added) {
+  if (residencyAuditOn())
+    residencyAuditDeviceSetSlow(handles, count, added);
+}
+
+// BufferAllocation::free, TextureAllocation::free: DXMT's last reference to these Metal objects goes
+void residencyAuditFreedSlow(const obj_handle_t *handles, uint32_t count);
+inline void
+residencyAuditFreed(const obj_handle_t *handles, uint32_t count) {
+  if (residencyAuditOn())
+    residencyAuditFreedSlow(handles, count);
+}
+
+} // namespace dxmt::gw2

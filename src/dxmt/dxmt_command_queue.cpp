@@ -230,11 +230,15 @@ CommandQueue::CommitChunkInternal(CommandChunk &chunk, uint64_t seq) {
     // changes and its feedback)
     void
     encode(gw2::Mtl4Queue &mtl4) override {
-      gw2::Mtl4Encoding encoding(mtl4, seq, [this](uint64_t size) {
-        bool resident = false;
-        auto [mapped, buffer, offset] = queue.AllocateArgumentBuffer(seq, size, &resident);
-        return gw2::Mtl4Encoding::Bytes{buffer, offset, resident};
-      });
+      gw2::Mtl4Encoding encoding(
+          mtl4, seq,
+          [this](uint64_t size) {
+            bool resident = false;
+            auto [mapped, buffer, offset] = queue.AllocateArgumentBuffer(seq, size, &resident);
+            return gw2::Mtl4Encoding::Bytes{buffer, offset, resident};
+          },
+          chunk.frame_ // gw2 (#375)
+      );
       chunk.encodeMetal4(encoding, queue.argument_encoding_ctx);
     }
   } encode{*this, chunk, seq};

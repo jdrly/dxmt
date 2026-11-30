@@ -250,6 +250,8 @@ WMT_RESERVED(200, "#363: was WMTSetThreadBasePrioritySelf (#151)")
 WMT_CALL(201, MTLResidencySet_allocationCount, _MTLResidencySet_allocationCount)
 /* gw2 (#277): DXMT_MTL4_PRESENT=done (#242), deleted with its call */
 WMT_RESERVED(202, "#277: was the call of DXMT_MTL4_PRESENT=done (#242)")
+/* gw2 (#375): DXMT_MTL4_RESIDENCY_AUDIT asks Metal which residency sets hold what a commit names */
+WMT_CALL(203, MTL4Audit_check, _MTL4Audit_check)
 
 /* clang-format on */
 

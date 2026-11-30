@@ -126,6 +126,8 @@ CommandQueue::gw2AttachSubmission(WMT::Device device) {
     else if (!gw2::residencyAttachMtl4Queue(device, mtl4->queue()))
       gw2::metal4Failed("attaching the residency set to the Metal 4 queue");
     else {
+      if (gw2::residencyAuditRequested()) // gw2 (#375): DXMT_MTL4_RESIDENCY_AUDIT, before the first chunk
+        mtl4->setAudit(gw2::newResidencyAudit(gw2::residencySetHandle()));
       submission_ = std::make_unique<Metal4Submission>(std::move(mtl4), event); // gw2 (#78)
       metal4_ = true;
       // gw2 (#204): the allocator policy in effect

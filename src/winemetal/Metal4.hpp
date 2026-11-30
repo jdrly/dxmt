@@ -174,6 +174,7 @@ public:
   useResource(Resource resource, WMTResourceUsage usage, WMTRenderStages stages) {
     struct wmtcmd_render_useresource cmd;
     cmd.type = WMTRenderCommandUseResource;
+    setPacketFlags(cmd, 0); // gw2 (#375): WMT_CMD_RESIDENT would only note it (the residency audit)
     cmd.next.set(nullptr);
     cmd.resource = resource;
     cmd.usage = usage;

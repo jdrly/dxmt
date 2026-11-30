@@ -84,6 +84,30 @@ struct Mtl4Tables {
   WMT::Reference<WMT::MTL4ArgumentTable> vertex, fragment, object, mesh, compute;
 };
 
+// gw2 (#375): DXMT_MTL4_RESIDENCY_AUDIT's checks (dxmt_gw2_residency_audit.cpp). A queue has one only
+// with the switch on (setAudit); with none, the queue and the encoding skip every call below.
+class Mtl4Audit {
+public:
+  virtual ~Mtl4Audit() = default;
+  // encode thread: what the encoding's binding state points at (WMTMtl4BindingState::audit)
+  virtual WMTMtl4AuditLog *log() = 0;
+  // encode thread: chunk `seq` of `frame` begins its next encoder (0 render, 1 compute, 2 blit); the
+  // audit numbers it in the log
+  virtual void encoder(uint64_t seq, uint64_t frame, unsigned kind) = 0;
+  // encode thread, Mtl4Queue::commit, after the sets' commits and before the queue commit: the log's
+  // allocations, of chunk `seq`'s command buffer `buffer` (1: its first), which uses `chunk_set` and
+  // `extra_set` (0: none) besides the queue's and is committed at `value` of `event`
+  virtual void beforeCommit(
+      uint64_t seq, unsigned buffer, obj_handle_t chunk_set, obj_handle_t extra_set, uint64_t value,
+      obj_handle_t event
+  ) = 0;
+  // a command allocator found in use: `what`, chunk `seq`'s command buffer `buffer` of `buffers`
+  // (0: none in particular), its value and the queue event's
+  virtual void allocator(
+      const char *what, uint64_t seq, unsigned buffer, unsigned buffers, uint64_t value, uint64_t reached
+  ) = 0;
+};
+
 // part 3: a chunk's binding-state counters, into the METAL4 section (encode thread)
 void metal4EncodeCounters(const WMTMtl4BindingState &state);
 
@@ -161,6 +185,18 @@ public:
   // slot's set (gw2 #153, DXMT_MTL4_DEVICE_RESIDENCY=1: if it has allocations).
   void commit(uint64_t seq);
 
+  // gw2 (#375): DXMT_MTL4_RESIDENCY_AUDIT, before the first chunk; null with it off
+  void
+  setAudit(std::unique_ptr<Mtl4Audit> audit) {
+    audit_ = std::move(audit);
+  }
+  Mtl4Audit *
+  audit() {
+    return audit_.get();
+  }
+  // gw2 (#375): chunk `seq`'s open command buffer uses `set` (the layer's, for a Metal 4 present)
+  void useResidencySet(uint64_t seq, WMT::ResidencySet set);
+
   // The residency set of chunk `seq`'s slot (WMTMtl4BindingState::residency_set)
   WMT::ResidencySet
   residency(uint64_t seq) {
@@ -228,6 +264,7 @@ private:
   struct Allocator {
     WMT::Reference<WMT::MTL4CommandAllocator> ref;
     uint64_t bytes = 0; // its size at its last reset (allocatedSize)
+    bool used = false;  // gw2 (#375), with the audit: a command buffer began on it since its last reset
   };
   struct Slot {
     Allocator allocator; // gw2 (#204), with the pool: only from the chunk's first begin() to its retire()
@@ -235,6 +272,7 @@ private:
     std::vector<Mtl4Commit *> commits; // committed, in order
     Mtl4Commit *open = nullptr;        // begun, not committed
     std::vector<Metal3Present> metal3; // gw2 (#227): committed Metal 3 presents, in order
+    obj_handle_t extra_set = 0;        // gw2 (#375): a set the open command buffer uses directly
   };
 
   Slot &
@@ -266,6 +304,7 @@ private:
   Mtl4Tables tables_;
   bool ready_ = false;
   bool allocator_pool_ = false; // gw2 (#204)
+  std::unique_ptr<Mtl4Audit> audit_; // gw2 (#375)
   std::atomic<uint32_t> allocators_{0};
   std::atomic<uint64_t> allocator_bytes_{0};
 

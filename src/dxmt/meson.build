@@ -38,6 +38,7 @@ dxmt_src += [
   'dxmt_gw2_map.cpp',
   'dxmt_gw2_rebind.cpp',
   'dxmt_gw2_residency.cpp',
+  'dxmt_gw2_residency_audit.cpp', # gw2 (#375)
   'dxmt_gw2_lifetime.cpp',
   'dxmt_gw2_recipe.cpp',
   'dxmt_gw2_warm.cpp',

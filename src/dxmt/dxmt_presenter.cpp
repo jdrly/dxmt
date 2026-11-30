@@ -267,9 +267,9 @@ Presenter::encodeCommandsMetal4(
   info.colors[0].texture = drawable.texture();
   // gw2 (#184): the layer's set on the present pass's command buffer (the only one that touches the
   // drawable), not on the queue: a queue takes at most 32 sets, and a program may make any number of
-  // swap chains
+  // swap chains. gw2 (#375): through the encoding, so the residency audit counts the set
   if (mtl4_layer_set_)
-    encoding.open().cmdbuf.useResidencySet(WMT::ResidencySet{mtl4_layer_set_.handle});
+    encoding.useResidencySet(WMT::ResidencySet{mtl4_layer_set_.handle});
   auto encoder = encoding.renderCommandEncoder(info, WMT_MTL4_NO_ATTACHMENT_RESIDENCY);
   wait_fences(encoder);
   encoder.setFragmentTexture(backbuffer, 0);

@@ -271,6 +271,11 @@ Mtl4Queue::begin(uint64_t seq) {
   auto *commit = acquire();
   if (!s.allocator.ref)
     s.allocator = takeAllocator(); // gw2 (#204): with the pool, the chunk's first command buffer
+  if (audit_) { // gw2 (#375): the chunk's first command buffer, on an allocator not reset since its last use
+    if (s.commits.empty() && s.allocator.used)
+      audit_->allocator("a chunk began on a command allocator that wasn't reset since its last use", seq, 0, 0, 0, 0);
+    s.allocator.used = true;
+  }
   commit->cmdbuf.begin(s.allocator.ref);
   s.open = commit;
   return *commit;
@@ -293,11 +298,28 @@ Mtl4Queue::commit(uint64_t seq) {
   commit->cmdbuf.end();
   commit->value = ++next_value_;
   s.commits.push_back(commit);
+  if (audit_) { // gw2 (#375): what it uses, against the sets it sees
+    const bool chunk_set = !mtl4DeviceResidencyRequested() || s.residency.allocationCount();
+    audit_->beforeCommit(
+        seq, unsigned(s.commits.size()), chunk_set ? s.residency.handle : 0, s.extra_set, commit->value, event_.handle
+    );
+  }
+  s.extra_set = 0;
   WMT::MTL4CommandBuffer cmdbuf = commit->cmdbuf;
   queue_.commit(&cmdbuf, 1, &commit->feedback, event_, commit->value);
   committed_value_.store(commit->value, std::memory_order_release);
   if (statsEnabled())
     g_commits.fetch_add(1, std::memory_order_relaxed);
+}
+
+// gw2 (#375)
+void
+Mtl4Queue::useResidencySet(uint64_t seq, WMT::ResidencySet set) {
+  auto &s = slot(seq);
+  if (!s.open)
+    return;
+  s.open->cmdbuf.useResidencySet(set);
+  s.extra_set = set.handle;
 }
 
 void
@@ -403,6 +425,17 @@ Mtl4Queue::wait(uint64_t seq) {
 void
 Mtl4Queue::retire(uint64_t seq) {
   auto &s = slot(seq);
+  // gw2 (#375): the allocator is reset below; every command buffer of the chunk must be done
+  if (audit_ && s.allocator.ref) {
+    const unsigned buffers = unsigned(s.commits.size());
+    for (unsigned i = 0; i < buffers; i++)
+      if (!s.commits[i]->done())
+        audit_->allocator("the command allocator was reset while a command buffer that took memory from it hadn't completed",
+                          seq, i + 1, buffers, s.commits[i]->value, event_.signaledValue());
+    if (s.open)
+      audit_->allocator("the command allocator was reset under an open command buffer", seq, buffers + 1, buffers + 1, 0,
+                        event_.signaledValue());
+  }
   for (auto *commit : s.commits)
     recycle(commit);
   s.commits.clear();
@@ -418,6 +451,7 @@ Mtl4Queue::retire(uint64_t seq) {
     return;
   // every command buffer that took memory from it has completed (wait), so it may be reset
   uint64_t bytes = s.allocator.ref.reset();
+  s.allocator.used = false; // gw2 (#375)
   if (statsEnabled())
     atomicMax(g_max_alloc_bytes, bytes);
   // its size at this reset replaces its last one in the sums (unsigned wrap-around gives the difference)

@@ -30,6 +30,7 @@
 // devmb=<MTLDevice currentAllocatedSize>.
 
 #include "Metal4.hpp"
+#include "dxmt_gw2_residency_audit.hpp" // gw2 (#375): its hooks, for the files that add, remove and free
 #include <cstdint>
 
 namespace dxmt::gw2 {
@@ -39,6 +40,9 @@ bool residencySetRequested();
 
 // The set exists (on, and started); allocations may be in it.
 bool residencyActive();
+
+// gw2 (#375): the set's handle while it is active, else 0 (the residency audit asks Metal about it)
+obj_handle_t residencySetHandle();
 
 // "1" (the set is on), "0" (DXMT_RESIDENCY_SET=0), "failed" (asked for but not available: macOS
 // before 15, or newResidencySet failed). For the startup line.

@@ -12,11 +12,14 @@ constexpr uint64_t kBytesArena = 256 * 1024;
 
 } // namespace
 
-Mtl4Encoding::Mtl4Encoding(Mtl4Queue &queue, uint64_t seq, BytesAllocator bytes) :
+Mtl4Encoding::Mtl4Encoding(Mtl4Queue &queue, uint64_t seq, BytesAllocator bytes, uint64_t frame) :
     queue_(queue),
     seq_(seq),
-    bytes_(std::move(bytes)) {
+    bytes_(std::move(bytes)),
+    frame_(frame) {
   state_.residency_set = queue_.residency(seq_).handle;
+  if (auto *audit = queue_.audit()) // gw2 (#375)
+    state_.audit.set(audit->log());
 }
 
 Mtl4Encoding::~Mtl4Encoding() {
@@ -63,6 +66,8 @@ Mtl4Encoding::prepare(Kind kind, uint32_t flags) {
   state_.flags = flags | bytes_flags_;
   if (state_.bytes_end - state_.bytes_offset < kBytesReserve)
     newArena(kBytesArena);
+  if (auto *audit = queue_.audit()) // gw2 (#375)
+    audit->encoder(seq_, frame_, unsigned(kind));
 }
 
 void
@@ -134,6 +139,12 @@ Mtl4Encoding::encodeSpatialScale(WMT::FXSpatialScaler scaler, WMT::Texture color
   WMT::MTL4CommandBuffer{commit.cmdbuf.handle}.encodeSpatialScale(
       scaler, color, output, fence, WMT::ResidencySet{state_.residency_set}
   );
+}
+
+void
+Mtl4Encoding::useResidencySet(WMT::ResidencySet set) {
+  open();
+  queue_.useResidencySet(seq_, set);
 }
 
 void

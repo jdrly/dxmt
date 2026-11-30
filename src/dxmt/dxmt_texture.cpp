@@ -199,6 +199,10 @@ TextureAllocation::free(){
     obj_handle_t handles[2] = {obj_.handle, buffer_.handle};
     gw2::residencyRemove(handles, 2, gw2ResidentBytes);
   }
+  { // gw2 (#375)
+    obj_handle_t handles[2] = {obj_.handle, buffer_.handle};
+    gw2::residencyAuditFreed(handles, 2);
+  }
 #ifdef __i386__
   wsi::aligned_free(mappedMemory);
 #endif
