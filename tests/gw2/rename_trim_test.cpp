@@ -1,5 +1,5 @@
 // gw2-test: pure
-// gw2-build: clang++ -std=c++20 -O1 -g -Wall -Wextra -Wno-unused-parameter -fsanitize=address -DGW2_TEST_REAL_ENV -DDXMT_PAGE_SIZE=4096 -include optional -Itests/gw2/shim -Isrc/dxmt -Isrc/util -Isrc/winemetal -Iinclude tests/gw2/rename_trim_test.cpp src/dxmt/dxmt_dynamic.cpp src/dxmt/dxmt_allocation.cpp src/dxmt/dxmt_gw2_map.cpp src/dxmt/dxmt_gw2_stats.cpp src/dxmt/dxmt_gw2_switches.cpp -o $OUT
+// gw2-build: clang++ -std=c++20 -O1 -g -Wall -Wextra -Wno-unused-parameter -fsanitize=address -DGW2_TEST_REAL_ENV -DDXMT_PAGE_SIZE=4096 -include optional -Itests/gw2/shim -Isrc/dxmt -Isrc/util -Isrc/winemetal -Iinclude tests/gw2/rename_trim_test.cpp src/dxmt/dxmt_dynamic.cpp src/dxmt/dxmt_allocation.cpp src/dxmt/dxmt_gw2_map.cpp src/dxmt/dxmt_gw2_stats.cpp src/dxmt/dxmt_gw2_switches.cpp src/dxmt/dxmt_staging.cpp -o $OUT
 // gw2-run: env DXMT_RENAME_TRIM=600 DXMT_STATS=0 "$OUT" on
 // gw2-run: env -u DXMT_RENAME_TRIM DXMT_STATS=1 "$OUT" off
 // gw2-run: env -u DXMT_RENAME_TRIM DXMT_STATS=0 "$OUT" none
@@ -19,12 +19,16 @@
 //   allocation they made is freed exactly once. First of all (#295), page growth of a buffer over 1 GiB
 //   returns without growing, and a 1 KiB buffer's still grows.
 // - off (DXMT_RENAME_TRIM unset, DXMT_STATS=1): the same burst and clock: the queue stays at its peak,
-//   swept is 0, nothing is freed.
+//   swept is 0, nothing is freed. gw2 (#375): first, an allocation a rename queue hands out again is
+//   reported to the residency audit's reuse hook with its kind (rename, or map-page on the Map fast
+//   path's renameImmediate; a staging resource's queue, src/dxmt/dxmt_staging.cpp: rename), and a new
+//   one isn't.
 // - none (both off): nothing is listed, so a walk counts nothing.
 //
 // Run it from the checkout's root (or through tests/gw2/run.zsh).
 
 #include "dxmt_dynamic.hpp"
+#include "dxmt_staging.hpp"
 #include "dxmt_gw2_map.hpp"
 #include <algorithm>
 #include <atomic>
@@ -83,6 +87,19 @@ freed() {
 }
 } // namespace
 
+// gw2 (#375): the residency audit, on, with its reuse hook recording the kinds dxmt_dynamic.cpp reports
+namespace {
+std::vector<std::string> g_reused;
+}
+namespace dxmt::gw2 {
+std::atomic<bool> g_residency_audit{true};
+void
+residencyAuditReusedSlow(const char *kind, const obj_handle_t *, uint32_t) {
+  std::lock_guard lock(g_mutex);
+  g_reused.push_back(kind);
+}
+} // namespace dxmt::gw2
+
 // --- the fakes: what dxmt_dynamic.cpp calls on a Buffer and a Texture, without Metal
 
 // A fake allocation has no Metal object or view; the destructors that would release one only link here.
@@ -120,6 +137,16 @@ Buffer::allocate(Flags<BufferAllocationFlag> flags, uint32_t page_size) {
   WMTBufferInfo info{};
   info.length = length_;
   return new BufferAllocation(device_, info, flags, page_size);
+}
+// gw2 (#375): a staging resource holds its Buffer by reference count
+void
+Buffer::incRef() {
+  refcount_.fetch_add(1u, std::memory_order_acquire);
+}
+void
+Buffer::decRef() {
+  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
+    delete this;
 }
 Rc<BufferAllocation>
 Buffer::rename(Rc<BufferAllocation> &&allocation) {
@@ -378,6 +405,33 @@ notListed(const char *what) {
 }
 } // namespace
 
+// gw2 (#375): an allocation a rename queue hands out again is reported to the residency audit with its
+// kind (DynamicBuffer::allocate and DynamicLinearTexture::allocate: rename; renameImmediate, the Map fast
+// path: map-page); a new one isn't
+void
+reuseReported() {
+  gw2::RenameClock clock;
+  TestBuffer b;
+  TestTexture t;
+  g_reused.clear();
+  b.rename(1, &clock); // nothing queued is free at coherent 0: new
+  t.rename(1, &clock);
+  CHECK(g_reused.empty(), "a new allocation was reported as reused (%zu)", g_reused.size());
+  b.dynamic->updateImmediateName(2, b.dynamic->allocate(1, &clock), 0, false); // the name queued at 1
+  b.dynamic->renameImmediate(3, 2, &clock);                                    // the name queued at 2
+  t.dynamic->updateImmediateName(2, t.dynamic->allocate(1, &clock), false);
+  std::vector<std::string> want = {"rename", "map-page", "rename"};
+  CHECK(g_reused == want, "reuse kinds: %zu reported, want rename, map-page, rename", g_reused.size());
+  // a staging resource's own queue (StagingResource::allocate, a Map that renames)
+  g_reused.clear();
+  Rc<StagingResource> staging = new StagingResource(WMT::Device{}, kPage, kPage, kPage);
+  auto fresh = staging->allocate(0); // nothing queued: new
+  CHECK(g_reused.empty(), "staging: a new allocation was reported as reused");
+  staging->updateImmediateName(1, fresh); // queues the first name, free at 1
+  staging->allocate(1);
+  CHECK(g_reused == std::vector<std::string>{"rename"}, "staging: %zu reported, want rename", g_reused.size());
+}
+
 int
 main(int argc, char **argv) {
   std::string mode = argc > 1 ? argv[1] : "";
@@ -391,6 +445,7 @@ main(int argc, char **argv) {
     otherQueue<TestTexture>("linear texture");
     destroyDuringWalks();
   } else if (mode == "off") {
+    reuseReported();
     peakKept<TestBuffer>("buffer");
     peakKept<TestTexture>("linear texture");
   } else if (mode == "none") {

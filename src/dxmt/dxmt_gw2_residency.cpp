@@ -68,6 +68,12 @@ residencySetRequested() {
   return on;
 }
 
+obj_handle_t
+residencySetHandle() {
+  auto &s = state();
+  return s.active.load(std::memory_order_acquire) ? s.set.handle : 0;
+}
+
 bool
 residencyActive() {
   return state().active.load(std::memory_order_acquire);
@@ -160,6 +166,7 @@ residencyAdd(WMT::Device device, const obj_handle_t *allocations, uint32_t count
     return false;
   std::lock_guard lock(s.mutex);
   MTLResidencySet_addAllocations(s.set.handle, handles, n);
+  residencyAuditDeviceSet(handles, n, true); // gw2 (#375)
   s.resident++;
   s.dirty.store(true, std::memory_order_release);
   if (statsEnabled()) {
@@ -182,6 +189,7 @@ residencyRemove(const obj_handle_t *allocations, uint32_t count, uint64_t bytes)
     return;
   std::lock_guard lock(s.mutex);
   MTLResidencySet_removeAllocations(s.set.handle, handles, n);
+  residencyAuditDeviceSet(handles, n, false); // gw2 (#375)
   s.resident--;
   s.dirty.store(true, std::memory_order_release);
   if (statsEnabled()) {
@@ -228,6 +236,7 @@ residencyAddPipeline(WMT::Device device, obj_handle_t pipeline) {
   if (s.pipelines[pipeline]++)
     return true;
   MTLResidencySet_addAllocations(s.set.handle, &pipeline, 1);
+  residencyAuditDeviceSet(&pipeline, 1, true); // gw2 (#375)
   s.resident++;
   s.dirty.store(true, std::memory_order_release);
   if (statsEnabled())
@@ -244,6 +253,7 @@ residencyRemovePipeline(obj_handle_t pipeline) {
     return;
   s.pipelines.erase(it);
   MTLResidencySet_removeAllocations(s.set.handle, &pipeline, 1);
+  residencyAuditDeviceSet(&pipeline, 1, false); // gw2 (#375)
   s.resident--;
   s.dirty.store(true, std::memory_order_release);
   if (statsEnabled())

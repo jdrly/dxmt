@@ -338,6 +338,8 @@ GetResidencyMask(PipelineStage type, bool read, bool write) {
   DXMT_UNREACHABLE;
 }
 
+#include "dxmt_gw2_audit_resident.hpp" // gw2 (#375): after the helpers it uses
+
 enum DXMT_ENCODER_LIST_OP {
   DXMT_ENCODER_LIST_OP_SWAP = 0,
   DXMT_ENCODER_LIST_OP_SYNCHRONIZE = 1,
@@ -604,8 +606,10 @@ public:
   void
   makeResident(Counter *counter) {
     auto allocation = getCounterAllocation(counter)->buffer();
-    if (allocation->gw2Resident) // gw2 (#29): the residency set keeps it resident
+    if (allocation->gw2Resident) { // gw2 (#29): the residency set keeps it resident
+      gw2::auditResident<stage, kind>(*this, allocation->buffer(), allocation->residencyState, true, true); // gw2 (#375)
       return;
+    }
     uint64_t encoder_id = currentEncoder()->id;
     DXMT_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, true, true);
     if (CheckResourceResidency(allocation->residencyState, encoder_id, requested)) {
@@ -616,8 +620,10 @@ public:
   void
   makeResident(Buffer *buffer, bool read = true, bool write = false) {
     auto allocation = buffer->current();
-    if (allocation->gw2Resident) // gw2 (#29)
+    if (allocation->gw2Resident) { // gw2 (#29)
+      gw2::auditResident<stage, kind>(*this, allocation->buffer(), allocation->residencyState, read, write); // gw2 (#375)
       return;
+    }
     uint64_t encoder_id = currentEncoder()->id;
     DXMT_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, read, write);
     if (CheckResourceResidency(allocation->residencyState, encoder_id, requested)) {
@@ -628,8 +634,10 @@ public:
   void
   makeResident(Buffer *buffer, uint64_t viewId, bool read = true, bool write = false) {
     auto allocation = buffer->current();
-    if (allocation->gw2Resident) // gw2 (#29): a view of a buffer in the set
+    if (allocation->gw2Resident) { // gw2 (#29): a view of a buffer in the set
+      gw2::auditResident<stage, kind>(*this, allocation->buffer(), allocation->residencyState, read, write); // gw2 (#375)
       return;
+    }
     uint64_t encoder_id = currentEncoder()->id;
     DXMT_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, read, write);
     if (CheckResourceResidency(buffer->residency(viewId, allocation), encoder_id, requested)) {
@@ -640,8 +648,13 @@ public:
   void
   makeResident(Texture *texture, uint64_t viewId, bool read = true, bool write = false) {
     auto allocation = texture->current();
-    if (allocation->gw2Resident) // gw2 (#29): views share the texture's memory, which the set holds
+    if (allocation->gw2Resident) { // gw2 (#29): views share the texture's memory, which the set holds
+      if (gw2::residencyAuditOn()) { // gw2 (#375)
+        auto &view = texture->view(viewId, allocation);
+        gw2::auditResident<stage, kind>(*this, view.texture, view.residency, read, write);
+      }
       return;
+    }
     uint64_t encoder_id = currentEncoder()->id;
     DXMT_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, read, write);
     auto &view = texture->view(viewId, allocation);

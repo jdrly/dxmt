@@ -112,6 +112,17 @@ MTL4CommandQueue_commit(
   UNIX_CALL(MTL4CommandQueue_commit, &params);
 }
 
+// gw2 (#375)
+WINEMETAL_API void
+MTL4Audit_check(const obj_handle_t *sets, uint32_t set_count, struct WMTMtl4AuditRecord *records, uint32_t count) {
+  struct unixcall_mtl4_audit_check params;
+  WMT_MEMPTR_SET(params.sets, sets);
+  params.set_count = set_count;
+  WMT_MEMPTR_SET(params.records, records);
+  params.count = count;
+  UNIX_CALL(MTL4Audit_check, &params);
+}
+
 WINEMETAL_API void
 MTL4CommandQueue_waitForDrawable(obj_handle_t queue, obj_handle_t drawable) {
   struct unixcall_generic_obj_obj_noret params;

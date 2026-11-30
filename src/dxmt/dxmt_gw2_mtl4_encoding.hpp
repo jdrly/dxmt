@@ -35,7 +35,8 @@ public:
   };
   using BytesAllocator = std::function<Bytes(uint64_t size)>;
 
-  Mtl4Encoding(Mtl4Queue &queue, uint64_t seq, BytesAllocator bytes);
+  // gw2 (#375): `frame`, the chunk's, for DXMT_MTL4_RESIDENCY_AUDIT's lines
+  Mtl4Encoding(Mtl4Queue &queue, uint64_t seq, BytesAllocator bytes, uint64_t frame = 0);
   ~Mtl4Encoding();
 
   Mtl4Encoding(const Mtl4Encoding &) = delete;
@@ -55,6 +56,10 @@ public:
   // gw2 (#56): an MTL4FXSpatialScaler's work into the open command buffer, outside any encoder; color's
   // and output's memory go into the chunk's residency set
   void encodeSpatialScale(WMT::FXSpatialScaler scaler, WMT::Texture color, WMT::Texture output, WMT::Fence fence);
+
+  // gw2 (#375): the open command buffer (begun if none is) uses `set` besides the queue's and the
+  // chunk's (the layer's, for a Metal 4 present); the residency audit counts it
+  void useResidencySet(WMT::ResidencySet set);
 
   // --- present (part 4)
   // the command buffers committed from now on wait for the drawable (the present pass's, and the
@@ -127,6 +132,7 @@ private:
   Mtl4Queue &queue_;
   uint64_t seq_;
   BytesAllocator bytes_;
+  uint64_t frame_; // gw2 (#375)
   uint64_t position_ = 0;
   std::vector<Segment> segments_;
   WMTMtl4BindingState state_{};

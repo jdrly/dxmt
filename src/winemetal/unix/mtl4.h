@@ -29,5 +29,6 @@ NTSTATUS _MTL4RenderCommandEncoder_encodeCommands(void *obj);
 NTSTATUS _MTL4ComputeCommandEncoder_encodeCommands(void *obj);
 NTSTATUS _MTL4ComputeCommandEncoder_encodeBlitCommands(void *obj);
 NTSTATUS _MTL4CommandEncoder_barrier(void *obj);
+NTSTATUS _MTL4Audit_check(void *obj); /* gw2 (#375) */
 
 #endif

@@ -85,6 +85,7 @@ BufferAllocation::free() {
     obj_handle_t handle = obj_.handle;
     gw2::residencyRemove(&handle, 1, info_.length);
   }
+  gw2::residencyAuditFreed(&obj_.handle, 1); // gw2 (#375)
   if (placed_buffer) {
     wsi::aligned_free(placed_buffer);
     placed_buffer = nullptr;

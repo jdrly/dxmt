@@ -1,4 +1,5 @@
 #include "dxmt_staging.hpp"
+#include "dxmt_gw2_residency_audit.hpp" // gw2 (#375)
 #include <cassert>
 
 namespace dxmt {
@@ -73,6 +74,10 @@ StagingResource::allocate(uint64_t coherent_seq_id) {
     }
     ret = entry.id;
     fifo.pop();
+    { // gw2 (#375): a queued allocation handed out again (Map then writes it)
+      obj_handle_t handle = buffer_pool[ret]->buffer().handle;
+      gw2::residencyAuditReused("rename", &handle, 1);
+    }
     break;
   }
   if (ret == ~0ull) {

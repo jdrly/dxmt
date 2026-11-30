@@ -40,8 +40,9 @@ commit, not a rebase tool.
   - *Shipped, unset* means the code is in the DLL and the fork's default applies.
   - *Not in play* means a diagnostic nobody turns on, or code that is gone at head.
   - 0.2.1 bundles my fork at `da80816` (#339), by the release notes of `v0.2.1-rc.1`. Of the
-    commits after it, #358 and the sync of #355 change the DLLs. #358 adds the only new switch,
-    so every switch below is in 0.2.1 except `DXMT_MTL4_PRESENT_FENCES`.
+    commits after it, #358, #375 and the sync of #355 change the DLLs. #358 and #375 add the only
+    new switches, so every switch below is in 0.2.1 except `DXMT_MTL4_PRESENT_FENCES` and
+    `DXMT_MTL4_RESIDENCY_AUDIT`.
 - **App names it.** Where the app's `arm64` branch has the variable's name. *Release* is
   `rules_text` or `game_env`. *Dev list* is `DEV_SWITCHES` or `DEV_ROWS`, which only a
   development build reads. *Gone list* is `DEV_GONE`. Dropping a switch that the release or the
@@ -53,7 +54,7 @@ commit, not a rebase tool.
 
 ## Topics
 
-38 topics, 177 commits.
+39 topics, 177 commits.
 
 | Topic | Commits | What it does | Switches (fork default) | 0.2.1 | App names it | Evidence | Verdict |
 |---|---|---|---|---|---|---|---|
@@ -73,6 +74,7 @@ commit, not a rebase tool.
 | `metal4` | 10 | Metal 4 queues, allocators, encoders and argument tables (#48 to #51), on by default (#54), bounded residency sets for many swap chains (#186), the chunk's set kept empty (#173), no empty command buffer after the present (#189), an allocator pool (#233), and the three opt-ins made defaults (#302) | `DXMT_METAL4` (on), `DXMT_MTL4_ALLOCATOR_POOL` (on), `DXMT_MTL4_DEVICE_RESIDENCY` (on), `DXMT_MTL4_TIMESTAMP_REUSE` (on) | `DXMT_METAL4=1` set by the Metal row at 4, `=0` at 3. The other three shipped, unset | Release: `DXMT_METAL4`. Gone list: the three opt-ins, with `=0` as their off value | Encode thread about 2.1 ms a frame against 4.6 and more on Metal 3 (the workspace's `AGENTS.md`). The three opt-ins became defaults after a 2.6-hour session with their error counts at 0 (the switch table) | **keep.** The app's default |
 | `metal4-present` | 5 | On Metal 4 the frame is presented through a Metal 3 command buffer (#229), the next frame waits for it only before it writes the back buffer (#272, the default since #333), the kind of present is picked once (#284), and the present's fences go to the Metal 4 queue behind a switch (#358) | `DXMT_MTL4_PRESENT` (`mtl4`), `DXMT_MTL4_SHOWN_WAIT` (`write`), `DXMT_MTL4_PRESENT_FENCES` (off) | `DXMT_MTL4_PRESENT=mtl3` set at Metal 4. `DXMT_MTL4_SHOWN_WAIT` shipped, unset, and `write` acts only with `mtl3`. `DXMT_MTL4_PRESENT_FENCES` isn't in 0.2.1 | Release: `DXMT_MTL4_PRESENT`. Gone list: the first two. `DXMT_MTL4_PRESENT_FENCES`: not at `d2f888c` | A Metal 4 present saws 16.7 and 33 ms while the pointer moves. `mtl3` is flat and ran about 58 fps median against 50.5 on Metal 3 (`metal4-cursor-stutter-2026-11-12.md`). With the wait at `write`, dev.18 and dev.20 held 60 in combat where dev.17 dipped (ADR 0017). Without the present's fences, `dependency_compression_test` shows missed dependencies against its fence oracle, and none with the switch (ADR 0018) | **keep.** The app's release rule writes it. Dropping it breaks 0.2. `DXMT_MTL4_PRESENT_FENCES` waits for the aerodrome A/B in my dev builds |
 | `gone-mtl4-present-tests` | 3 | The two test switches for the same stutter, `DXMT_MTL4_LAYER_SET` (#231) and `DXMT_MTL4_PRESENT=done` (#243), and #278, which removes both | none at head | not in play | Comment only: `DXMT_MTL4_LAYER_SET` | Both lost (`metal4-cursor-stutter-2026-11-12.md`, #278) | **keep as history.** Neither is read at head. The bridge manifest keeps call 202 reserved, with a comment that names `done` |
+| `residency-audit` | 0 | After the table's head (#375): on Metal 4, each commit checks what its command buffer uses against the residency sets Metal holds for it, the command allocator, and ring, rename and `Map` page reuse against commits still running, and names what it finds in `AUDIT:` lines and the `AUDIT` section ([ADR 0022](adr/0022-a-residency-audit-checks-metal-4-commits-against-metal-s-own-sets.md)). Its commit gets its `series-topics` line at the next build | `DXMT_MTL4_RESIDENCY_AUDIT` (off) | not in 0.2.1 | no. A `compatdb.local` line turns it on | `residency_audit_test` plants each violation and a clean frame on the rented M1; 2.6 to 3.4 ms more a command buffer of about 2,400 allocations | **keep** while #353 is open. A diagnostic: delete it when the aerodrome faults have a cause |
 | `metalfx-subsample` | 1 | Upscales GW2's Subsample 3D pass with MetalFX and keeps the UI native (#59) | `DXMT_SUBSAMPLE_METALFX` (off), `DXMT_SUBSAMPLE_METALFX_PS` (unset) | `DXMT_SUBSAMPLE_METALFX=1` set while the MetalFX row is on. The row is off by default, so unset for most players | Release: `DXMT_SUBSAMPLE_METALFX`. A dev build turns the row on (`DEV_ROWS`) | None in game. It still needs a capture of the pass (`metalfx-subsample-2026-11-04.md`) | **keep.** The app has a row that writes it. Whether the row should exist before the capture is for me to decide in the app |
 | `shader-warming` | 10 | Records each pipeline's recipe and its use (W1, #124), and a later session builds the most recently used ones in the background (W2, W3, #128). Fixes to the reader, the cap count and the plan, more than one speculative job on a cold cache (#195), and #286, which removes `DXMT_WARM_ORDER` | `DXMT_PSO_RECORD` (on), `DXMT_PSO_RECORD_USE` (on), `DXMT_WARM` (off), `DXMT_WARM_MAX` (8192), `DXMT_WARM_JOBS` (1) | `DXMT_WARM=all` set, since the Shader warming row is on by default. The others shipped, unset | Release: `DXMT_WARM`. Dev list: `DXMT_WARM_JOBS=2`. The session report reads `WARM` | The first UAT failed on the rowid plan, and #128's plan by recent use hasn't had a UAT, only normal play (`warm-uat-2026-11-04.md`, `warm-miss-2026-11-04.md`). Metal keeps compiled stages on disk itself, so warming can't remove a wait for a shader this Mac never compiled (`perf-review-2026-11-10.html`) | **keep.** The app's default writes it. Whether it pays is still open, and that is a question for the app's row, not for the series |
 | `compile-service` | 8 | One owner for compile jobs (C1), the lost wakeup at stop fixed (#72), declared dependencies and a demand lane (C2), one recipe for the recorder and the build (C3), and four test commits | `DXMT_COMPILE_DEMAND` (off) | shipped, unset. Warming turns the declared policy on, so with the default Shader warming row it runs | Dev list: `DXMT_COMPILE_DEMAND=1` | The stop hung about 1 time in 20 before #72 (the workspace's `AGENTS.md`). No measurement of the declared policy alone | **keep.** The service replaced upstream's scheduler, and warming needs it |
@@ -96,8 +98,8 @@ commit, not a rebase tool.
 | `upstream-sync` | 8 | The three merges of 3Shain's `main` (`adca1fd` at `647b002`, `fe0beb9` at `0df8610`, `886d698` at `faa73e4`), their three pull request merges, and two commits that write the sync's steps down | none | shipped | no | n/a | **keep.** See [Merges](#merges) |
 | `build-lists` | 0 | Added by the rules: every `meson.build` line of the topics above | none | shipped | no | n/a | **keep.** Build lists |
 
-Sum: 9 + 4 + 1 + 7 + 6 + 3 + 2 + 1 + 4 + 4 + 4 + 1 + 10 + 10 + 5 + 3 + 1 + 10 + 8 + 2 + 7 + 5 + 3 +
-9 + 6 + 5 + 6 + 2 + 4 + 12 + 4 + 5 + 2 + 2 + 1 + 1 + 8 + 0 = 177.
+Sum: 9 + 4 + 1 + 7 + 6 + 3 + 2 + 1 + 4 + 4 + 4 + 1 + 10 + 10 + 5 + 3 + 0 + 1 + 10 + 8 + 2 + 7 + 5 +
+3 + 9 + 6 + 5 + 6 + 2 + 4 + 12 + 4 + 5 + 2 + 2 + 1 + 1 + 8 + 0 = 177.
 
 ## Dropped
 
@@ -411,6 +413,7 @@ retirement-and-submission Retirement: Hold what a chunk uses until it retires, b
 metal4 Metal 4: Queues, allocators, encoders and argument tables, on by default
 metal4-present Metal 4 present: Present through a Metal 3 command buffer, and wait for it before the first back-buffer write
 gone-mtl4-present-tests Metal 4 present tests: The layer set and done tests, and their removal
+residency-audit Residency audit: Check Metal 4 commits against Metal's own residency sets
 metalfx-subsample MetalFX: Upscale the Subsample 3D pass and keep the UI native
 shader-warming Shader warming: Record each pipeline's recipe, and build the recent ones in a later session
 compile-service Compile service: One owner for compile jobs, with declared dependencies and a demand lane

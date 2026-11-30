@@ -66,6 +66,10 @@ public:
     Block() = default;
     Block(const Block &copy) = delete;
     Block(Block &&move) = default;
+    ~Block() {
+      if (buffer.handle) // gw2 (#375): the residency audit sees the block go
+        gw2::residencyAuditFreed(&buffer.handle, 1);
+    }
   };
 
   Block
@@ -109,6 +113,8 @@ public:
         obj_handle_t handle = buffer.handle;
         gw2::residencyRemove(&handle, 1, gw2_resident_bytes);
       }
+      if (buffer.handle) // gw2 (#375): the residency audit sees the block go
+        gw2::residencyAuditFreed(&buffer.handle, 1);
       if (mapped_address) {
         free(mapped_address);
         mapped_address = nullptr;
@@ -236,6 +242,7 @@ RingBumpState<Allocator, BlockSize, mutex>::allocate_or_reuse_block(
         fifo.pop();
         continue;
       } else if (front.total_size >= block_size) {
+        gw2::residencyAuditRingReused(front.block); // gw2 (#375)
         front.last_used_seq_id = seq_id;
         front.allocated_size = 0;
         front.inc_time_to_live = 0;
