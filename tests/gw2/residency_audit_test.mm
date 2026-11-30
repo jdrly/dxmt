@@ -38,6 +38,8 @@
 //   commit: found at the commit;
 // - a clean refill: a Set*Bytes refill mid-encoder takes a block a ring just handed out again and
 //   binds it: nothing;
+// - a clean marshal: ring memory a render encoder takes after it began (a block handed out again),
+//   then bound: nothing;
 // - not early across split-off buffers: a resident buffer the chunk's first command buffer put into
 //   the chunk's set, bound as left to the device's set in its second, leaves the device's set while
 //   both wait: nothing;
@@ -612,6 +614,27 @@ main() {
         finish(queue, seq);
       });
       CHECK(countLines(text, "AUDIT:") == 0, "clean refill: AUDIT lines:\n%s", text.c_str());
+      g_audit_section(2000, 120);
+    }
+
+    // --- a clean marshal: as the GS/TS marshal tasks do, a render encoder takes ring memory after it
+    // began (a block the ring hands out again) and then binds it: nothing to report
+    {
+      id<MTLBuffer> marshal = newBuffer(4096);
+      text = captureErr([&] {
+        seq++;
+        Mtl4Encoding encoding(queue, seq, bytesAllocator(), seq);
+        auto info = passInfo(resident_target);
+        auto encoder = encoding.renderCommandEncoder(info, WMT_MTL4_NO_ATTACHMENT_RESIDENCY);
+        obj_handle_t handle = H(marshal);
+        residencyAuditReused("ring", &handle, 1);
+        auto bind = setFragmentBuffer(marshal, 0, 0);
+        encoder.encodeCommands((const wmtcmd_render_nop *)&bind);
+        encoder.endEncoding();
+        encoding.commitOpen();
+        finish(queue, seq);
+      });
+      CHECK(countLines(text, "AUDIT:") == 0, "clean marshal: AUDIT lines:\n%s", text.c_str());
       g_audit_section(2000, 120);
     }
 

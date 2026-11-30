@@ -363,6 +363,7 @@ audit_note(struct replay *r, id<MTLAllocation> root, uint8_t kind, uint8_t flags
   struct WMTMtl4AuditRecord *record = (struct WMTMtl4AuditRecord *)log->records.ptr + log->count++;
   record->root = (obj_handle_t)root;
   record->bytes = root.allocatedSize;
+  record->clock = log->clock.ptr ? __atomic_load_n((const uint64_t *)log->clock.ptr, __ATOMIC_ACQUIRE) : 0;
   record->format = 0;
   record->usage = 0;
   if (kind == WMTMtl4AuditKindTexture) {

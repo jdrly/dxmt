@@ -79,8 +79,6 @@ Mtl4Encoding::newArena(uint64_t size) {
   state_.bytes_end = bytes.offset + size;
   bytes_flags_ = bytes.resident ? WMT_MTL4_BYTES_RESIDENT : 0; // gw2 (#153)
   state_.flags = (state_.flags & ~WMT_MTL4_BYTES_RESIDENT) | bytes_flags_;
-  if (auto *audit = queue_.audit()) // gw2 (#375): a ring may have rewound a block for this arena
-    audit->epoch();
 }
 
 void

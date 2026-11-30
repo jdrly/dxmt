@@ -65,7 +65,7 @@ registry() {
   return *r;
 }
 
-std::atomic<uint64_t> g_clock{0};      // event clock: device-set changes, frees, encoders
+std::atomic<uint64_t> g_clock{0};      // event clock: device-set changes, frees, reuses; each note reads it
 std::atomic<uint64_t> g_frame{0};      // the encode thread's last chunk's frame
 std::atomic<uint32_t> g_lines{0};
 
@@ -211,6 +211,9 @@ public:
   explicit ResidencyAudit(obj_handle_t device_set) : device_set_(device_set), records_(kRecords) {
     log_.records.set(records_.data());
     log_.capacity = kRecords;
+    // the replay reads the clock into each note, so what happened after it is judged by the note itself
+    static_assert(sizeof(g_clock) == sizeof(uint64_t) && std::atomic<uint64_t>::is_always_lock_free);
+    log_.clock.set(reinterpret_cast<void *>(&g_clock));
   }
 
   // the queue goes, and its event with it: no later free or remove may ask that event
@@ -241,7 +244,6 @@ public:
     if (seq != seq_) {
       seq_ = seq;
       encoders_.clear();
-      encoder_count_ = 0;
     }
     frame_ = frame;
     g_frame.store(frame, std::memory_order_relaxed);
@@ -252,17 +254,7 @@ public:
       noted_ += before - log_.count; // for refs=
     }
     log_.encoder = uint32_t(encoders_.size());
-    encoders_.push_back({g_clock.fetch_add(1, std::memory_order_relaxed) + 1, uint8_t(kind), encoder_count_++});
-  }
-
-  void
-  epoch() override {
-    if (encoders_.empty())
-      return;
-    EncoderInfo info = encoders_.back();
-    info.clock = g_clock.fetch_add(1, std::memory_order_relaxed) + 1;
-    log_.encoder = uint32_t(encoders_.size());
-    encoders_.push_back(info);
+    encoders_.push_back(uint8_t(kind));
   }
 
   void beforeCommit(
@@ -300,16 +292,10 @@ private:
     return m;
   }
 
-  // an encoder from its start, or from a bytes-arena refill on (epoch): a note's clock is its entry's
-  struct EncoderInfo {
-    uint64_t clock; // the event clock when it began, or when its arena was refilled
-    uint8_t kind;
-    uint32_t index; // the encoder's number in the chunk
-  };
-
-  EncoderInfo
-  encoderInfo(uint32_t index) const {
-    return index < encoders_.size() ? encoders_[index] : EncoderInfo{0, 0, 0};
+  // the kind of the chunk's encoder `index`
+  uint8_t
+  encoderKind(uint32_t index) const {
+    return index < encoders_.size() ? encoders_[index] : 0;
   }
 
   obj_handle_t device_set_;
@@ -319,8 +305,7 @@ private:
   WMTMtl4AuditLog log_{};
   // encode thread: chunk seq_'s encoders so far
   uint64_t seq_ = 0, frame_ = 0;
-  std::vector<EncoderInfo> encoders_; // indexed by WMTMtl4AuditRecord::encoder
-  uint32_t encoder_count_ = 0;
+  std::vector<uint8_t> encoders_; // the chunk's encoders' kinds
   struct Found {
     Violation violation;
     uint32_t index; // into records_
@@ -345,7 +330,7 @@ ResidencyAudit::beforeCommit(
     std::lock_guard lock(r.mutex);
     for (uint32_t i = 0; i < m; i++) {
       auto it = r.entries.find(records[i].root);
-      if (it != r.entries.end() && it->second.release_clock > encoderInfo(records[i].encoder).clock) {
+      if (it != r.entries.end() && it->second.release_clock > records[i].clock) {
         records[i].flags |= WMT_MTL4_AUDIT_SKIP;
         found_.push_back({Violation::Released, i, it->second});
         if (found_.back().entry.first_frame == kNone) // its first use is this commit
@@ -362,13 +347,12 @@ ResidencyAudit::beforeCommit(
     for (uint32_t i = 0; i < m; i++) {
       auto &record = records[i];
       auto &e = r.entries[record.root];
-      auto info = encoderInfo(record.encoder);
       if (e.first_frame == kNone)
         e.first_frame = frame_;
       if (!(record.flags & WMT_MTL4_AUDIT_SKIP) && !record.sets)
-        found_.push_back({e.remove_clock > info.clock ? Violation::Removed : Violation::NoSet, i, e});
-      // handed out again for new contents after it was encoded, before this commit
-      if (e.reuse_clock > info.clock)
+        found_.push_back({e.remove_clock > record.clock ? Violation::Removed : Violation::NoSet, i, e});
+      // handed out again for new contents after it was noted, before this commit
+      if (e.reuse_clock > record.clock)
         found_.push_back({Violation::Reuse, i, e});
       e.value = value;
       e.event = event;
@@ -379,8 +363,8 @@ ResidencyAudit::beforeCommit(
       e.usage = record.usage;
       e.ref = record.ref;
       e.kind = record.kind;
-      e.encoder = info.index;
-      e.encoder_kind = info.kind;
+      e.encoder = record.encoder;
+      e.encoder_kind = encoderKind(record.encoder);
       e.buffer = uint16_t(buffer);
       e.claimed = record.flags & WMT_MTL4_AUDIT_CLAIMED;
       // relies on the device's set: only it held the allocation (Metal's answer, not the flag)
@@ -400,7 +384,7 @@ ResidencyAudit::beforeCommit(
   }
   for (auto &f : found_) {
     auto &record = records[f.index];
-    auto info = encoderInfo(record.encoder);
+    uint8_t kind = encoderKind(record.encoder);
     std::string reuse = std::format("reuse ({}): handed out again for new contents after it was encoded, before "
                                     "the commit", f.entry.reuse_kind);
     const char *what = f.violation == Violation::Released ? "freed by DXMT after it was encoded"
@@ -416,7 +400,7 @@ ResidencyAudit::beforeCommit(
         std::format(
             "{}: {}{}; {} encoder {} of chunk {}, command buffer {}, frame {}", what,
             allocationText(record.root, f.entry, record, record.flags & WMT_MTL4_AUDIT_CLAIMED, frame_), when,
-            encoderName(info.kind), info.index, seq, buffer, frame_
+            encoderName(kind), record.encoder, seq, buffer, frame_
         )
     );
   }

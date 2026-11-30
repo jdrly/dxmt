@@ -94,9 +94,6 @@ public:
   // encode thread: chunk `seq` of `frame` begins its next encoder (0 render, 1 compute, 2 blit); the
   // audit numbers it in the log
   virtual void encoder(uint64_t seq, uint64_t frame, unsigned kind) = 0;
-  // encode thread: the encoder's bytes arena was refilled (a ring may have rewound a block for it); the
-  // notes from here on compare reuse with this moment, not the encoder's start
-  virtual void epoch() = 0;
   // encode thread, Mtl4Queue::commit, after the sets' commits and before the queue commit: the log's
   // allocations, of chunk `seq`'s command buffer `buffer` (1: its first), which uses `chunk_set` and
   // `extra_set` (0: none) besides the queue's and is committed at `value` of `event`

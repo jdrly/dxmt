@@ -260,6 +260,7 @@ enum WMTMtl4AuditKind : uint8_t {
 struct WMTMtl4AuditRecord {
   obj_handle_t root; /* the allocation: a view's parent, a buffer-backed texture's buffer, a heap */
   uint64_t bytes;    /* its allocatedSize */
+  uint64_t clock;    /* the log's clock when noted (what happened to the allocation after it) */
   uint32_t format;   /* a texture's MTLPixelFormat, else 0 */
   uint32_t usage;    /* a texture's MTLTextureUsage, else 0 */
   uint32_t encoder;  /* the log's encoder when noted */
@@ -268,16 +269,17 @@ struct WMTMtl4AuditRecord {
   uint8_t flags;     /* WMT_MTL4_AUDIT_* */
   uint8_t sets;      /* out (MTL4Audit_check): bit i: sets[i] is the first set that contains root */
 };
-STATIC_ASSERT(sizeof(struct WMTMtl4AuditRecord) == 32);
+STATIC_ASSERT(sizeof(struct WMTMtl4AuditRecord) == 40);
 /* the caller's memory; the replay appends at records[count] while count < capacity, else counts dropped */
 struct WMTMtl4AuditLog {
   struct WMTMemoryPointer records; /* struct WMTMtl4AuditRecord[capacity] */
+  struct WMTMemoryPointer clock;   /* a uint64_t the caller advances (atomically), read into each record */
   uint32_t count;
   uint32_t capacity;
   uint32_t dropped;
   uint32_t encoder; /* the caller's index of the encoder being replayed */
 };
-STATIC_ASSERT(sizeof(struct WMTMtl4AuditLog) == 24);
+STATIC_ASSERT(sizeof(struct WMTMtl4AuditLog) == 32);
 struct unixcall_mtl4_audit_check {
   struct WMTConstMemoryPointer sets; /* obj_handle_t[set_count], at most 8; 0 entries are skipped */
   uint64_t set_count;
