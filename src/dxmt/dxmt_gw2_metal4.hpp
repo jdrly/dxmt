@@ -47,7 +47,8 @@ const char *mtl4PresentFencesState();
 
 // gw2 (#382): DXMT_MTL4_SERIALIZE=1 (exactly), read once per process. A diagnostic, off by default:
 // every Metal 4 encoder begins with a queue barrier from all stages to all stages, and every command
-// buffer waits for the one committed before it (gw2::Mtl4Queue::enableSerialize).
+// buffer waits for the one committed before it (gw2::Mtl4Queue::enableSerialize). With
+// DXMT_MTL4_PRESENT=mtl3 it also turns DXMT_MTL4_SHOWN_WAIT=write into `next` (mtl4ShownWaitWrite).
 bool mtl4Serialize();
 // gw2 (#382): a queue couldn't create the event; the startup line shows `failed`
 void mtl4SerializeFailed();

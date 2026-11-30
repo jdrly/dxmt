@@ -175,8 +175,14 @@ CommandQueue::gw2AttachSubmission(WMT::Device device) {
         Logger::err("Metal 4: DXMT_MTL4_SERIALIZE=1 couldn't create its event; this device's passes are NOT "
                     "serialized");
       } else if (gw2::mtl4Serialize())
-        Logger::warn("Metal 4: every encoder begins with a queue barrier after all earlier work, and every command "
-                     "buffer waits for the one committed before it (DXMT_MTL4_SERIALIZE=1, a diagnostic)");
+        Logger::warn(str::format(
+            "Metal 4: every encoder begins with a queue barrier after all earlier work, and every command buffer "
+            "waits for the one committed before it",
+            gw2::mtl4PresentMetal3() ? "; each Metal 3 present waits for the frame's work and the next frame waits "
+                                       "for the present, as with DXMT_MTL4_SHOWN_WAIT=next"
+                                     : "",
+            " (DXMT_MTL4_SERIALIZE=1, a diagnostic)"
+        ));
     }
   }
   // gw2 (#78): Metal 3, unless the queue is on Metal 4

@@ -13,11 +13,10 @@ faster GPU overlaps more passes, which fits the M2 at 75 fps and not the slow M1
 
 I decided:
 
-- **One question, one session.** `DXMT_MTL4_SERIALIZE=1` makes every Metal 4 pass start after
-  everything before it on the queue finished. If the tester's one-minute repro stays clean with it, a
-  missing order between Metal 4 passes is the likely cause. If it still hangs, that order isn't the
-  cause, though the Metal 3 present beside the next frame (the study's fourth candidate) isn't covered.
-  Which pair of passes is missing it is a later issue, found by narrowing the barrier (only between
+- **One question, one session.** `DXMT_MTL4_SERIALIZE=1` makes every pass start after everything
+  before it finished, the Metal 3 present included. If the tester's one-minute repro stays clean with
+  it, a missing order between passes is the likely cause. If it still hangs, nothing overlapped, so
+  order isn't the cause. Which pair of passes is missing it is a later issue, found by narrowing the barrier (only between
   encoder kinds, only around blits and compute).
 - **A queue barrier before every encoder.** `Mtl4Encoding` creates every Metal 4 encoder (render,
   compute, and blit on a compute encoder), and each gets `barrierAfterQueueStages:MTLStageAll
@@ -32,34 +31,43 @@ I decided:
   nothing. One log line per device when on, and `METAL4 serialize=barriers:,waits:` counts both. If
   Metal gives no event for it, the device stays on Metal 4 unserialized and says so in an error line
   and in the startup line (`failed`): a diagnostic doesn't take Metal 4 away.
-- **The Metal 3 present stays as it is.** It runs on the other queue, and with
-  `DXMT_MTL4_SHOWN_WAIT=write` the next frame's work before its first back-buffer write runs beside
-  it. That overlap touches no memory both use; it is the study's fourth candidate, which
-  `DXMT_MTL4_SHOWN_WAIT=next` already tests. Folding it in would make one clean session answer two
-  questions at once. Setting both switches orders everything.
+- **The Metal 3 present is ordered too.** With `DXMT_MTL4_PRESENT=mtl3` the present's command buffer
+  is on the other queue. It already waits for the frame's Metal 4 work (`frame`). With the switch the
+  next frame's Metal 4 work waits for the present buffer's `shown` right after it, as
+  `DXMT_MTL4_SHOWN_WAIT=next` does, whatever `DXMT_MTL4_SHOWN_WAIT` says. With `write`, the next
+  frame's work before its first back-buffer write would run beside the present pass, and a hang under
+  the switch would prove nothing. The tester sets one line; `DXMT_MTL4_SHOWN_WAIT=next` alone stays a
+  separate experiment (the study's fourth candidate). The switch's log line says so.
 
 ## Consequences
 
 - Off, the encoders and the commit test one flag the queue holds (whether its event exists); nothing
   else changes.
 - On, the GPU loses the overlap between passes. On the rented M1 a chunk of 46 independent compute
-  encoders in two command buffers took 3.2 ms of GPU time against 2.7 to 2.8 without, and 9 to 15 µs
-  more to encode (`serialize_test`). GW2's passes depend on each other more than these, so a frame
+  encoders in two command buffers took 0.5 to 0.6 ms more GPU time (2.7 to 3.2 ms without, 3.2 to
+  3.8 with, over four runs) and 9 to 67 µs more to encode (`serialize_test`). GW2's passes depend on each other more than these, so a frame
   should lose less than that share, but on the M2 at 75 Hz a lost frame now and then is expected.
-  Slower frames change a race's timing too, so a clean session is strong evidence only next to the
-  sessions that faulted within a minute, at the same place and refresh rate.
+  With the Metal 3 present the next frame also waits for each present pass, whose drawable comes
+  back about a refresh late on 0.2 (#271), so expect frame rates like 0.2 before ADR 0017. Slower
+  frames change a race's timing too, so a clean session is strong evidence only next to the sessions
+  that faulted within a minute, at the same place and refresh rate.
 - MetalFX's own passes (`encodeSpatialScale`) get no barrier of their own; the encoder after them
   waits for them, and its fence bracket orders it against the passes around it. The tester's 0.2.1 run
   faulted with MetalFX off.
-- `serialize_test` shows the order on a real Metal 4 queue: a compute, a render and a blit reader
-  after a writer in one command buffer, and a reader in a chunk's second command buffer, get the
-  writer's token in every round with the switch. Without it on the M1 the compute and render readers
-  and the second command buffer came too early in every round. It joins the Mac run's Metal 4 tests.
+- `serialize_test` shows the order on a real Metal 4 queue, for every writer kind (compute, render,
+  blit) before every reader kind, each pair alone in a command buffer so only the reader's own
+  barrier can hold it, and for a reader in a chunk's second command buffer. With the switch every
+  reader gets the writer's token in every round. Without it on the M1, 8 of the 9 pairs and the
+  second command buffer came too early in every round. It joins the Mac run's Metal 4 tests. The
+  Metal 3 present's part is the `next` path, the default before ADR 0017; no native test drives it
+  with the switch.
 
 ## Alternatives I rejected
 
 - **Barriers only between encoder kinds, or around blits and compute.** That is the narrowing step.
   Starting there needs several sessions to rule order out, where this needs one.
+- **Leaving the present to `DXMT_MTL4_SHOWN_WAIT=next`.** Two lines for the tester, and a session
+  with only one of them leaves passes overlapping.
 - **`DXMT_DEPENDENCY_COMPRESSION=0`.** It tests only the compressed fence chain, not the blit
   barriers, the split or the present's events (the study's row "a missing order elsewhere").
 - **Committing a chunk in one command buffer.** It would change `DXMT_MTL4_SHOWN_WAIT` and the
