@@ -29,7 +29,9 @@
 // - allocator: a chunk that begins on the ring slot of one that hasn't retired, whose two command
 //   buffers wait on an event; then retire() of a chunk whose command buffer waits on an event, so its
 //   allocator is reset under a pending commit (last: Metal may then fault the queue);
-// - the AUDIT section counts one of each.
+// - the AUDIT section counts one of each;
+// - repeats: 40,000 notes of 10 resident textures in one command buffer, past the log's 32,768, and
+//   an attachment in no set in its last encoder: one line for it, nothing dropped.
 // Then the cost, as a RESULT line: command buffers of 40 render encoders with 60 argument-buffer
 // textures each (out of 3,000 in the device's set) and two bound buffers, on a queue with the audit
 // and one without (and without the audit's UseResource packets, as DXMT then encodes none),
@@ -458,17 +460,55 @@ main() {
               countLines(text, "AUDIT:") == 1,
           "early: want one AUDIT line, for the bound buffer:\n%s", text.c_str());
 
+    section = g_audit_section(2000, 120);
+    std::printf("planted: AUDIT %s\n", section.c_str());
+    for (const char *name : {"noset", "removed", "released", "early"})
+      CHECK(field(section, name) == 1, "the planted cases: %s=%ld, want 1", name, field(section, name));
+    CHECK(field(section, "allocator") == 0, "the planted cases: allocator=%ld", field(section, "allocator"));
+
+    // --- repeats: 40 encoders that name the same 10 resident textures 1,000 times each (40,000 notes,
+    // past the log's 32,768), then an attachment in no set in the last one: it is still found
+    {
+      std::vector<id<MTLTexture>> ten;
+      for (unsigned i = 0; i < 10; i++) {
+        ten.push_back(newTexture(16));
+        deviceAdd(ten.back());
+      }
+      std::vector<wmtcmd_render_useresource> uses(1000);
+      for (unsigned i = 0; i < uses.size(); i++) {
+        uses[i] = useResource(ten[i % ten.size()], WMT_CMD_RESIDENT);
+        if (i)
+          uses[i - 1].next.set(&uses[i]);
+      }
+      id<MTLTexture> late_target = newTexture(64);
+      text = captureErr([&] {
+        seq++;
+        Mtl4Encoding encoding(queue, seq, bytesAllocator(), seq);
+        for (unsigned e = 0; e < 40; e++) {
+          auto info = passInfo(e == 39 ? late_target : resident_target);
+          auto encoder = encoding.renderCommandEncoder(info, WMT_MTL4_NO_ATTACHMENT_RESIDENCY);
+          encoder.encodeCommands((const wmtcmd_render_nop *)uses.data());
+          encoder.endEncoding();
+        }
+        encoding.commitOpen();
+        finish(queue, seq);
+      });
+      section = g_audit_section(2000, 120);
+      std::printf("repeats: AUDIT %s\n", section.c_str());
+      CHECK(countLines(text, "AUDIT: in no residency set at the commit: color attachment") == 1 &&
+                countLines(text, "AUDIT:") == 1 && text.find(hex(late_target)) != std::string::npos,
+            "repeats: want one AUDIT line, for the last encoder's attachment:\n%s", text.c_str());
+      CHECK(field(section, "refs") >= 40000 && field(section, "dropped") == 0 && field(section, "unique") == 12,
+            "repeats: want 40,000 notes or more, none dropped, 12 allocations (10 textures, 2 targets): AUDIT %s",
+            section.c_str());
+    }
+
     // --- the cost, before the allocator case (after it, Metal may refuse this queue's work)
     std::vector<id<MTLTexture>> many;
     for (unsigned i = 0; i < 3000; i++) {
       many.push_back(newTexture(16));
       deviceAdd(many.back());
     }
-    section = g_audit_section(2000, 120);
-    std::printf("planted: AUDIT %s\n", section.c_str());
-    for (const char *name : {"noset", "removed", "released", "early"})
-      CHECK(field(section, name) == 1, "the planted cases: %s=%ld, want 1", name, field(section, name));
-    CHECK(field(section, "allocator") == 0, "the planted cases: allocator=%ld", field(section, "allocator"));
     // alternating rounds of 25 chunks on the audited queue and on one without the audit (the replays
     // get no log); medians per command buffer
     Times on, off;
@@ -538,8 +578,7 @@ main() {
       finish(queue, seq); // waits for the slot's three commits, then resets its allocator once
     });
     std::printf("ring slot: %s", text.c_str());
-    CHECK(countLines(text, "AUDIT: a chunk began on a ring slot whose chunk hadn't retired, with its command "
-                           "allocator") == 1 &&
+    CHECK(countLines(text, "began on the ring slot and command allocator of a chunk that hadn't retired") == 1 &&
               countLines(text, "AUDIT:") == 1,
           "ring slot: want one AUDIT line:\n%s", text.c_str());
 

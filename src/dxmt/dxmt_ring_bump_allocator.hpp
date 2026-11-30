@@ -109,6 +109,8 @@ public:
         obj_handle_t handle = buffer.handle;
         gw2::residencyRemove(&handle, 1, gw2_resident_bytes);
       }
+      if (buffer.handle) // gw2 (#375): the residency audit sees the block go
+        gw2::residencyAuditFreed(&buffer.handle, 1);
       if (mapped_address) {
         free(mapped_address);
         mapped_address = nullptr;

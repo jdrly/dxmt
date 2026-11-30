@@ -273,10 +273,12 @@ Mtl4Queue::begin(uint64_t seq) {
     s.allocator = takeAllocator(); // gw2 (#204): with the pool, the chunk's first command buffer
   if (audit_) { // gw2 (#375): the chunk's first command buffer, on a slot or allocator still in use
     if (s.seq != seq) {
-      if (!s.commits.empty())
-        audit_->allocator("a chunk began on a ring slot whose chunk hadn't retired, with its command allocator", seq,
-                          unsigned(s.commits.size()), unsigned(s.commits.size()), s.commits.back()->value,
-                          event_.signaledValue());
+      if (!s.commits.empty()) {
+        std::string what = "chunk " + std::to_string(seq) + " began on the ring slot and command allocator of a chunk "
+                           "that hadn't retired";
+        audit_->allocator(what.c_str(), s.seq, unsigned(s.commits.size()), unsigned(s.commits.size()),
+                          s.commits.back()->value, event_.signaledValue());
+      }
       else if (s.allocator.used)
         audit_->allocator("a chunk began on a command allocator that wasn't reset since its last use", seq, 0, 0, 0, 0);
       s.seq = seq;

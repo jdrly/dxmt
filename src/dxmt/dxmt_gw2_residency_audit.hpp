@@ -17,19 +17,23 @@
 //   allocation: the device's set (on the queue), the chunk's set (if the command buffer uses it), and
 //   a set the command buffer uses directly (the layer's, for a Metal 4 present). In none: a violation.
 // - What happened to an allocation is kept per Metal handle: its device-set adds and removes
-//   (residency.cpp) and DXMT's frees (BufferAllocation::free, TextureAllocation::free), each with
+//   (residency.cpp) and DXMT's frees (BufferAllocation::free, TextureAllocation::free, the argument
+//   buffer ring's blocks), each with
 //   the frame (the encode thread's last chunk's) and an event clock, and the last commit that used
 //   it. A violation is one of:
 //     noset     in no set at the commit;
 //     removed   in no set at the commit, and it left the device's set after it was encoded;
 //     released  DXMT freed it after it was encoded (Metal isn't asked: the handle may dangle);
-//     early     it left the device's set, or DXMT freed it, while a commit that used it hadn't
-//               completed (the queue's event is below that commit's value);
+//     early     it left the device's set while a commit that left it to that set hadn't completed,
+//               or DXMT freed it while any commit that used it hadn't (the queue's event is below
+//               that commit's value);
 //     allocator the chunk's command allocator was reset while one of its command buffers (any of
 //               the chunk's, the split-off ones too) hadn't completed or was still open, or a chunk
 //               began on an allocator that wasn't reset since its last use.
 //   A rename (rename queues, the Map fast path's pages) that hands an allocation back reuses it
 //   alive, which is no residency change; one that frees it (the trim) is a free.
+// - The log holds 32,768 notes a command buffer; past half of it, repeats merge before the next
+//   encoder, so the limit is on distinct allocations.
 // - The first 20 violations of the process each log one `AUDIT:` line (Logger::err); after them only
 //   the AUDIT section counts.
 // - The AUDIT section (2 s, with DXMT_STATS): commits= refs=<allocations noted> unique=<after
@@ -63,7 +67,8 @@ residencyAuditOn() {
 // none). Turns the hooks on and logs once.
 std::unique_ptr<Mtl4Audit> newResidencyAudit(obj_handle_t device_set);
 
-// residency.cpp: `count` handles (0s skipped) entered (`added`) or left the device's set
+// residency.cpp: `count` handles (at most 2, one DXMT allocation's; 0s skipped) entered (`added`) or
+// left the device's set
 void residencyAuditDeviceSetSlow(const obj_handle_t *handles, uint32_t count, bool added);
 inline void
 residencyAuditDeviceSet(const obj_handle_t *handles, uint32_t count, bool added) {
@@ -71,7 +76,8 @@ residencyAuditDeviceSet(const obj_handle_t *handles, uint32_t count, bool added)
     residencyAuditDeviceSetSlow(handles, count, added);
 }
 
-// BufferAllocation::free, TextureAllocation::free: DXMT's last reference to these Metal objects goes
+// BufferAllocation::free, TextureAllocation::free, a ring block's free: DXMT's last reference to these
+// Metal objects (at most 2) goes
 void residencyAuditFreedSlow(const obj_handle_t *handles, uint32_t count);
 inline void
 residencyAuditFreed(const obj_handle_t *handles, uint32_t count) {

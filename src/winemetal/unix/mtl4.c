@@ -631,19 +631,28 @@ resident_attachments(struct WMTMtl4BindingState *state, const struct WMTRenderPa
   struct replay replay = {.state = state, .audit = state->audit.ptr}, *r = &replay;
   /* gw2 (#375): with WMT_MTL4_NO_ATTACHMENT_RESIDENCY they are noted as left to another set, and
      without the audit not walked, as before */
-  const bool claimed = state->flags & WMT_MTL4_NO_ATTACHMENT_RESIDENCY;
-  void (*attachment)(struct replay *, obj_handle_t) = claimed ? audit_claimed_texture : resident_texture;
-  if (!claimed || r->audit) {
+  if (!(state->flags & WMT_MTL4_NO_ATTACHMENT_RESIDENCY)) {
     for (unsigned i = 0; i < 8; i++) {
       r->ref = WMTMtl4AuditColor;
-      attachment(r, info->colors[i].texture);
+      resident_texture(r, info->colors[i].texture);
       r->ref = WMTMtl4AuditResolve;
-      attachment(r, info->colors[i].resolve_texture);
+      resident_texture(r, info->colors[i].resolve_texture);
     }
     r->ref = WMTMtl4AuditDepth;
-    attachment(r, info->depth.texture);
+    resident_texture(r, info->depth.texture);
     r->ref = WMTMtl4AuditStencil;
-    attachment(r, info->stencil.texture);
+    resident_texture(r, info->stencil.texture);
+  } else if (r->audit) {
+    for (unsigned i = 0; i < 8; i++) {
+      r->ref = WMTMtl4AuditColor;
+      audit_claimed_texture(r, info->colors[i].texture);
+      r->ref = WMTMtl4AuditResolve;
+      audit_claimed_texture(r, info->colors[i].resolve_texture);
+    }
+    r->ref = WMTMtl4AuditDepth;
+    audit_claimed_texture(r, info->depth.texture);
+    r->ref = WMTMtl4AuditStencil;
+    audit_claimed_texture(r, info->stencil.texture);
   }
   r->ref = WMTMtl4AuditVisibility;
   resident_buffer(r, info->visibility_buffer);

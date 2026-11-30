@@ -44,7 +44,9 @@ struct Entry {
   uint32_t format = 0, usage = 0, encoder = 0;
   uint8_t ref = 0, kind = 0, encoder_kind = 0;
   uint16_t buffer = 0;
-  bool claimed = false; // that commit left it to another set (the device's)
+  bool claimed = false;       // that commit left it to another set (the device's)
+  uint64_t claimed_value = 0; // the last commit that left it to the device's set (0: none)
+  bool early_logged = false;  // its removal was reported early; its free isn't again
 };
 
 struct Registry {
@@ -177,29 +179,26 @@ auditSection(double, uint32_t) {
 
 SectionRegistrar s_audit("AUDIT", &auditSection);
 
-// A freed handle, or one that left the device's set, while the last commit that used it may run.
-// Called without the registry's lock; `e` is a copy.
-void
-checkPending(const char *what, obj_handle_t handle, const Entry &e) {
-  if (!e.value || !e.event)
-    return;
+// The text of an early violation if commit `value` (of e.event) hasn't completed, else empty. Under
+// the registry's lock, so the queue's audit can't let the event go meanwhile (~ResidencyAudit).
+std::string
+pendingText(const char *what, obj_handle_t handle, const Entry &e, uint64_t value) {
+  if (!value || !e.event)
+    return {};
   uint64_t reached = WMT::SharedEvent{e.event}.signaledValue();
-  if (reached >= e.value)
-    return;
+  if (reached >= value)
+    return {};
   WMTMtl4AuditRecord record{};
   record.bytes = e.bytes;
   record.format = e.format;
   record.usage = e.usage;
   record.ref = e.ref;
   record.kind = e.kind;
-  line(
-      Violation::Early,
-      std::format(
-          "{} while a commit that uses it may still run: {}; used by {} encoder {} in command buffer {} of chunk "
-          "{} (frame {}), committed at {}, the queue's event at {}; now frame {}",
-          what, allocationText(handle, e, record, e.claimed, e.frame), encoderName(e.encoder_kind), e.encoder, e.buffer, e.seq,
-          e.frame, e.value, reached, g_frame.load(std::memory_order_relaxed)
-      )
+  return std::format(
+      "{} while a commit that uses it may still run: {}; committed at {}, the queue's event at {}; last used by {} "
+      "encoder {} in command buffer {} of chunk {} (frame {}); now frame {}",
+      what, allocationText(handle, e, record, e.claimed, e.frame), value, reached, encoderName(e.encoder_kind),
+      e.encoder, e.buffer, e.seq, e.frame, g_frame.load(std::memory_order_relaxed)
   );
 }
 
@@ -236,6 +235,12 @@ public:
     }
     frame_ = frame;
     g_frame.store(frame, std::memory_order_relaxed);
+    // the limit is on distinct allocations: past half of it, repeats merge before the next encoder
+    if (log_.count > log_.capacity / 2) {
+      uint32_t before = std::min(log_.count, log_.capacity);
+      log_.count = merge();
+      noted_ += before - log_.count; // for refs=
+    }
     log_.encoder = uint32_t(encoders_.size());
     encoders_.push_back({g_clock.fetch_add(1, std::memory_order_relaxed) + 1, uint8_t(kind)});
   }
@@ -259,6 +264,19 @@ public:
   }
 
 private:
+  // one record per allocation, its first note (the earliest encoder); returns how many remain
+  uint32_t
+  merge() {
+    uint32_t n = std::min(log_.count, log_.capacity);
+    auto *records = records_.data();
+    std::stable_sort(records, records + n, [](auto &a, auto &b) { return a.root < b.root; });
+    uint32_t m = 0;
+    for (uint32_t i = 0; i < n; i++)
+      if (!m || records[m - 1].root != records[i].root)
+        records[m++] = records[i];
+    return m;
+  }
+
   struct EncoderInfo {
     uint64_t clock; // the event clock when it began
     uint8_t kind;
@@ -271,6 +289,7 @@ private:
 
   obj_handle_t device_set_;
   obj_handle_t event_ = 0; // the queue's event, once it committed
+  uint32_t noted_ = 0;     // notes of the open command buffer merged away before its commit
   std::vector<WMTMtl4AuditRecord> records_;
   WMTMtl4AuditLog log_{};
   // encode thread: chunk seq_'s encoders so far
@@ -290,14 +309,9 @@ ResidencyAudit::beforeCommit(
 ) {
   auto start = std::chrono::steady_clock::now();
   event_ = event;
-  uint32_t n = std::min(log_.count, log_.capacity);
+  uint32_t n = noted_ + std::min(log_.count, log_.capacity);
   auto *records = records_.data();
-  // one record per allocation: its first note in the command buffer
-  std::stable_sort(records, records + n, [](auto &a, auto &b) { return a.root < b.root; });
-  uint32_t m = 0;
-  for (uint32_t i = 0; i < n; i++)
-    if (!m || records[m - 1].root != records[i].root)
-      records[m++] = records[i];
+  uint32_t m = merge();
   found_.clear();
   auto &r = registry();
   {
@@ -319,6 +333,8 @@ ResidencyAudit::beforeCommit(
       auto &record = records[i];
       auto &e = r.entries[record.root];
       auto info = encoderInfo(record.encoder);
+      if (e.first_frame == kNone)
+        e.first_frame = frame_;
       if (!(record.flags & WMT_MTL4_AUDIT_SKIP) && !record.sets)
         found_.push_back({e.remove_clock > info.clock ? Violation::Removed : Violation::NoSet, i, e});
       e.value = value;
@@ -334,8 +350,8 @@ ResidencyAudit::beforeCommit(
       e.encoder_kind = info.kind;
       e.buffer = uint16_t(buffer);
       e.claimed = record.flags & WMT_MTL4_AUDIT_CLAIMED;
-      if (e.first_frame == kNone)
-        e.first_frame = frame_;
+      if (e.claimed)
+        e.claimed_value = value;
     }
     // a handle freed before this check can't be "freed after it was encoded" for a later command
     // buffer: its encoders begin after this commit
@@ -377,6 +393,7 @@ ResidencyAudit::beforeCommit(
   }
   log_.count = 0;
   log_.dropped = 0;
+  noted_ = 0;
 }
 
 } // namespace
@@ -401,12 +418,10 @@ void
 residencyAuditDeviceSetSlow(const obj_handle_t *handles, uint32_t count, bool added) {
   uint64_t frame = g_frame.load(std::memory_order_relaxed);
   auto &r = registry();
-  Entry pending[2];
-  obj_handle_t pending_handles[2];
-  uint32_t n = 0;
+  std::string early[2];
   {
     std::lock_guard lock(r.mutex);
-    for (uint32_t i = 0; i < count; i++) {
+    for (uint32_t i = 0; i < count && i < 2; i++) {
       if (!handles[i])
         continue;
       uint64_t clock = g_clock.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -422,44 +437,40 @@ residencyAuditDeviceSetSlow(const obj_handle_t *handles, uint32_t count, bool ad
         e.remove_frame = frame;
         e.remove_clock = clock;
         e.in_device = false;
-        // only a commit that left it to the device's set needs it there; the replay put the others
-        // into the chunk's set
-        if (e.value && e.claimed && n < 2) {
-          pending[n] = e;
-          pending_handles[n++] = handles[i];
-        }
+        // only a commit that left it to the device's set needs it there; the replay put it into the
+        // chunk's set for the others
+        early[i] = pendingText("left the device's residency set", handles[i], e, e.claimed_value);
+        e.early_logged = !early[i].empty();
       }
     }
   }
-  for (uint32_t i = 0; i < n; i++)
-    checkPending("left the device's residency set", pending_handles[i], pending[i]);
+  for (auto &text : early)
+    if (!text.empty())
+      line(Violation::Early, text);
 }
 
 void
 residencyAuditFreedSlow(const obj_handle_t *handles, uint32_t count) {
   uint64_t frame = g_frame.load(std::memory_order_relaxed);
   auto &r = registry();
-  Entry pending[2];
-  obj_handle_t pending_handles[2];
-  uint32_t n = 0;
+  std::string early[2];
   {
     std::lock_guard lock(r.mutex);
-    for (uint32_t i = 0; i < count; i++) {
+    for (uint32_t i = 0; i < count && i < 2; i++) {
       if (!handles[i])
         continue;
       auto &e = r.entries[handles[i]];
       e.release_clock = g_clock.fetch_add(1, std::memory_order_relaxed) + 1;
       e.release_frame = frame;
       r.released.push_back(handles[i]);
-      // one in the device's set left it just before (residencyRemove), which checked it already
-      if (e.value && e.add_frame == kNone && n < 2) {
-        pending[n] = e;
-        pending_handles[n++] = handles[i];
-      }
+      // any commit that used it needs it alive; once per allocation (its removal may have said so)
+      if (!e.early_logged)
+        early[i] = pendingText("freed by DXMT", handles[i], e, e.value);
     }
   }
-  for (uint32_t i = 0; i < n; i++)
-    checkPending("freed by DXMT", pending_handles[i], pending[i]);
+  for (auto &text : early)
+    if (!text.empty())
+      line(Violation::Early, text);
 }
 
 } // namespace dxmt::gw2
