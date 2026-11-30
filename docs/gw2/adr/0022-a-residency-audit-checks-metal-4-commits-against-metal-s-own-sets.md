@@ -46,9 +46,13 @@ I decided:
   fault says less than one without it.
 - `residency_audit_test` plants each kind and a clean frame on a real Metal 4 queue. It joins the Mac
   run's Metal 4 tests.
-- A rename that hands an allocation back alive (the rename queues, the `Map` fast path's pages) is no
-  residency change, so the audit doesn't see one. A read of reused memory with the wrong contents is
-  an ordering or data hazard, not a residency hole, and stays the job of the dependency tests.
+- **Reuse is checked too.** A rename queue's allocation (`rename`), a `Map` fast path page
+  (`map-page`) or an allocation ring's block (`ring`) handed out again for new contents while a commit
+  that reads it hasn't completed is a `reuse` violation. That isn't a residency hole, but it gives the
+  GPU garbage: an index or indirect-argument buffer overwritten under a pending commit fetches out of
+  bounds (a page fault) or runs garbage draws (a hang), and two of 0.2.1's four errors were hangs.
+  The check compares the allocation's last commit with the queue's event at the moment DXMT hands it
+  out. The GPU-private copy-temp ring's blocks report their free as well.
 - The Metal 3 present's command buffer and MetalFX's encode aren't audited: Metal 3 retains what it
   uses, and MetalFX puts its two textures into the chunk's set itself.
 

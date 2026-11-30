@@ -32,6 +32,9 @@
 // - not early: the same remove for a buffer that a blit of that commit also put into the chunk's set
 //   logs nothing;
 // - the AUDIT section counts one of each;
+// - reuse: a ring block (DXMT's RingBumpState rewinds it), a rename queue's allocation and a Map fast
+//   path page handed out again while a commit that reads them waits on an event: one `reuse` line of
+//   each kind; after the commit completed, none;
 // - repeats: 40,000 notes of 10 resident textures in one command buffer, past the log's 32,768, and
 //   an attachment in no set in its last encoder: one line for it, nothing dropped.
 // Then the cost, as a RESULT line: command buffers of 40 render encoders with 60 argument-buffer
@@ -49,6 +52,7 @@
 #include <thread>
 #include <unistd.h>
 #include <vector>
+#include "dxmt_ring_bump_allocator.hpp"
 #include "dxmt_gw2_mtl4_encoding.hpp"
 #include "dxmt_gw2_mtl4_queue.hpp"
 #include "dxmt_gw2_residency.hpp"
@@ -376,7 +380,7 @@ main() {
           "clean frame: the section saw %ld commits and %ld allocations, want 1 and at least 5 (target, buffer, "
           "sampled texture, arena, fill)",
           field(section, "commits"), field(section, "unique"));
-    for (const char *name : {"noset", "removed", "released", "early", "allocator", "dropped"})
+    for (const char *name : {"noset", "removed", "released", "early", "reuse", "allocator", "dropped"})
       CHECK(field(section, name) == 0, "clean frame: %s=%ld", name, field(section, name));
 
     // --- noset: an attachment no set holds, left out of the chunk's set
@@ -499,6 +503,60 @@ main() {
     for (const char *name : {"noset", "removed", "released", "early"})
       CHECK(field(section, name) == 1, "the planted cases: %s=%ld, want 1", name, field(section, name));
     CHECK(field(section, "allocator") == 0, "the planted cases: allocator=%ld", field(section, "allocator"));
+
+    // --- reuse: a ring block, a rename queue's allocation and a Map fast path page handed out again
+    // while a commit that reads them waits on an event. The ring is DXMT's own RingBumpState (its
+    // allocate_or_reuse_block calls the hook); the rename and map-page hooks are called as
+    // dxmt_dynamic.cpp calls them (rename_trim_test checks those call sites). Once the commit
+    // completed, the same reuse is silent.
+    {
+      dxmt::RingBumpState<dxmt::StagingBufferBlockAllocator, 4096, std::mutex> ring{dxmt::StagingBufferBlockAllocator(
+          device, WMTResourceOptions(WMTResourceStorageModeShared | WMTResourceHazardTrackingModeUntracked), false
+      )};
+      auto first = ring.allocate(1, 0, 4096, 16); // fills a new block
+      id<MTLBuffer> ring_block = (__bridge id<MTLBuffer>)(void *)first.first.buffer.handle;
+      id<MTLBuffer> renamed = newBuffer(4096), page = newBuffer(4096);
+      id<MTLSharedEvent> reuse_gate = [g_device newSharedEvent];
+      auto reuse = [&] {
+        obj_handle_t r = H(renamed), p = H(page);
+        residencyAuditReused("rename", &r, 1);
+        residencyAuditReused("map-page", &p, 1);
+      };
+      text = captureErr([&] {
+        seq++;
+        {
+          Mtl4Encoding encoding(queue, seq, bytesAllocator(), seq);
+          encoding.encodeWaitForEvent(WMT::Event{H(reuse_gate)}, 1);
+          auto info = passInfo(resident_target);
+          auto encoder = encoding.renderCommandEncoder(info, WMT_MTL4_NO_ATTACHMENT_RESIDENCY);
+          auto a = setFragmentBuffer(ring_block, 0, 0), b = setFragmentBuffer(renamed, 1, 0),
+               c = setFragmentBuffer(page, 2, 0);
+          a.next.set(&b);
+          b.next.set(&c);
+          encoder.encodeCommands((const wmtcmd_render_nop *)&a);
+          encoder.endEncoding();
+          encoding.commitOpen();
+        }
+        ring.allocate(3, 2, 64, 16); // the block's chunk (1) is behind coherent 2: rewound
+        reuse();
+        reuse_gate.signaledValue = 1;
+        finish(queue, seq);
+      });
+      std::printf("reuse: %s", text.c_str());
+      for (const char *kind : {"ring", "rename", "map-page"})
+        CHECK(countLines(text, (std::string("AUDIT: reuse (") + kind + "): handed out again for new contents while a "
+                                "commit that uses it may still run").c_str()) == 1,
+              "reuse: want one AUDIT line of kind %s:\n%s", kind, text.c_str());
+      CHECK(countLines(text, "AUDIT:") == 3, "reuse: want 3 AUDIT lines:\n%s", text.c_str());
+      text = captureErr([&] {
+        ring.allocate(5, 4, 4096, 16); // past the rewound block's room: rewound again, its commit done
+        reuse();
+      });
+      CHECK(countLines(text, "AUDIT:") == 0, "reuse after the commit completed: AUDIT lines:\n%s", text.c_str());
+      section = g_audit_section(2000, 120);
+      std::printf("reuse: AUDIT %s\n", section.c_str());
+      CHECK(field(section, "reuse") == 3, "reuse: AUDIT %s", section.c_str());
+    }
 
     // --- repeats: 40 encoders that name the same 10 resident textures 1,000 times each (40,000 notes,
     // past the log's 32,768), then an attachment in no set in the last one: it is still found

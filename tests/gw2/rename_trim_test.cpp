@@ -19,7 +19,9 @@
 //   allocation they made is freed exactly once. First of all (#295), page growth of a buffer over 1 GiB
 //   returns without growing, and a 1 KiB buffer's still grows.
 // - off (DXMT_RENAME_TRIM unset, DXMT_STATS=1): the same burst and clock: the queue stays at its peak,
-//   swept is 0, nothing is freed.
+//   swept is 0, nothing is freed. gw2 (#375): first, an allocation a rename queue hands out again is
+//   reported to the residency audit's reuse hook with its kind (rename, or map-page on the Map fast
+//   path's renameImmediate), and a new one isn't.
 // - none (both off): nothing is listed, so a walk counts nothing.
 //
 // Run it from the checkout's root (or through tests/gw2/run.zsh).
@@ -82,6 +84,19 @@ freed() {
   return g_freed;
 }
 } // namespace
+
+// gw2 (#375): the residency audit, on, with its reuse hook recording the kinds dxmt_dynamic.cpp reports
+namespace {
+std::vector<std::string> g_reused;
+}
+namespace dxmt::gw2 {
+std::atomic<bool> g_residency_audit{true};
+void
+residencyAuditReusedSlow(const char *kind, const obj_handle_t *, uint32_t) {
+  std::lock_guard lock(g_mutex);
+  g_reused.push_back(kind);
+}
+} // namespace dxmt::gw2
 
 // --- the fakes: what dxmt_dynamic.cpp calls on a Buffer and a Texture, without Metal
 
@@ -378,6 +393,25 @@ notListed(const char *what) {
 }
 } // namespace
 
+// gw2 (#375): an allocation a rename queue hands out again is reported to the residency audit with its
+// kind (DynamicBuffer::allocate and DynamicLinearTexture::allocate: rename; renameImmediate, the Map fast
+// path: map-page); a new one isn't
+void
+reuseReported() {
+  gw2::RenameClock clock;
+  TestBuffer b;
+  TestTexture t;
+  g_reused.clear();
+  b.rename(1, &clock); // nothing queued is free at coherent 0: new
+  t.rename(1, &clock);
+  CHECK(g_reused.empty(), "a new allocation was reported as reused (%zu)", g_reused.size());
+  b.dynamic->updateImmediateName(2, b.dynamic->allocate(1, &clock), 0, false); // the name queued at 1
+  b.dynamic->renameImmediate(3, 2, &clock);                                    // the name queued at 2
+  t.dynamic->updateImmediateName(2, t.dynamic->allocate(1, &clock), false);
+  std::vector<std::string> want = {"rename", "map-page", "rename"};
+  CHECK(g_reused == want, "reuse kinds: %zu reported, want rename, map-page, rename", g_reused.size());
+}
+
 int
 main(int argc, char **argv) {
   std::string mode = argc > 1 ? argv[1] : "";
@@ -391,6 +425,7 @@ main(int argc, char **argv) {
     otherQueue<TestTexture>("linear texture");
     destroyDuringWalks();
   } else if (mode == "off") {
+    reuseReported();
     peakKept<TestBuffer>("buffer");
     peakKept<TestTexture>("linear texture");
   } else if (mode == "none") {

@@ -1,5 +1,6 @@
 #include "dxmt_dynamic.hpp"
 #include "dxmt_gw2_map.hpp"
+#include "dxmt_gw2_residency_audit.hpp" // gw2 (#375)
 #include "dxmt_gw2_stats.hpp"
 #include "dxmt_gw2_switches.hpp"
 #include "dxmt_texture.hpp"
@@ -202,6 +203,10 @@ DynamicBuffer::allocate(uint64_t coherent_seq_id, gw2::RenameClock *clock, uint3
   gw2_clock_ = clock;
   uint32_t result = 0;
   auto ret = takeFree(coherent_seq_id, result);
+  if (!(result & RenameCreated)) { // gw2 (#375): a queued allocation handed out again
+    obj_handle_t handle = ret->buffer().handle;
+    gw2::residencyAuditReused("rename", &handle, 1);
+  }
   if (gw2_result)
     *gw2_result = result;
   return ret;
@@ -245,6 +250,10 @@ DynamicBuffer::renameImmediate(uint64_t current_seq_id, uint64_t coherent_seq_id
     }
   }
   Rc<BufferAllocation> next = takeFree(coherent_seq_id, result);
+  if (!(result & RenameCreated)) { // gw2 (#375): the Map fast path's page handed out again
+    obj_handle_t handle = next->buffer().handle;
+    gw2::residencyAuditReused("map-page", &handle, 1);
+  }
   if (!owned_by_command_list_)
     fifo.push_back(QueueEntry{.allocation = std::move(name_), .will_free_at = current_seq_id});
   name_ = std::move(next);
@@ -331,6 +340,10 @@ DynamicLinearTexture::allocate(uint64_t coherent_seq_id, gw2::RenameClock *clock
   }
   if (!ret.ptr())
     ret = texture->allocate(flags_);
+  else { // gw2 (#375): a queued allocation handed out again
+    obj_handle_t handles[2] = {ret->texture().handle, ret->gw2BufferHandle()};
+    gw2::residencyAuditReused("rename", handles, 2);
+  }
   return ret;
 }
 

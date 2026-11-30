@@ -27,17 +27,21 @@
 //     early     it left the device's set while a commit that left it to that set hadn't completed,
 //               or DXMT freed it while any commit that used it hadn't (the queue's event is below
 //               that commit's value);
+//     reuse     a rename queue, the Map fast path or a ring handed it out again for new contents
+//               while a commit that used it hadn't completed (residencyAuditReused);
 //     allocator the chunk's command allocator was reset while one of its command buffers (any of
 //               the chunk's, the split-off ones too) hadn't completed or was still open, or a chunk
 //               began on an allocator that wasn't reset since its last use.
-//   A rename (rename queues, the Map fast path's pages) that hands an allocation back reuses it
-//   alive, which is no residency change; one that frees it (the trim) is a free.
+//   A rename queue's allocation, a Map fast path page or a ring block handed out again for new
+//   contents is checked too (reuse): a commit still reading it would read the new contents, and an
+//   index or indirect-argument buffer overwritten that way makes the GPU run garbage (#353's hangs).
+//   One that is freed (the trim, a ring's expiry) is a free.
 // - The log holds 32,768 notes a command buffer; past half of it, repeats merge before the next
 //   encoder, so the limit is on distinct allocations.
 // - The first 20 violations of the process each log one `AUDIT:` line (Logger::err); after them only
 //   the AUDIT section counts.
 // - The AUDIT section (2 s, with DXMT_STATS): commits= refs=<allocations noted> unique=<after
-//   merging repeats> noset= removed= released= early= allocator= dropped=<notes past the log's
+//   merging repeats> noset= removed= released= early= reuse= allocator= dropped=<notes past the log's
 //   capacity> us=<the check's mean µs per commit> max=<its longest>.
 // - Off: the replays get no log (one null check where they name an allocation), the queue has no
 //   audit object (one null check per commit, begin and retire), and the hooks below are one relaxed
@@ -83,6 +87,23 @@ inline void
 residencyAuditFreed(const obj_handle_t *handles, uint32_t count) {
   if (residencyAuditOn())
     residencyAuditFreedSlow(handles, count);
+}
+
+// gw2 (#375): a rename queue (`kind` "rename"), the Map fast path ("map-page") or an allocation ring
+// ("ring") hands `count` Metal handles (one allocation's, or a ring block's buffer) out again for new
+// contents. A commit that used them and hasn't completed is a violation (reuse).
+void residencyAuditReusedSlow(const char *kind, const obj_handle_t *handles, uint32_t count);
+inline void
+residencyAuditReused(const char *kind, const obj_handle_t *handles, uint32_t count) {
+  if (residencyAuditOn())
+    residencyAuditReusedSlow(kind, handles, count);
+}
+// a ring's block, rewound for a new chunk: its Metal buffer, if the ring's blocks have one
+template <typename Block>
+inline void
+residencyAuditRingReused(Block &block) {
+  if constexpr (requires { block.buffer.handle; })
+    residencyAuditReused("ring", &block.buffer.handle, 1);
 }
 
 } // namespace dxmt::gw2

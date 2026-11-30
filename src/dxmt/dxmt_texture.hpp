@@ -100,6 +100,9 @@ public:
     return obj_;
   }
 
+  // gw2 (#375): a linear texture's buffer (its memory, as the residency sets see it), else 0
+  obj_handle_t gw2BufferHandle() const { return buffer_.handle; }
+
   Flags<TextureAllocationFlag>
   flags() const {
     return flags_;

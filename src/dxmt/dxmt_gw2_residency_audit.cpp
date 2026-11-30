@@ -24,8 +24,8 @@ constexpr uint64_t kNone = ~0ull;
 constexpr uint32_t kLines = 20;          // AUDIT: lines per process
 constexpr uint32_t kRecords = 32 * 1024; // notes per command buffer (1 MB); more count in dropped
 
-enum class Violation : unsigned { NoSet, Removed, Released, Early, Allocator, Count };
-constexpr const char *kViolationNames[] = {"noset", "removed", "released", "early", "allocator"};
+enum class Violation : unsigned { NoSet, Removed, Released, Early, Reuse, Allocator, Count };
+constexpr const char *kViolationNames[] = {"noset", "removed", "released", "early", "reuse", "allocator"};
 
 // What happened to one Metal handle. Under g_registry.mutex.
 struct Entry {
@@ -460,6 +460,26 @@ residencyAuditDeviceSetSlow(const obj_handle_t *handles, uint32_t count, bool ad
   for (auto &text : early)
     if (!text.empty())
       line(Violation::Early, text);
+}
+
+void
+residencyAuditReusedSlow(const char *kind, const obj_handle_t *handles, uint32_t count) {
+  auto &r = registry();
+  std::string text[2];
+  {
+    std::lock_guard lock(r.mutex);
+    for (uint32_t i = 0; i < count && i < 2; i++) {
+      if (!handles[i])
+        continue;
+      auto it = r.entries.find(handles[i]);
+      if (it != r.entries.end())
+        text[i] = pendingText(std::format("reuse ({}): handed out again for new contents", kind).c_str(), handles[i],
+                              it->second, it->second.value, it->second.event);
+    }
+  }
+  for (auto &t : text)
+    if (!t.empty())
+      line(Violation::Reuse, t);
 }
 
 void
