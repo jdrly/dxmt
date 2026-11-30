@@ -60,6 +60,8 @@ sw::Effective kMtl4ShownWaitLine{"DXMT_MTL4_SHOWN_WAIT", [] {
 // DXMT_MTL4_PRESENT=mtl3 on Metal 4
 sw::Switch<bool> kMtl4PresentFences{"DXMT_MTL4_PRESENT_FENCES", false, sw::legacy::exactlyOne};
 sw::Effective kMtl4PresentFencesLine{"DXMT_MTL4_PRESENT_FENCES", [] { return std::string(mtl4PresentFencesState()); }};
+// gw2 (#382): =1 only, off by default
+sw::Switch<bool> kMtl4Serialize{"DXMT_MTL4_SERIALIZE", false, sw::legacy::exactlyOne};
 } // namespace
 
 bool
@@ -96,6 +98,12 @@ mtl4PresentFencesState() {
   if (!mtl4PresentFences())
     return "0";
   return mtl4PresentMetal3() && metal4Active() ? "1" : "unused";
+}
+
+bool
+mtl4Serialize() {
+  static const bool on = kMtl4Serialize();
+  return on;
 }
 
 bool

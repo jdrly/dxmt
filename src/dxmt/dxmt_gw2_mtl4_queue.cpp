@@ -22,6 +22,9 @@ std::atomic<const char *> g_present_name{"mtl4"};
 // positions in their chunks (per mille of the chunk's encoders before the wait)
 std::atomic<uint64_t> g_shown_deferred{0}, g_shown_waited{0}, g_shown_at_permille{0};
 std::atomic<bool> g_shown_on{false};
+// gw2 (#382): DXMT_MTL4_SERIALIZE=1's queue barriers and commit waits
+std::atomic<uint64_t> g_serial_barriers{0}, g_serial_waits{0};
+std::atomic<bool> g_serial_on{false};
 // gw2 (#204): every queue's command allocators alive now, and their sizes at their last reset (not
 // reset with the window)
 std::atomic<uint64_t> g_allocators{0}, g_alloc_held_bytes{0};
@@ -45,6 +48,9 @@ metal4Section(double, uint32_t) {
     shown = std::format(" shown=deferred:{},waited:{},at:{:.2f}", g_shown_deferred.exchange(0, std::memory_order_relaxed),
                         waited, waited ? at / 1000.0 / waited : 0.0);
   }
+  if (g_serial_on.load(std::memory_order_relaxed)) // gw2 (#382)
+    shown += std::format(" serialize=barriers:{},waits:{}", g_serial_barriers.exchange(0, std::memory_order_relaxed),
+                         g_serial_waits.exchange(0, std::memory_order_relaxed));
   return std::format(
       "commits={} buffers={} allocmb={:.2f} allocators={} allocheld={:.2f} slow={} errors={} resadds={} missed={} "
       "unsupported={} bytesover={} blitbar={} present={}",
@@ -88,6 +94,12 @@ metal4EncodeCounters(const WMTMtl4BindingState &state) {
   g_unsupported.fetch_add(state.unsupported, std::memory_order_relaxed);
   g_bytes_overflow.fetch_add(state.bytes_overflow, std::memory_order_relaxed);
   g_blit_barriers.fetch_add(state.blit_barriers, std::memory_order_relaxed);
+}
+
+void
+metal4SerialBarriers(uint64_t barriers) {
+  if (statsEnabled())
+    g_serial_barriers.fetch_add(barriers, std::memory_order_relaxed);
 }
 
 void
@@ -314,8 +326,17 @@ Mtl4Queue::commit(uint64_t seq) {
     );
   }
   s.extra_set = 0;
+  // gw2 (#382): DXMT_MTL4_SERIALIZE=1: it starts after the command buffer committed before it ended
+  // (every commit goes through here, one value apart), and it raises the event for the next one
+  const bool serial_wait = serialize() && commit->value > 1;
+  if (serial_wait)
+    queue_.waitForEvent(serial_event_, commit->value - 1);
   WMT::MTL4CommandBuffer cmdbuf = commit->cmdbuf;
   queue_.commit(&cmdbuf, 1, &commit->feedback, event_, commit->value);
+  if (serialize())
+    queue_.signalEvent(serial_event_, commit->value);
+  if (serial_wait && statsEnabled())
+    g_serial_waits.fetch_add(1, std::memory_order_relaxed);
   committed_value_.store(commit->value, std::memory_order_release);
   if (statsEnabled())
     g_commits.fetch_add(1, std::memory_order_relaxed);
@@ -329,6 +350,15 @@ Mtl4Queue::useResidencySet(uint64_t seq, WMT::ResidencySet set) {
     return;
   s.open->cmdbuf.useResidencySet(set);
   s.extra_set = set.handle;
+}
+
+// gw2 (#382)
+bool
+Mtl4Queue::enableSerialize() {
+  serial_event_ = device_.newSharedEvent();
+  if (serialize())
+    g_serial_on.store(true, std::memory_order_relaxed);
+  return serialize();
 }
 
 void
