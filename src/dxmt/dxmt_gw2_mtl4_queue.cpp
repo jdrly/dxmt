@@ -373,19 +373,33 @@ Mtl4Queue::enableSerialize(uint32_t parts) {
     if (!serial_event_.handle)
       parts &= ~uint32_t(kSerializeSplit);
   }
-  if (parts & kSerializeRelays) {
-    WMTBufferInfo info{};
-    info.length = 8 * kRelaySlots;
-    info.options = WMTResourceOptions(WMTResourceStorageModeShared | WMTResourceHazardTrackingModeUntracked);
-    info.memory.set(nullptr);
-    relay_word_ = device_.newBuffer(info);
-    if (!relay_word_.handle)
-      parts &= ~uint32_t(kSerializeRelays);
-  }
   serial_parts_ = parts;
   if (parts)
     g_serial_parts.store(parts, std::memory_order_relaxed);
   return parts;
+}
+
+// gw2 (#384)
+Mtl4Queue::RelayWord
+Mtl4Queue::relayWord(uint64_t seq, bool take) {
+  auto &s = slot(seq);
+  if (s.relay_used == s.relay_capacity) {
+    const uint32_t pairs = std::max(kRelayWords, 2 * s.relay_capacity);
+    WMTBufferInfo info{};
+    info.length = 8ull * pairs;
+    info.options = WMTResourceOptions(WMTResourceStorageModeShared | WMTResourceHazardTrackingModeUntracked);
+    info.memory.set(nullptr);
+    auto buffer = device_.newBuffer(info);
+    if (!buffer.handle)
+      return {};
+    s.relay_words.push_back(std::move(buffer));
+    s.relay_capacity = pairs;
+    s.relay_used = 0;
+  }
+  RelayWord word{s.relay_words.back(), 8ull * s.relay_used};
+  if (take)
+    s.relay_used++;
+  return word;
 }
 
 void
@@ -506,6 +520,10 @@ Mtl4Queue::retire(uint64_t seq) {
     recycle(commit);
   s.commits.clear();
   s.metal3.clear(); // gw2 (#227): completed in wait(seq)
+  // gw2 (#384): no relay copy of the chunk runs any more; the largest buffer serves the next chunk
+  if (s.relay_words.size() > 1)
+    s.relay_words.erase(s.relay_words.begin(), s.relay_words.end() - 1);
+  s.relay_used = 0;
   // nothing of the chunk runs any more: its allocations may leave (and be freed); gw2 (#153), with
   // DXMT_MTL4_DEVICE_RESIDENCY=1: an empty set stays as it is
   if (!mtl4DeviceResidencyRequested() || s.residency.allocationCount()) {

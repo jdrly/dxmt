@@ -86,7 +86,9 @@ chain, and the M1 can't speak for the M2 on macOS 26.6.2.
 - **`exec` splits order from caches**: `barriers`' queue barrier without the flush.
 - **`relays` and `stages` are narrow**: they add no barrier and no wait. `relays` gives each
   fence-only encoder one 4-byte copy between its waits and its update, so Apple's documented chain
-  holds through it. `stages` makes every render fence wait and update cover all render stages. Both
+  holds through it. Each copy has two words of its own in a buffer of its chunk's ring slot, which
+  the slot reuses only after `retire()`, so no two relays in flight write the same bytes. `stages`
+  makes every render fence wait and update cover all render stages. Both
   live in `Mtl4Encoding`'s encoders (`Mtl4BlitEncoder`, `Mtl4RenderEncoder`); no bridge change.
 - **A zip says what ran.** The device's warning names the parts on and what each does, the startup
   line shows them by name, and METAL4's `serialize` field counts each part's barriers, waits,

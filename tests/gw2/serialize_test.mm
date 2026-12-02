@@ -540,27 +540,32 @@ stagesCase(Mtl4Queue &queue, uint64_t &seq, id<MTLTexture> target) {
   return ordered;
 }
 
-// gw2 (#384), `relays`, on a fresh queue with the part: a compute writer spins and writes the token
-// into the first word of the next relay slot (Mtl4Queue::relayWord) and updates fence A; then an
-// encoder that only waits on A and updates B, whose relay copy moves the slot's first word into its
-// second; then a compute reader that waits on B and copies the second word. The reader sees the token
-// only if the wait held the copy and the update followed it. `wait` false: the relay doesn't wait on
-// A (the control: the copy may run before the writer). How many rounds the reader saw the token.
+// gw2 (#384), `relays`, on a queue with the part: a compute writer spins and writes the token into
+// the first of the two words the chunk's relay will copy between (Mtl4Queue::relayWord, asked before
+// the chunk is encoded) and updates fence A; then an encoder that only waits on A and updates B, whose
+// relay copy moves the first word into the second; then a compute reader that waits on B and copies
+// the second word. The reader sees the token only if the wait held the copy and the update followed
+// it. `wait` false: the relay doesn't wait on A (the control: the copy may run before the writer).
+// How many rounds the reader saw the token.
 static uint32_t
-relaysCase(Mtl4Queue &queue, uint64_t &seq, uint32_t &slot, bool wait) {
+relaysCase(Mtl4Queue &queue, uint64_t &seq, bool wait) {
   id<MTLBuffer> data = newBuffer(64), out = newBuffer(4 * kRounds);
   std::memset(out.contents, 0, 4 * kRounds);
-  id<MTLBuffer> words = (__bridge id<MTLBuffer>)(void *)queue.relayWord().handle;
   id<MTLFence> fence_a = [g_device newFence], fence_b = [g_device newFence]; // alive for the case
   WMT::Fence a{H(fence_a)}, b{H(fence_b)};
   uint32_t ordered = 0;
-  for (uint32_t round = 0; round < kRounds; round++, seq++, slot++) {
+  for (uint32_t round = 0; round < kRounds; round++, seq++) {
     armWriter(data, round + 1);
-    uint32_t *word = (uint32_t *)words.contents + 2 * (slot % Mtl4Queue::kRelaySlots);
+    auto where = queue.relayWord(seq, false);
+    CHECK(where.buffer.handle, "relays, chunk %llu: no relay buffer", (unsigned long long)seq);
+    if (!where.buffer.handle)
+      return ordered;
+    id<MTLBuffer> words = (__bridge id<MTLBuffer>)(void *)where.buffer.handle;
+    uint32_t *word = (uint32_t *)((char *)words.contents + where.offset);
     word[0] = word[1] = 0;
     Dispatch writer(g_writer_to, {data, words}, {1, 1, 1}, {1, 1, 1});
-    writer.buffers[1].offset = 8 * (slot % Mtl4Queue::kRelaySlots);
-    Dispatch reader(g_reader, {words, out}, {1, 1, 1}, {1, 1, 1}, 8 * (slot % Mtl4Queue::kRelaySlots) + 4);
+    writer.buffers[1].offset = where.offset;
+    Dispatch reader(g_reader, {words, out}, {1, 1, 1}, {1, 1, 1}, where.offset + 4);
     reader.buffers[1].offset = round * 4;
     {
       Mtl4Encoding encoding(queue, seq, bytesAllocator(), seq);
@@ -589,6 +594,26 @@ relaysCase(Mtl4Queue &queue, uint64_t &seq, uint32_t &slot, bool wait) {
     ordered += ((const uint32_t *)out.contents)[round] == round + 1;
   }
   return ordered;
+}
+
+// gw2 (#384), `relays`: a chunk with more relays than its slot's first buffer has words gets a larger
+// buffer; no two of them copy between the same words, and retire() hands the words back
+static void
+relayWords(Mtl4Queue &queue, uint64_t seq) {
+  const uint32_t n = 3 * Mtl4Queue::kRelayWords;
+  std::vector<std::pair<obj_handle_t, uint64_t>> seen;
+  for (uint32_t i = 0; i < n; i++) {
+    auto word = queue.relayWord(seq);
+    CHECK(word.buffer.handle, "relay words: no buffer for relay %u", i);
+    seen.emplace_back(word.buffer.handle, word.offset);
+  }
+  std::sort(seen.begin(), seen.end());
+  CHECK(std::adjacent_find(seen.begin(), seen.end()) == seen.end(), "relay words: two of %u relays of one chunk share "
+        "their words", n);
+  queue.retire(seq);
+  auto first = queue.relayWord(seq + 4 * 4, false); // the same ring slot (4 slots), after the retire
+  CHECK(first.offset == 0, "relay words: after retire() the slot's next relay copies at offset %llu, want 0",
+        (unsigned long long)first.offset);
 }
 
 // gw2 (#384), `relays`: a blit encoder with a copy of its own (the writer's token into a word of the
@@ -852,23 +877,22 @@ main() {
     // relays
     {
       Mtl4Queue queue(device, 4);
-      CHECK(queue.valid() && queue.enableSerialize(kSerializeRelays) == kSerializeRelays && queue.relayWord().handle,
-            "relays: enableSerialize");
+      CHECK(queue.valid() && queue.enableSerialize(kSerializeRelays) == kSerializeRelays, "relays: enableSerialize");
       metal4Section();
       uint64_t seq = 1;
-      uint32_t slot = 0;
-      uint32_t seen = relaysCase(queue, seq, slot, true);
+      uint32_t seen = relaysCase(queue, seq, true);
       std::string section = metal4Section();
       CHECK(seen == kRounds, "relays: the reader saw the relay's copy of the token in %u of %u rounds", seen, kRounds);
       CHECK(serialCount(section, "relays") == kRounds, "relays: %ld copies, want %u (one a relay)",
             serialCount(section, "relays"), kRounds);
-      uint32_t unwaited = relaysCase(queue, seq, slot, false);
+      uint32_t unwaited = relaysCase(queue, seq, false);
       uint32_t own = ownCopyCase(queue, seq);
       section = metal4Section();
       CHECK(own == kRounds, "relays, a blit encoder with a copy of its own: the reader saw the token in %u of %u",
             own, kRounds);
       CHECK(serialCount(section, "relays") == kRounds, "relays: %ld copies for the unwaited relays and the encoders "
             "with blit work of their own, want %u (the relays only)", serialCount(section, "relays"), kRounds);
+      relayWords(queue, seq);
       std::printf("with DXMT_MTL4_SERIALIZE=relays, the relay's copy of the token %u of %u; with the relay not "
                   "waiting on the writer (not checked) %u\n",
                   seen, kRounds, unwaited);

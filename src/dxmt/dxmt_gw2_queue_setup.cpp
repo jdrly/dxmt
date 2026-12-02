@@ -170,9 +170,9 @@ CommandQueue::gw2AttachSubmission(WMT::Device device) {
       if (gw2::mtl4PresentMetal3() && gw2::mtl4PresentFences())
         Logger::info("Metal 4: a present's fence waits and update go to the Metal 4 queue, in an encoder of their "
                      "own before the frame's commit (DXMT_MTL4_PRESENT_FENCES=1)");
-      // gw2 (#382, #384): a diagnostic, off by default; unset, no line. A part whose event or buffer
-      // Metal didn't give is off on this device, says so, and the startup line shows `failed` (that
-      // session can't answer for it); the other parts stay
+      // gw2 (#382, #384): a diagnostic, off by default; unset, no line. `split` without the event Metal
+      // didn't give is off on this device, says so, and the startup line shows `failed` (that session
+      // can't answer for it); the other parts stay
       if (gw2::mtl4SerializeInvalid())
         Logger::err(str::format(
             "Metal 4: DXMT_MTL4_SERIALIZE=", gw2::mtl4SerializeRequested(),
@@ -182,7 +182,7 @@ CommandQueue::gw2AttachSubmission(WMT::Device device) {
         gw2::mtl4SerializeFailed();
         Logger::err(str::format(
             "Metal 4: DXMT_MTL4_SERIALIZE's ", gw2::serializePartNames(failed),
-            " couldn't create its event or buffer; this device runs without it"
+            " couldn't create its event; this device runs without it"
         ));
       }
       if (serialize_parts)
