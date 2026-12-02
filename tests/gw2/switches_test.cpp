@@ -16,6 +16,7 @@
 
 #include "dxmt_gw2_switches.hpp"
 #include "dxmt_gw2_present.hpp"
+#include "dxmt_gw2_serialize.hpp"
 #include "dxmt_gw2_shown_wait.hpp"
 #include <climits>
 #include <cmath>
@@ -570,12 +571,95 @@ testMtl4ShownWait() {
   }
 }
 
+// gw2 (#384): DXMT_MTL4_SERIALIZE, declared as dxmt_gw2_metal4.cpp declares it, with its grammar from
+// dxmt_gw2_serialize.hpp: `1` is barriers,split,present; otherwise a comma-separated list of part
+// names, exactly; unset, empty or `0` off; anything else invalid (no part on). The startup line's value
+// is the module's (names, `invalid`, `unused`, `failed`), which this test has no device for; it checks
+// the names the module prints and the device's line.
+static void
+testMtl4Serialize() {
+  using namespace gw2;
+  struct Case {
+    std::optional<std::string> raw;
+    uint32_t want;
+  };
+  const uint32_t invalid = kSerializeInvalid;
+  std::vector<Case> cases = {
+      {std::nullopt, 0},
+      {"", 0},
+      {"0", 0},
+      {"1", kSerializeBarriers | kSerializeSplit | kSerializePresent},
+      {"barriers", kSerializeBarriers},
+      {"exec", kSerializeExec},
+      {"split", kSerializeSplit},
+      {"present", kSerializePresent},
+      {"relays", kSerializeRelays},
+      {"stages", kSerializeStages},
+      {"split,present", kSerializeSplit | kSerializePresent},
+      {"present,split", kSerializeSplit | kSerializePresent},
+      {"stages,relays,exec", kSerializeExec | kSerializeRelays | kSerializeStages},
+      {"barriers,exec,split,present,relays,stages", kSerializeAll},
+      {"barriers,barriers", kSerializeBarriers},
+      {"2", invalid},
+      {"01", invalid},
+      {"1,split", invalid},
+      {"Barriers", invalid},
+      {"BARRIERS", invalid},
+      {" barriers", invalid},
+      {"barriers ", invalid},
+      {"split, present", invalid},
+      {"split;present", invalid},
+      {"split,", invalid},
+      {",split", invalid},
+      {"split,,present", invalid},
+      {"barrier", invalid},
+      {"fences", invalid},
+      {"all", invalid},
+      {"on", invalid},
+  };
+  for (auto &c : cases) {
+    Env env;
+    if (c.raw)
+      env.vars["DXMT_MTL4_SERIALIZE"] = *c.raw;
+    sw::Registry registry(env.source());
+    sw::Switch<uint32_t> serialize{"DXMT_MTL4_SERIALIZE", 0, mtl4SerializeGrammar, sw::Line::Listed, registry};
+    CHECK_EQ(serialize(), c.want, show(c.raw));
+  }
+  CHECK_EQ(serializePartNames(0), std::string(""), "names, none");
+  CHECK_EQ(serializePartNames(kSerializeOne), std::string("barriers,split,present"), "names, 1");
+  CHECK_EQ(serializePartNames(kSerializeStages | kSerializeExec), std::string("exec,stages"), "names, order");
+  CHECK_EQ(serializePartNames(kSerializeAll), std::string("barriers,exec,split,present,relays,stages"), "names, all");
+  // the device's line names every part on, and says what `present` does without mtl3
+  const std::string one = serializeLine(kSerializeOne, true);
+  CHECK_EQ(one.find("caches flushed") != std::string::npos, true, one);
+  CHECK_EQ(one.find("waits for the one committed before it") != std::string::npos, true, one);
+  CHECK_EQ(one.find("DXMT_MTL4_SHOWN_WAIT=next") != std::string::npos, true, one);
+  CHECK_EQ(one.find("(DXMT_MTL4_SERIALIZE=barriers,split,present, a diagnostic)") != std::string::npos, true,
+           one);
+  const std::string exec = serializeLine(kSerializeExec | kSerializePresent, false);
+  CHECK_EQ(exec.find("caches not flushed") != std::string::npos, true, exec);
+  CHECK_EQ(exec.find("present orders nothing here") != std::string::npos, true, exec);
+  CHECK_EQ(serializeLine(kSerializeBarriers | kSerializeExec, true).find("not flushed") == std::string::npos, true,
+           "barriers wins over exec");
+  const std::string rs = serializeLine(kSerializeRelays | kSerializeStages, true);
+  CHECK_EQ(rs.find("copies 4 bytes") != std::string::npos && rs.find("all their stages") != std::string::npos, true,
+           rs);
+  // `present` turns DXMT_MTL4_SHOWN_WAIT=write into `next`; nothing else does
+  CHECK_EQ(shownWaitWriteInEffect(true, true, 0), true, "write, mtl3");
+  CHECK_EQ(shownWaitWriteInEffect(true, true, kSerializeAll & ~kSerializePresent), true, "write, mtl3, every other part");
+  CHECK_EQ(shownWaitWriteInEffect(true, true, kSerializePresent), false, "write, mtl3, present");
+  CHECK_EQ(shownWaitWriteInEffect(true, true, kSerializeOne), false, "write, mtl3, 1");
+  CHECK_EQ(shownWaitWriteInEffect(true, false, 0), false, "write, mtl4");
+  CHECK_EQ(shownWaitWriteInEffect(false, true, 0), false, "next, mtl3");
+}
+
 int
 main() {
   testPresentDeadlineRange();
   testMtl4Present();
   testMtl4DefaultsOn();
   testMtl4ShownWait();
+  testMtl4Serialize();
   testMigratedGrammars();
   testReadSequences();
   testRequestedVsEffective();

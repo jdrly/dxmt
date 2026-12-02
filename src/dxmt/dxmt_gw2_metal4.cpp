@@ -2,6 +2,7 @@
 #include "dxmt_gw2_lifetime.hpp"
 #include "dxmt_gw2_present.hpp"
 #include "dxmt_gw2_residency.hpp"
+#include "dxmt_gw2_serialize.hpp"
 #include "dxmt_gw2_shown_wait.hpp"
 #include "dxmt_gw2_switches.hpp"
 #include "log/log.hpp"
@@ -56,23 +57,31 @@ sw::Effective kMtl4ShownWaitLine{"DXMT_MTL4_SHOWN_WAIT", [] {
     return std::string("next");
   if (!mtl4PresentMetal3() || !metal4Active())
     return std::string("unused");
-  return std::string(mtl4ShownWaitWrite() ? "write" : "next"); // gw2 (#382): `next` under DXMT_MTL4_SERIALIZE=1
+  return std::string(mtl4ShownWaitWrite() ? "write" : "next"); // gw2 (#382): `next` under the `present` part
 }};
 // gw2 (#353): =1 only, off by default (ADR 0018). The startup line shows `unused` for 1 without
 // DXMT_MTL4_PRESENT=mtl3 on Metal 4
 sw::Switch<bool> kMtl4PresentFences{"DXMT_MTL4_PRESENT_FENCES", false, sw::legacy::exactlyOne};
 sw::Effective kMtl4PresentFencesLine{"DXMT_MTL4_PRESENT_FENCES", [] { return std::string(mtl4PresentFencesState()); }};
-// gw2 (#382): =1 only, off by default. The startup line shows `unused` for 1 off Metal 4, and
-// `failed` when a queue couldn't create its event
-sw::Switch<bool> kMtl4Serialize{"DXMT_MTL4_SERIALIZE", false, sw::legacy::exactlyOne};
+// gw2 (#382, #384): off by default; `1` or a list of parts (dxmt_gw2_serialize.hpp). The startup line
+// shows the parts by name, `0`, `invalid`, `unused` off Metal 4, and `failed` when a queue couldn't
+// make what its parts need
+sw::Switch<uint32_t> kMtl4Serialize{"DXMT_MTL4_SERIALIZE", 0, mtl4SerializeGrammar};
 std::atomic<bool> g_serialize_failed{false};
 sw::Effective kMtl4SerializeLine{"DXMT_MTL4_SERIALIZE", [] {
-  if (!mtl4Serialize())
+  if (mtl4SerializeInvalid())
+    return std::string("invalid");
+  if (!mtl4SerializeParts())
     return std::string("0");
   if (g_serialize_failed.load(std::memory_order_relaxed))
     return std::string("failed");
-  return std::string(metal4Active() ? "1" : "unused");
+  return metal4Active() ? serializePartNames(mtl4SerializeParts()) : std::string("unused");
 }};
+const uint32_t &
+serializeValue() {
+  static const uint32_t value = kMtl4Serialize();
+  return value;
+}
 } // namespace
 
 bool
@@ -94,8 +103,9 @@ mtl4PresentMetal3() {
 
 bool
 mtl4ShownWaitWrite() {
-  // gw2 (#382): DXMT_MTL4_SERIALIZE=1 orders the next frame after each Metal 3 present, as `next` does
-  static const bool on = kMtl4ShownWait() == "write" && mtl4PresentMetal3() && !mtl4Serialize();
+  // gw2 (#382, #384): DXMT_MTL4_SERIALIZE's `present` part orders the next frame after each Metal 3
+  // present, as `next` does
+  static const bool on = shownWaitWriteInEffect(kMtl4ShownWait() == "write", mtl4PresentMetal3(), mtl4SerializeParts());
   return on;
 }
 
@@ -112,10 +122,19 @@ mtl4PresentFencesState() {
   return mtl4PresentMetal3() && metal4Active() ? "1" : "unused";
 }
 
+uint32_t
+mtl4SerializeParts() {
+  return serializeValue() & kSerializeAll;
+}
+
 bool
-mtl4Serialize() {
-  static const bool on = kMtl4Serialize();
-  return on;
+mtl4SerializeInvalid() {
+  return serializeValue() & kSerializeInvalid;
+}
+
+std::string
+mtl4SerializeRequested() {
+  return kMtl4Serialize.requested();
 }
 
 void

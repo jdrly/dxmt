@@ -1,6 +1,6 @@
 # A switch orders every Metal 4 pass after the one before
 
-Decided 2026-11-30. Status: accepted, as a diagnostic (#382).
+Decided 2026-11-30. Status: accepted, as a diagnostic (#382). Amended by [ADR 0024](0024-the-serialize-switch-takes-parts.md) (#384): the switch takes parts, and `1` keeps this ADR's meaning.
 
 The tester's M2 Max on macOS 26.6.2 hangs or page-faults on Metal 4 within about a minute at 75 Hz,
 always in a frame's first command buffer of two, and Metal 3 never does (#353). On 0.2.3-dev.1 the

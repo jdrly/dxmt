@@ -15,8 +15,12 @@
 //   gw2 (#153): an arena in the device's residency set stays out of the chunk's
 //   (WMT_MTL4_BYTES_RESIDENT).
 // - The binding state's counters go to the METAL4 section when the chunk is done.
-// - gw2 (#382), DXMT_MTL4_SERIALIZE=1 (the queue's serialize()): every encoder begins with a queue
-//   barrier from all stages to all stages, with device visibility.
+// - gw2 (#382, #384), DXMT_MTL4_SERIALIZE's parts (the queue's serialParts()): `barriers`, every
+//   encoder begins with a queue barrier from all stages to all stages with device visibility (`exec`:
+//   the same without); `stages`, every render fence wait and update covers all render stages
+//   (Mtl4RenderEncoder); `relays`, a blit encoder that updates a fence with no blit command of its own
+//   copies 4 bytes first (Mtl4BlitEncoder); `present`, counted where the next frame waits for a Metal 3
+//   present.
 
 #include "Metal4.hpp"
 #include "dxmt_gw2_mtl4_queue.hpp"
@@ -26,6 +30,56 @@
 #include <vector>
 
 namespace dxmt::gw2 {
+
+// gw2 (#384): a render encoder as Mtl4Encoding gives it out. With DXMT_MTL4_SERIALIZE's `stages`
+// (all_stages), a fence wait holds every stage of the pass and an update follows all of them, where
+// DXMT asks for pre-raster or fragment.
+class Mtl4RenderEncoder : public WMT::MTL4RenderCommandEncoder {
+public:
+  static constexpr WMTRenderStages kAllStages = WMTRenderStages(
+      WMTRenderStageVertex | WMTRenderStageFragment | WMTRenderStageTile | WMTRenderStageObject | WMTRenderStageMesh
+  );
+
+  Mtl4RenderEncoder() = default;
+  explicit Mtl4RenderEncoder(const WMT::MTL4RenderCommandEncoder &encoder) : WMT::MTL4RenderCommandEncoder(encoder) {}
+
+  void
+  waitForFence(WMT::Fence fence, WMTRenderStages before) {
+    WMT::MTL4RenderCommandEncoder::waitForFence(fence, widen(before));
+  }
+  void
+  updateFence(WMT::Fence fence, WMTRenderStages after) {
+    WMT::MTL4RenderCommandEncoder::updateFence(fence, widen(after));
+  }
+
+  bool all_stages = false;
+
+private:
+  WMTRenderStages widen(WMTRenderStages stages);
+};
+
+// gw2 (#384): a blit encoder (a Metal 4 compute encoder) as Mtl4Encoding gives it out. With
+// DXMT_MTL4_SERIALIZE's `relays` (relay_word), an encoder that updates a fence before any blit command
+// of its own copies 4 bytes in relay_word first: the waits before it hold that copy, and the update
+// follows its store, as Apple documents a fence wait and update. Fence-only encoders are the
+// present's relay, MetalFX's begin and end, and the passes the Metal 4 path skips.
+class Mtl4BlitEncoder : public WMT::MTL4BlitCommandEncoder {
+public:
+  Mtl4BlitEncoder() = default;
+  explicit Mtl4BlitEncoder(const WMT::MTL4BlitCommandEncoder &encoder) : WMT::MTL4BlitCommandEncoder(encoder) {}
+
+  void
+  encodeCommands(const wmtcmd_blit_nop *cmd_head) {
+    worked_ = worked_ || (cmd_head && (cmd_head->type != WMTBlitCommandNop || cmd_head->next.ptr));
+    WMT::MTL4BlitCommandEncoder::encodeCommands(cmd_head);
+  }
+  void updateFence(WMT::Fence fence);
+
+  WMT::Buffer relay_word;
+
+private:
+  bool worked_ = false;
+};
 
 class Mtl4Encoding {
 public:
@@ -48,9 +102,9 @@ public:
   // flags: WMTMtl4BindingState::flags for this encoder (WMT_MTL4_NO_ATTACHMENT_RESIDENCY: the
   // attachments stay out of the chunk's set; the present pass's drawable is in the layer's own set,
   // which its command buffer uses (gw2 #184); gw2 #153: other attachments in the device's)
-  WMT::MTL4RenderCommandEncoder renderCommandEncoder(WMTRenderPassInfo &info, uint32_t flags = 0);
+  Mtl4RenderEncoder renderCommandEncoder(WMTRenderPassInfo &info, uint32_t flags = 0);
   WMT::MTL4ComputeCommandEncoder computeCommandEncoder(bool concurrent);
-  WMT::MTL4BlitCommandEncoder blitCommandEncoder();
+  Mtl4BlitEncoder blitCommandEncoder();
   // after the work committed so far (commits the open command buffer first)
   void encodeSignalEvent(WMT::Event event, uint64_t value);
   // before the work committed from now on (commits the open command buffer first)
@@ -129,7 +183,7 @@ private:
   // a new bytes arena of at least `size` (the old one stays with the chunk until it retires)
   void newArena(uint64_t size);
   static void refill(void *context, WMTMtl4BindingState *state);
-  // a new encoder's refill hook; gw2 (#382), with the queue's serialize(): its queue barrier first
+  // a new encoder's refill hook; gw2 (#382, #384), with `barriers` or `exec`: its queue barrier first
   template <typename Encoder> Encoder withRefill(Encoder encoder);
 
   Mtl4Queue &queue_;

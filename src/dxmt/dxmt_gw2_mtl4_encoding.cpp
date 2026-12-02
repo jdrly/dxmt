@@ -92,20 +92,25 @@ Encoder
 Mtl4Encoding::withRefill(Encoder encoder) {
   encoder.refill = &Mtl4Encoding::refill;
   encoder.refill_context = this;
-  // gw2 (#382): DXMT_MTL4_SERIALIZE=1: nothing of the encoder starts before everything the queue ran
-  // before it finished, its writes visible to the device
-  if (queue_.serialize() && encoder.handle) {
-    encoder.barrier(WMTMtl4BarrierAfterQueue, WMTStageAll, WMTStageAll, WMTMtl4VisibilityDevice);
-    metal4SerialBarriers(1);
+  // gw2 (#382, #384): DXMT_MTL4_SERIALIZE's `barriers`: nothing of the encoder starts before everything
+  // the queue ran before it finished, its writes visible to the device; `exec`: the same, no flush
+  const uint32_t parts = queue_.serialParts();
+  if ((parts & (kSerializeBarriers | kSerializeExec)) && encoder.handle) {
+    const bool flush = parts & kSerializeBarriers;
+    encoder.barrier(WMTMtl4BarrierAfterQueue, WMTStageAll, WMTStageAll,
+                    flush ? WMTMtl4VisibilityDevice : WMTMtl4VisibilityNone);
+    metal4SerialCount(flush ? kSerializeBarriers : kSerializeExec);
   }
   return encoder;
 }
 
-WMT::MTL4RenderCommandEncoder
+Mtl4RenderEncoder
 Mtl4Encoding::renderCommandEncoder(WMTRenderPassInfo &info, uint32_t flags) {
   auto &commit = open();
   prepare(Kind::Render, flags);
-  return withRefill(WMT::MTL4CommandBuffer{commit.cmdbuf.handle}.renderCommandEncoder(info, &state_));
+  Mtl4RenderEncoder encoder(withRefill(WMT::MTL4CommandBuffer{commit.cmdbuf.handle}.renderCommandEncoder(info, &state_)));
+  encoder.all_stages = queue_.serialParts() & kSerializeStages; // gw2 (#384)
+  return encoder;
 }
 
 WMT::MTL4ComputeCommandEncoder
@@ -116,14 +121,44 @@ Mtl4Encoding::computeCommandEncoder(bool) {
   return withRefill(WMT::MTL4CommandBuffer{commit.cmdbuf.handle}.computeCommandEncoder(&state_));
 }
 
-WMT::MTL4BlitCommandEncoder
+Mtl4BlitEncoder
 Mtl4Encoding::blitCommandEncoder() {
   auto &commit = open();
   prepare(Kind::Blit);
   WMT::MTL4BlitCommandEncoder encoder;
   encoder.handle = MTL4CommandBuffer_computeCommandEncoder(commit.cmdbuf.handle, &state_);
   encoder.state = &state_;
-  return withRefill(encoder);
+  Mtl4BlitEncoder blit(withRefill(encoder));
+  blit.relay_word = queue_.relayWord(); // gw2 (#384): null without `relays`
+  return blit;
+}
+
+// gw2 (#384)
+WMTRenderStages
+Mtl4RenderEncoder::widen(WMTRenderStages stages) {
+  if (!all_stages || stages == kAllStages)
+    return stages;
+  metal4SerialCount(kSerializeStages);
+  return kAllStages;
+}
+
+// gw2 (#384)
+void
+Mtl4BlitEncoder::updateFence(WMT::Fence fence) {
+  if (relay_word.handle && !worked_) {
+    wmtcmd_blit_copy_from_buffer_to_buffer copy{};
+    copy.type = WMTBlitCommandCopyFromBufferToBuffer;
+    copy.next.set(nullptr);
+    copy.src = relay_word.handle;
+    copy.src_offset = 0;
+    copy.dst = relay_word.handle;
+    copy.dst_offset = 4;
+    copy.copy_length = 4;
+    WMT::MTL4BlitCommandEncoder::encodeCommands((const wmtcmd_blit_nop *)&copy);
+    worked_ = true;
+    metal4SerialCount(kSerializeRelays);
+  }
+  WMT::MTL4BlitCommandEncoder::updateFence(fence);
 }
 
 void
@@ -178,8 +213,11 @@ Mtl4Encoding::commitMetal3Present(WMT::CommandBuffer present, uint64_t value, bo
   present.commit();
   queue_.addMetal3Present(seq_, present, value);
   // nothing is open here (the pass went into `present`): this commits nothing
-  if (wait)
+  if (wait) {
     encodeWaitForEvent(queue_.shownEvent(), value);
+    if (queue_.serialParts() & kSerializePresent) // gw2 (#384): DXMT_MTL4_SERIALIZE's `present`
+      metal4SerialCount(kSerializePresent);
+  }
 }
 
 void
