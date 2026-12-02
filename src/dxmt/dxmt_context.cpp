@@ -1499,12 +1499,12 @@ ArgumentEncodingContext::flushCommandsImpl(CommandBuffer &cmdbuf, uint64_t seqId
                    )
                  : data->presenter->encodeCommandsMetal4(
                        cmdbuf, data->backbuffer, data->metadata,
-                       [&](WMT::MTL4RenderCommandEncoder encoder) {
+                       [&](gw2::Mtl4RenderEncoder &encoder) {
                          data->fence_wait.forEach([&](auto id) {
                            encoder.waitForFence(fence_pool_[id], WMTRenderStageFragment);
                          });
                        },
-                       [&](WMT::MTL4RenderCommandEncoder encoder) {
+                       [&](gw2::Mtl4RenderEncoder &encoder) {
                          data->fence_update.forEach([&](auto id) {
                            encoder.updateFence(fence_pool_[id], WMTRenderStageFragment);
                          });

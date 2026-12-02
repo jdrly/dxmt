@@ -36,10 +36,14 @@
 //
 // The METAL4 section (2 s, with DXMT_STATS): commits= buffers=<per chunk, max> allocmb=<largest
 // allocator at reset> allocators=<alive now> allocheld=<their sizes at their last reset, MB>
-// slow=<chunks the finish thread waited for over 1 s> errors=. gw2 (#382), with DXMT_MTL4_SERIALIZE=1:
-// serialize=barriers:<queue barriers, one per encoder>,waits:<commits that waited for the one before>.
+// slow=<chunks the finish thread waited for over 1 s> errors=. gw2 (#382, #384), with DXMT_MTL4_SERIALIZE:
+// serialize=<part>:<n>,... for each part on: barriers and exec, the queue barriers (one per encoder);
+// waits (split), the commits that waited for the one before; present, the Metal 3 presents the next
+// frame waited for right after; relays, the copies fence-only encoders made; stages, the render fence
+// waits and updates widened to all stages.
 
 #include "Metal4.hpp"
+#include "dxmt_gw2_serialize.hpp"
 #include "dxmt_gw2_shown_wait.hpp"
 #include <atomic>
 #include <cstdint>
@@ -111,9 +115,9 @@ public:
 
 // part 3: a chunk's binding-state counters, into the METAL4 section (encode thread)
 void metal4EncodeCounters(const WMTMtl4BindingState &state);
-// gw2 (#382), DXMT_MTL4_SERIALIZE=1, encode thread: a chunk's queue barriers, one per encoder (METAL4
-// serialize barriers)
-void metal4SerialBarriers(uint64_t barriers);
+// gw2 (#382, #384), with DXMT_MTL4_SERIALIZE's part `part` (a SerializePart bit) on, encode thread: `n`
+// more of what it adds (METAL4 serialize=<part>:<n>,...)
+void metal4SerialCount(uint32_t part, uint64_t n = 1);
 
 // gw2 (#271): DXMT_MTL4_SHOWN_WAIT=write is in effect on a queue: METAL4 gets its shown field
 void metal4ShownWaitInUse();
@@ -201,14 +205,28 @@ public:
   // gw2 (#375): chunk `seq`'s open command buffer uses `set` (the layer's, for a Metal 4 present)
   void useResidencySet(uint64_t seq, WMT::ResidencySet set);
 
-  // gw2 (#382): DXMT_MTL4_SERIALIZE=1, before the first chunk: makes the event that orders commits.
-  // From then on every command buffer waits at the queue for the one committed before it (commit),
-  // and Mtl4Encoding begins every encoder with a queue barrier. False if Metal gave no event.
-  bool enableSerialize();
-  bool
-  serialize() const {
-    return serial_event_.handle != 0;
+  // gw2 (#382, #384): DXMT_MTL4_SERIALIZE's parts (dxmt_gw2_serialize.hpp), before the first chunk.
+  // `split` makes the event that orders commits: from then on every command buffer waits at the queue
+  // for the one committed before it (commit). Mtl4Encoding applies `barriers`, `exec`, `relays` and
+  // `stages` to its encoders, and `present` is the context's (mtl4ShownWaitWrite). Returns the parts
+  // in effect: `split` is dropped if Metal gave no event, and the rest stay.
+  uint32_t enableSerialize(uint32_t parts);
+  uint32_t
+  serialParts() const {
+    return serial_parts_;
   }
+  // gw2 (#384), `relays`, encode thread: the two words chunk `seq`'s next relay copies between (the
+  // first into the second), in a buffer of its ring slot (shared storage) that retire() hands back
+  // only once the GPU completed the chunk, so no two relays in flight share bytes. A chunk that needs
+  // more words than the buffer has gets a larger one; the old one stays until the chunk retires.
+  // `take` false: where the next one will copy, without using it (tests). A null buffer if Metal gave
+  // none; the first such refusal on the queue logs an error with the chunk.
+  struct RelayWord {
+    WMT::Buffer buffer;
+    uint64_t offset = 0;
+  };
+  RelayWord relayWord(uint64_t seq, bool take = true);
+  static constexpr uint32_t kRelayWords = 64; // a slot's first buffer, in pairs of words
 
   // The residency set of chunk `seq`'s slot (WMTMtl4BindingState::residency_set)
   WMT::ResidencySet
@@ -287,6 +305,10 @@ private:
     std::vector<Metal3Present> metal3; // gw2 (#227): committed Metal 3 presents, in order
     obj_handle_t extra_set = 0;        // gw2 (#375): a set the open command buffer uses directly
     uint64_t seq = 0;                  // gw2 (#375), with the audit: the chunk that began on it last
+    // gw2 (#384), `relays`: the chunk's relay words (the last buffer is current; retire() keeps only
+    // it), its capacity in pairs of words, and the pairs the chunk used of it
+    std::vector<WMT::Reference<WMT::Buffer>> relay_words;
+    uint32_t relay_capacity = 0, relay_used = 0;
   };
 
   Slot &
@@ -308,6 +330,8 @@ private:
   // gw2 (#227)
   WMT::Reference<WMT::SharedEvent> frame_event_, shown_event_;
   WMT::Reference<WMT::SharedEvent> serial_event_; // gw2 (#382): reaches each commit's value on the GPU
+  uint32_t serial_parts_ = 0;                     // gw2 (#384): DXMT_MTL4_SERIALIZE's parts in effect
+  bool relay_failed_ = false;                     // gw2 (#384): encode thread, a relay buffer was refused
   ShownRepair shown_repair_; // gw2 (#316): finish thread, then waitIdle
   bool metal3_present_ = false;
   uint64_t metal3_value_ = 0; // encode thread

@@ -90,8 +90,8 @@ public:
   // the present pass's command buffer (#184). The caller commits, signals the drawable and presents it.
   WMT::MetalDrawable encodeCommandsMetal4(
       gw2::Mtl4Encoding &encoding, WMT::Texture backbuffer, DXMTPresentMetadata metadata,
-      std::function<void(WMT::MTL4RenderCommandEncoder)> &&wait_fences,
-      std::function<void(WMT::MTL4RenderCommandEncoder)> &&update_fences
+      std::function<void(gw2::Mtl4RenderEncoder &)> &&wait_fences,
+      std::function<void(gw2::Mtl4RenderEncoder &)> &&update_fences
   );
 
 private:

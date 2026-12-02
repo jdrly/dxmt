@@ -3,8 +3,10 @@
 #include "dxmt_gw2_stats.hpp"
 #include "log/log.hpp"
 #include <algorithm>
+#include <bit>
 #include <cstdlib>
 #include <format>
+#include <iterator>
 #include <thread>
 
 namespace dxmt::gw2 {
@@ -22,9 +24,11 @@ std::atomic<const char *> g_present_name{"mtl4"};
 // positions in their chunks (per mille of the chunk's encoders before the wait)
 std::atomic<uint64_t> g_shown_deferred{0}, g_shown_waited{0}, g_shown_at_permille{0};
 std::atomic<bool> g_shown_on{false};
-// gw2 (#382): DXMT_MTL4_SERIALIZE=1's queue barriers and commit waits
-std::atomic<uint64_t> g_serial_barriers{0}, g_serial_waits{0};
-std::atomic<bool> g_serial_on{false};
+// gw2 (#382, #384): DXMT_MTL4_SERIALIZE's parts, as the latest queue enabled them (every queue of a
+// process gets the same from the switch), and what each added, by part bit
+std::atomic<uint32_t> g_serial_parts{0};
+std::atomic<uint64_t> g_serial[6]{};
+static_assert(kSerializeAll == (1u << std::size(g_serial)) - 1);
 // gw2 (#204): every queue's command allocators alive now, and their sizes at their last reset (not
 // reset with the window)
 std::atomic<uint64_t> g_allocators{0}, g_alloc_held_bytes{0};
@@ -48,9 +52,17 @@ metal4Section(double, uint32_t) {
     shown = std::format(" shown=deferred:{},waited:{},at:{:.2f}", g_shown_deferred.exchange(0, std::memory_order_relaxed),
                         waited, waited ? at / 1000.0 / waited : 0.0);
   }
-  if (g_serial_on.load(std::memory_order_relaxed)) // gw2 (#382)
-    shown += std::format(" serialize=barriers:{},waits:{}", g_serial_barriers.exchange(0, std::memory_order_relaxed),
-                         g_serial_waits.exchange(0, std::memory_order_relaxed));
+  // gw2 (#382, #384): each part on, by its name (`split`'s count is `waits`, as #382 named it)
+  if (uint32_t parts = g_serial_parts.load(std::memory_order_relaxed)) {
+    std::string fields;
+    for (auto &entry : kSerializePartNames) {
+      if (!(parts & entry.part))
+        continue;
+      uint64_t n = g_serial[std::countr_zero(uint32_t(entry.part))].exchange(0, std::memory_order_relaxed);
+      fields += std::format("{}{}:{}", fields.empty() ? "" : ",", entry.part == kSerializeSplit ? "waits" : entry.name, n);
+    }
+    shown += " serialize=" + fields;
+  }
   return std::format(
       "commits={} buffers={} allocmb={:.2f} allocators={} allocheld={:.2f} slow={} errors={} resadds={} missed={} "
       "unsupported={} bytesover={} blitbar={} present={}",
@@ -97,9 +109,9 @@ metal4EncodeCounters(const WMTMtl4BindingState &state) {
 }
 
 void
-metal4SerialBarriers(uint64_t barriers) {
-  if (statsEnabled())
-    g_serial_barriers.fetch_add(barriers, std::memory_order_relaxed);
+metal4SerialCount(uint32_t part, uint64_t n) {
+  if (statsEnabled() && part && part <= kSerializeAll)
+    g_serial[std::countr_zero(part)].fetch_add(n, std::memory_order_relaxed);
 }
 
 void
@@ -326,13 +338,12 @@ Mtl4Queue::commit(uint64_t seq) {
     );
   }
   s.extra_set = 0;
-  // gw2 (#382): DXMT_MTL4_SERIALIZE=1: it starts after the command buffer committed before it ended
-  // (every commit goes through here, one value apart), and it raises the event for the next one
-  const bool serial = serialize();
+  // gw2 (#382, #384): DXMT_MTL4_SERIALIZE's `split`: it starts after the command buffer committed before
+  // it ended (every commit goes through here, one value apart), and it raises the event for the next one
+  const bool serial = serial_parts_ & kSerializeSplit;
   if (serial && commit->value > 1) {
     queue_.waitForEvent(serial_event_, commit->value - 1);
-    if (statsEnabled())
-      g_serial_waits.fetch_add(1, std::memory_order_relaxed);
+    metal4SerialCount(kSerializeSplit);
   }
   WMT::MTL4CommandBuffer cmdbuf = commit->cmdbuf;
   queue_.commit(&cmdbuf, 1, &commit->feedback, event_, commit->value);
@@ -353,13 +364,52 @@ Mtl4Queue::useResidencySet(uint64_t seq, WMT::ResidencySet set) {
   s.extra_set = set.handle;
 }
 
-// gw2 (#382)
-bool
-Mtl4Queue::enableSerialize() {
-  serial_event_ = device_.newSharedEvent();
-  if (serialize())
-    g_serial_on.store(true, std::memory_order_relaxed);
-  return serialize();
+// gw2 (#382, #384)
+uint32_t
+Mtl4Queue::enableSerialize(uint32_t parts) {
+  parts &= kSerializeAll;
+  if (parts & kSerializeSplit) {
+    serial_event_ = device_.newSharedEvent();
+    if (!serial_event_.handle)
+      parts &= ~uint32_t(kSerializeSplit);
+  }
+  serial_parts_ = parts;
+  if (parts)
+    g_serial_parts.store(parts, std::memory_order_relaxed);
+  return parts;
+}
+
+// gw2 (#384)
+Mtl4Queue::RelayWord
+Mtl4Queue::relayWord(uint64_t seq, bool take) {
+  auto &s = slot(seq);
+  if (s.relay_used == s.relay_capacity) {
+    const uint32_t pairs = std::max(kRelayWords, 2 * s.relay_capacity);
+    WMTBufferInfo info{};
+    info.length = 8ull * pairs;
+    info.options = WMTResourceOptions(WMTResourceStorageModeShared | WMTResourceHazardTrackingModeUntracked);
+    info.memory.set(nullptr);
+    auto buffer = device_.newBuffer(info);
+    if (!buffer.handle) {
+      // the relay goes without its copy: once per queue, so a session's log says `relays` was partial
+      if (!relay_failed_) {
+        relay_failed_ = true;
+        Logger::err(std::format(
+            "Metal 4: DXMT_MTL4_SERIALIZE's relays got no buffer for chunk {}'s relay words ({} bytes); that relay "
+            "and any others without one go without their copy (only the first is logged)",
+            seq, info.length
+        ));
+      }
+      return {};
+    }
+    s.relay_words.push_back(std::move(buffer));
+    s.relay_capacity = pairs;
+    s.relay_used = 0;
+  }
+  RelayWord word{s.relay_words.back(), 8ull * s.relay_used};
+  if (take)
+    s.relay_used++;
+  return word;
 }
 
 void
@@ -480,6 +530,10 @@ Mtl4Queue::retire(uint64_t seq) {
     recycle(commit);
   s.commits.clear();
   s.metal3.clear(); // gw2 (#227): completed in wait(seq)
+  // gw2 (#384): no relay copy of the chunk runs any more; the largest buffer serves the next chunk
+  if (s.relay_words.size() > 1)
+    s.relay_words.erase(s.relay_words.begin(), s.relay_words.end() - 1);
+  s.relay_used = 0;
   // nothing of the chunk runs any more: its allocations may leave (and be freed); gw2 (#153), with
   // DXMT_MTL4_DEVICE_RESIDENCY=1: an empty set stays as it is
   if (!mtl4DeviceResidencyRequested() || s.residency.allocationCount()) {

@@ -237,8 +237,8 @@ Presenter::encodeCommands(
 WMT::MetalDrawable
 Presenter::encodeCommandsMetal4(
     gw2::Mtl4Encoding &encoding, WMT::Texture backbuffer, DXMTPresentMetadata metadata,
-    std::function<void(WMT::MTL4RenderCommandEncoder)> &&wait_fences,
-    std::function<void(WMT::MTL4RenderCommandEncoder)> &&update_fences
+    std::function<void(gw2::Mtl4RenderEncoder &)> &&wait_fences,
+    std::function<void(gw2::Mtl4RenderEncoder &)> &&update_fences
 ) {
   if (!mtl4_layer_set_known_) {
     // the drawables' residency: the layer's own set (a driver-owned set would pin them, d9mt)
