@@ -220,7 +220,7 @@ public:
   // only once the GPU completed the chunk, so no two relays in flight share bytes. A chunk that needs
   // more words than the buffer has gets a larger one; the old one stays until the chunk retires.
   // `take` false: where the next one will copy, without using it (tests). A null buffer if Metal gave
-  // none.
+  // none; the first such refusal on the queue logs an error with the chunk.
   struct RelayWord {
     WMT::Buffer buffer;
     uint64_t offset = 0;
@@ -331,6 +331,7 @@ private:
   WMT::Reference<WMT::SharedEvent> frame_event_, shown_event_;
   WMT::Reference<WMT::SharedEvent> serial_event_; // gw2 (#382): reaches each commit's value on the GPU
   uint32_t serial_parts_ = 0;                     // gw2 (#384): DXMT_MTL4_SERIALIZE's parts in effect
+  bool relay_failed_ = false;                     // gw2 (#384): encode thread, a relay buffer was refused
   ShownRepair shown_repair_; // gw2 (#316): finish thread, then waitIdle
   bool metal3_present_ = false;
   uint64_t metal3_value_ = 0; // encode thread

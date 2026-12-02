@@ -390,8 +390,18 @@ Mtl4Queue::relayWord(uint64_t seq, bool take) {
     info.options = WMTResourceOptions(WMTResourceStorageModeShared | WMTResourceHazardTrackingModeUntracked);
     info.memory.set(nullptr);
     auto buffer = device_.newBuffer(info);
-    if (!buffer.handle)
+    if (!buffer.handle) {
+      // the relay goes without its copy: once per queue, so a session's log says `relays` was partial
+      if (!relay_failed_) {
+        relay_failed_ = true;
+        Logger::err(std::format(
+            "Metal 4: DXMT_MTL4_SERIALIZE's relays got no buffer for chunk {}'s relay words ({} bytes); that relay "
+            "and any others without one go without their copy (only the first is logged)",
+            seq, info.length
+        ));
+      }
       return {};
+    }
     s.relay_words.push_back(std::move(buffer));
     s.relay_capacity = pairs;
     s.relay_used = 0;
