@@ -207,18 +207,27 @@ public:
 
   // gw2 (#382, #384): DXMT_MTL4_SERIALIZE's parts (dxmt_gw2_serialize.hpp), before the first chunk.
   // `split` makes the event that orders commits: from then on every command buffer waits at the queue
-  // for the one committed before it (commit). `relays` makes the 8-byte buffer relays copy in.
-  // Mtl4Encoding applies `barriers`, `exec`, `relays` and `stages` to its encoders, and the present's
-  // owner `present`. False if Metal gave no event or buffer; then no part is on.
-  bool enableSerialize(uint32_t parts);
+  // for the one committed before it (commit). `relays` makes the buffer relays copy in. Mtl4Encoding
+  // applies `barriers`, `exec`, `relays` and `stages` to its encoders, and `present` is the context's
+  // (mtl4ShownWaitWrite). Returns the parts in effect: `split` or `relays` is dropped if Metal gave no
+  // event or buffer for it, and the rest stay.
+  uint32_t enableSerialize(uint32_t parts);
   uint32_t
   serialParts() const {
     return serial_parts_;
   }
-  // gw2 (#384): the `relays` part's buffer (null without it)
+  // gw2 (#384): `relays`' buffer (null without the part): kRelaySlots slots of two words, shared
+  // storage. Each fence-only encoder copies its slot's first word into its second; slots go round, so
+  // the relays of the chunks in flight (3 a frame in GW2, 32 chunks at most) never share one.
+  static constexpr uint32_t kRelaySlots = 1024;
   WMT::Buffer
   relayWord() const {
     return relay_word_;
+  }
+  // encode thread: the next relay's slot
+  uint32_t
+  takeRelaySlot() {
+    return relay_next_++ % kRelaySlots;
   }
 
   // The residency set of chunk `seq`'s slot (WMTMtl4BindingState::residency_set)
@@ -320,6 +329,7 @@ private:
   WMT::Reference<WMT::SharedEvent> frame_event_, shown_event_;
   WMT::Reference<WMT::SharedEvent> serial_event_; // gw2 (#382): reaches each commit's value on the GPU
   WMT::Reference<WMT::Buffer> relay_word_;        // gw2 (#384): `relays`' copies
+  uint32_t relay_next_ = 0;                       // gw2 (#384): encode thread
   uint32_t serial_parts_ = 0;                     // gw2 (#384): DXMT_MTL4_SERIALIZE's parts in effect
   ShownRepair shown_repair_; // gw2 (#316): finish thread, then waitIdle
   bool metal3_present_ = false;

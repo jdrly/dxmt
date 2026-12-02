@@ -129,7 +129,8 @@ Mtl4Encoding::blitCommandEncoder() {
   encoder.handle = MTL4CommandBuffer_computeCommandEncoder(commit.cmdbuf.handle, &state_);
   encoder.state = &state_;
   Mtl4BlitEncoder blit(withRefill(encoder));
-  blit.relay_word = queue_.relayWord(); // gw2 (#384): null without `relays`
+  if (queue_.serialParts() & kSerializeRelays) // gw2 (#384)
+    blit.relays = &queue_;
   return blit;
 }
 
@@ -145,14 +146,15 @@ Mtl4RenderEncoder::widen(WMTRenderStages stages) {
 // gw2 (#384)
 void
 Mtl4BlitEncoder::updateFence(WMT::Fence fence) {
-  if (relay_word.handle && !worked_) {
+  if (relays && !worked_) {
+    const uint64_t slot = 8 * uint64_t(relays->takeRelaySlot());
     wmtcmd_blit_copy_from_buffer_to_buffer copy{};
     copy.type = WMTBlitCommandCopyFromBufferToBuffer;
     copy.next.set(nullptr);
-    copy.src = relay_word.handle;
-    copy.src_offset = 0;
-    copy.dst = relay_word.handle;
-    copy.dst_offset = 4;
+    copy.src = relays->relayWord().handle;
+    copy.src_offset = slot;
+    copy.dst = copy.src;
+    copy.dst_offset = slot + 4;
     copy.copy_length = 4;
     WMT::MTL4BlitCommandEncoder::encodeCommands((const wmtcmd_blit_nop *)&copy);
     worked_ = true;

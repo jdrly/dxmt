@@ -27,15 +27,16 @@
 //   no encoder barrier orders them): the second waits for the first, and starts on the GPU after the
 //   first ended (both with GPU times); METAL4 waits counts every commit but the queue's first;
 // - present: the writer is a Metal 3 present's command buffer (beginMetal3Present, then
-//   commitMetal3Present with the wait the part asks for), the reader a Metal 4 blit after it;
-//   METAL4 present counts one per present;
+//   commitMetal3Present with the wait the context passes, from the decision the pure suite checks),
+//   the reader a Metal 4 blit after it; METAL4 present counts one per present;
 // - stages: a render pass that reads the token in its vertex function and waits on the writer's
 //   fence only before its fragment stage, as DXMT waits when the trackers filed an access under the
 //   fragment stage: with the part the wait holds the vertex stage too; METAL4 stages counts it;
-// - relays: writer, then an encoder that only waits on the writer's fence and updates another, then
-//   a reader waiting on that one: the reader copies the token, METAL4 relays counts one copy per
-//   relay and none for a blit encoder with a copy of its own. The M1 orders such a relay without the
-//   part too (#384's probe), so this checks where the copy goes, not that it changes the M1's order;
+// - relays: the writer writes the token into a relay slot's first word (Mtl4Queue::relayWord), then an
+//   encoder that only waits on the writer's fence and updates another, then a reader waiting on that
+//   one reads the slot's second word: it holds the token only if the relay's copy ran after the
+//   writer and before the reader. METAL4 relays counts one copy per relay and none for a blit encoder
+//   with a copy of its own. The same relay without its wait runs as an unchecked control;
 // - `1` (barriers,split,present): the nine pairs and the split case, as #382 checked them.
 // The same rounds without any part run first and print how often each reader came too early. They
 // aren't checked: they show what each part takes away.
@@ -112,6 +113,11 @@ static void spin_write(device uint *data) {
 kernel void writer(device uint *data [[buffer(0)]]) {
   spin_write(data);
 }
+// gw2 (#384): the same spin, the token into dst[0]
+kernel void writer_to(device uint *data [[buffer(0)]], device uint *dst [[buffer(1)]]) {
+  spin_write(data);
+  dst[0] = data[4];
+}
 // a full-screen triangle
 vertex float4 fullscreen(uint vid [[vertex_id]]) {
   float2 p = float2((vid << 1) & 2, vid & 2);
@@ -165,7 +171,7 @@ constexpr uint32_t kWriterSize = 1024;      // the render writer's target, a fra
 constexpr uint32_t kFragmentSteps = 2048;   // each of its fragments' steps
 
 static id<MTLDevice> g_device;
-static id<MTLComputePipelineState> g_writer, g_reader, g_work;
+static id<MTLComputePipelineState> g_writer, g_writer_to, g_reader, g_work;
 static id<MTLRenderPipelineState> g_writer_fs, g_reader_fs, g_reader_vs;
 static id<MTLTexture> g_writer_target; // kWriterSize square
 static id<MTLBuffer> g_scratch;        // a word per render-writer fragment
@@ -534,22 +540,28 @@ stagesCase(Mtl4Queue &queue, uint64_t &seq, id<MTLTexture> target) {
   return ordered;
 }
 
-// gw2 (#384), `relays`: a compute writer that updates fence A, then an encoder that only waits on A
-// and updates B (or, `own_copy`, also copies a word of its own first), then a compute reader that
-// waits on B
+// gw2 (#384), `relays`, on a fresh queue with the part: a compute writer spins and writes the token
+// into the first word of the next relay slot (Mtl4Queue::relayWord) and updates fence A; then an
+// encoder that only waits on A and updates B, whose relay copy moves the slot's first word into its
+// second; then a compute reader that waits on B and copies the second word. The reader sees the token
+// only if the wait held the copy and the update followed it. `wait` false: the relay doesn't wait on
+// A (the control: the copy may run before the writer). How many rounds the reader saw the token.
 static uint32_t
-relaysCase(Mtl4Queue &queue, uint64_t &seq, bool own_copy) {
-  id<MTLBuffer> data = newBuffer(64), out = newBuffer(4 * kRounds), word = newBuffer(8);
+relaysCase(Mtl4Queue &queue, uint64_t &seq, uint32_t &slot, bool wait) {
+  id<MTLBuffer> data = newBuffer(64), out = newBuffer(4 * kRounds);
   std::memset(out.contents, 0, 4 * kRounds);
+  id<MTLBuffer> words = (__bridge id<MTLBuffer>)(void *)queue.relayWord().handle;
   id<MTLFence> fence_a = [g_device newFence], fence_b = [g_device newFence]; // alive for the case
   WMT::Fence a{H(fence_a)}, b{H(fence_b)};
   uint32_t ordered = 0;
-  for (uint32_t round = 0; round < kRounds; round++, seq++) {
+  for (uint32_t round = 0; round < kRounds; round++, seq++, slot++) {
     armWriter(data, round + 1);
-    Dispatch writer(g_writer, {data}, {1, 1, 1}, {1, 1, 1});
-    Dispatch reader(g_reader, {data, out}, {1, 1, 1}, {1, 1, 1}, 4);
+    uint32_t *word = (uint32_t *)words.contents + 2 * (slot % Mtl4Queue::kRelaySlots);
+    word[0] = word[1] = 0;
+    Dispatch writer(g_writer_to, {data, words}, {1, 1, 1}, {1, 1, 1});
+    writer.buffers[1].offset = 8 * (slot % Mtl4Queue::kRelaySlots);
+    Dispatch reader(g_reader, {words, out}, {1, 1, 1}, {1, 1, 1}, 8 * (slot % Mtl4Queue::kRelaySlots) + 4);
     reader.buffers[1].offset = round * 4;
-    auto copy = copyWord(word, 0, word, 1);
     {
       Mtl4Encoding encoding(queue, seq, bytesAllocator(), seq);
       {
@@ -560,9 +572,8 @@ relaysCase(Mtl4Queue &queue, uint64_t &seq, bool own_copy) {
       }
       {
         auto relay = encoding.blitCommandEncoder();
-        relay.waitForFence(a);
-        if (own_copy)
-          relay.encodeCommands((const wmtcmd_blit_nop *)&copy);
+        if (wait)
+          relay.waitForFence(a);
         relay.updateFence(b);
         relay.endEncoding();
       }
@@ -575,6 +586,51 @@ relaysCase(Mtl4Queue &queue, uint64_t &seq, bool own_copy) {
       encoding.commitOpen();
     }
     CHECK(finish(queue, seq), "relays, chunk %llu: a GPU error", (unsigned long long)seq);
+    ordered += ((const uint32_t *)out.contents)[round] == round + 1;
+  }
+  return ordered;
+}
+
+// gw2 (#384), `relays`: a blit encoder with a copy of its own (the writer's token into a word of the
+// test's) gets no relay copy; the reader after it, waiting on its fence, copies that word
+static uint32_t
+ownCopyCase(Mtl4Queue &queue, uint64_t &seq) {
+  id<MTLBuffer> data = newBuffer(64), out = newBuffer(4 * kRounds), word = newBuffer(4);
+  std::memset(out.contents, 0, 4 * kRounds);
+  id<MTLFence> fence_a = [g_device newFence], fence_b = [g_device newFence]; // alive for the case
+  WMT::Fence a{H(fence_a)}, b{H(fence_b)};
+  uint32_t ordered = 0;
+  for (uint32_t round = 0; round < kRounds; round++, seq++) {
+    armWriter(data, round + 1);
+    *(uint32_t *)word.contents = 0;
+    Dispatch writer(g_writer, {data}, {1, 1, 1}, {1, 1, 1});
+    auto copy = copyWord(data, 4, word, 0);
+    Dispatch reader(g_reader, {word, out}, {1, 1, 1}, {1, 1, 1});
+    reader.buffers[1].offset = round * 4;
+    {
+      Mtl4Encoding encoding(queue, seq, bytesAllocator(), seq);
+      {
+        auto encoder = encoding.computeCommandEncoder(false);
+        encoder.encodeCommands(writer.head());
+        encoder.updateFence(a);
+        encoder.endEncoding();
+      }
+      {
+        auto blit = encoding.blitCommandEncoder();
+        blit.waitForFence(a);
+        blit.encodeCommands((const wmtcmd_blit_nop *)&copy);
+        blit.updateFence(b);
+        blit.endEncoding();
+      }
+      {
+        auto encoder = encoding.computeCommandEncoder(false);
+        encoder.waitForFence(b);
+        encoder.encodeCommands(reader.head());
+        encoder.endEncoding();
+      }
+      encoding.commitOpen();
+    }
+    CHECK(finish(queue, seq), "relays, own copy, chunk %llu: a GPU error", (unsigned long long)seq);
     ordered += ((const uint32_t *)out.contents)[round] == round + 1;
   }
   return ordered;
@@ -651,6 +707,7 @@ main() {
       return 1;
     g_writer = [g_device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"writer"] error:&err];
     g_reader = [g_device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"reader"] error:&err];
+    g_writer_to = [g_device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"writer_to"] error:&err];
     g_work = [g_device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"work"] error:&err];
     auto renderPipeline = [&](NSString *fragment) {
       MTLRenderPipelineDescriptor *rd = [[MTLRenderPipelineDescriptor alloc] init];
@@ -668,9 +725,9 @@ main() {
       rd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
       g_reader_vs = [g_device newRenderPipelineStateWithDescriptor:rd error:&err];
     }
-    CHECK(g_writer && g_reader && g_work && g_writer_fs && g_reader_fs && g_reader_vs, "pipelines: %s",
+    CHECK(g_writer && g_writer_to && g_reader && g_work && g_writer_fs && g_reader_fs && g_reader_vs, "pipelines: %s",
           err.description.UTF8String);
-    if (!g_writer || !g_reader || !g_work || !g_writer_fs || !g_reader_fs || !g_reader_vs)
+    if (!g_writer || !g_writer_to || !g_reader || !g_work || !g_writer_fs || !g_reader_fs || !g_reader_vs)
       return 1;
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
                                                                                   width:1
@@ -700,15 +757,14 @@ main() {
       uint32_t pairs[kKinds][kKinds];
       allPairs(queue, seq, target, big, pairs);
       uint32_t two = twoBuffers(queue, seq, overlapped);
-      uint32_t present = presentCase(queue, mtl3, seq, false);
+      // as the context: DXMT_MTL4_SHOWN_WAIT=write (the default) with mtl3, no part
+      uint32_t present = presentCase(queue, mtl3, seq, !shownWaitWriteInEffect(true, true, queue.serialParts()));
       uint32_t stages = stagesCase(queue, seq, target);
-      uint32_t relays = relaysCase(queue, seq, false);
       CHECK(serialCount(metal4Section(), "barriers") == -1, "METAL4 has a serialize field without the switch");
       std::printf("RESULT without DXMT_MTL4_SERIALIZE (not checked), rounds of %u whose reader saw the token: %s; "
                   "across two command buffers %u, the second started before the first ended in %u; after a "
-                  "Metal 3 present without its wait %u; a vertex read behind a fragment-only fence wait %u; "
-                  "through a fence-only relay %u\n",
-                  kRounds, pairsText(pairs).c_str(), two, overlapped, present, stages, relays);
+                  "Metal 3 present without its wait %u; a vertex read behind a fragment-only fence wait %u\n",
+                  kRounds, pairsText(pairs).c_str(), two, overlapped, present, stages);
       queue.waitIdle();
     }
 
@@ -716,7 +772,7 @@ main() {
     for (uint32_t part : {uint32_t(kSerializeBarriers), uint32_t(kSerializeExec)}) {
       const char *name = part == kSerializeBarriers ? "barriers" : "exec";
       Mtl4Queue queue(device, 4);
-      CHECK(queue.valid() && queue.enableSerialize(part) && queue.serialParts() == part, "%s: enableSerialize", name);
+      CHECK(queue.valid() && queue.enableSerialize(part) == part && queue.serialParts() == part, "%s: enableSerialize", name);
       metal4Section(); // the window so far
       uint64_t seq = 1;
       uint32_t pairs[kKinds][kKinds];
@@ -739,7 +795,7 @@ main() {
     // split
     {
       Mtl4Queue queue(device, 4);
-      CHECK(queue.valid() && queue.enableSerialize(kSerializeSplit), "split: enableSerialize");
+      CHECK(queue.valid() && queue.enableSerialize(kSerializeSplit) == kSerializeSplit, "split: enableSerialize");
       metal4Section();
       uint64_t seq = 1;
       uint32_t overlapped = 0;
@@ -760,11 +816,15 @@ main() {
     // present: the context passes commitMetal3Present's wait as true with the part (mtl4ShownWaitWrite)
     {
       Mtl4Queue queue(device, 4);
-      CHECK(queue.valid() && queue.enableMetal3Present() && queue.enableSerialize(kSerializePresent),
+      CHECK(queue.valid() && queue.enableMetal3Present() && queue.enableSerialize(kSerializePresent) == kSerializePresent,
             "present: the events, or enableSerialize");
       metal4Section();
       uint64_t seq = 1;
-      uint32_t seen = presentCase(queue, mtl3, seq, true);
+      // as the context passes commitMetal3Present's wait: DXMT_MTL4_SHOWN_WAIT=write (the default) with
+      // mtl3, through the decision the pure suite checks (dxmt_gw2_serialize.hpp)
+      const bool wait = !shownWaitWriteInEffect(true, true, queue.serialParts());
+      CHECK(wait, "present: the part doesn't turn `write` into the wait right after the present");
+      uint32_t seen = presentCase(queue, mtl3, seq, wait);
       CHECK(seen == kRounds, "present: the reader saw the token in %u of %u rounds", seen, kRounds);
       std::string section = metal4Section();
       CHECK(serialCount(section, "present") == kRounds, "present: %ld counted, want %u",
@@ -776,7 +836,7 @@ main() {
     // stages
     {
       Mtl4Queue queue(device, 4);
-      CHECK(queue.valid() && queue.enableSerialize(kSerializeStages), "stages: enableSerialize");
+      CHECK(queue.valid() && queue.enableSerialize(kSerializeStages) == kSerializeStages, "stages: enableSerialize");
       metal4Section();
       uint64_t seq = 1;
       uint32_t seen = stagesCase(queue, seq, target);
@@ -792,29 +852,33 @@ main() {
     // relays
     {
       Mtl4Queue queue(device, 4);
-      CHECK(queue.valid() && queue.enableSerialize(kSerializeRelays) && queue.relayWord().handle,
+      CHECK(queue.valid() && queue.enableSerialize(kSerializeRelays) == kSerializeRelays && queue.relayWord().handle,
             "relays: enableSerialize");
       metal4Section();
       uint64_t seq = 1;
-      uint32_t seen = relaysCase(queue, seq, false);
+      uint32_t slot = 0;
+      uint32_t seen = relaysCase(queue, seq, slot, true);
       std::string section = metal4Section();
-      CHECK(seen == kRounds, "relays: the reader saw the token in %u of %u rounds", seen, kRounds);
+      CHECK(seen == kRounds, "relays: the reader saw the relay's copy of the token in %u of %u rounds", seen, kRounds);
       CHECK(serialCount(section, "relays") == kRounds, "relays: %ld copies, want %u (one a relay)",
             serialCount(section, "relays"), kRounds);
-      uint32_t own = relaysCase(queue, seq, true);
+      uint32_t unwaited = relaysCase(queue, seq, slot, false);
+      uint32_t own = ownCopyCase(queue, seq);
       section = metal4Section();
-      CHECK(own == kRounds, "relays, a relay with a copy of its own: the reader saw the token in %u of %u rounds", own,
-            kRounds);
-      CHECK(serialCount(section, "relays") == 0, "relays: %ld copies for encoders with blit work of their own",
-            serialCount(section, "relays"));
-      std::printf("with DXMT_MTL4_SERIALIZE=relays, through a fence-only relay %u of %u\n", seen, kRounds);
+      CHECK(own == kRounds, "relays, a blit encoder with a copy of its own: the reader saw the token in %u of %u",
+            own, kRounds);
+      CHECK(serialCount(section, "relays") == kRounds, "relays: %ld copies for the unwaited relays and the encoders "
+            "with blit work of their own, want %u (the relays only)", serialCount(section, "relays"), kRounds);
+      std::printf("with DXMT_MTL4_SERIALIZE=relays, the relay's copy of the token %u of %u; with the relay not "
+                  "waiting on the writer (not checked) %u\n",
+                  seen, kRounds, unwaited);
       queue.waitIdle();
     }
 
     // `1`: #382's checks
     {
       Mtl4Queue queue(device, 4);
-      CHECK(queue.valid() && queue.enableSerialize(kSerializeOne), "1: enableSerialize");
+      CHECK(queue.valid() && queue.enableSerialize(kSerializeOne) == kSerializeOne, "1: enableSerialize");
       metal4Section();
       uint64_t seq = 1;
       uint32_t pairs[kKinds][kKinds];
@@ -847,7 +911,7 @@ main() {
     // the cost: two queues, chunks alternating between them
     for (uint32_t parts : {uint32_t(kSerializeOne), uint32_t(kSerializeBarriers), uint32_t(kSerializeExec)}) {
       Mtl4Queue off(device, 4), on(device, 4);
-      CHECK(off.valid() && on.valid() && on.enableSerialize(parts), "the cost's queues");
+      CHECK(off.valid() && on.valid() && on.enableSerialize(parts) == parts, "the cost's queues");
       id<MTLBuffer> out = newBuffer(46 * 4 * 4096), steps = newBuffer(4);
       *(uint32_t *)steps.contents = 2000;
       Cost cost_off, cost_on;

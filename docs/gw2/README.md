@@ -1518,7 +1518,11 @@ tracked presents on each path, Metal 4, Metal 4 with `DXMT_MTL4_PRESENT=mtl3` an
 prints each one's PRESENT line. Since #324 a run with `DXMT_PRESENT_SKIP_NIL=1` (arm64) resizes a
 swap chain to 0 x 0 and presents twice on Metal 4 and twice with `mtl3`, each skipped as the context
 skips it, without a command buffer error or a hang. Its `RESULT nil-drawable` lines say how many
-were skipped, or that the layer still gave a drawable at that size.
+were skipped, or that the layer still gave a drawable at that size. Since #384 it runs the Metal 4 colour check once
+more on a queue with `DXMT_MTL4_SERIALIZE`'s `stages`: the present pass's fence wait and update reach
+`Mtl4RenderEncoder` through `encodeCommandsMetal4`'s callbacks, so `METAL4 serialize` counts four
+widened fence operations a frame (the clear's two and the present pass's two), and every frame still
+shows its own colour.
 
 `residency_audit_test.mm` (metal, #375) runs `DXMT_MTL4_RESIDENCY_AUDIT` on a real Metal 4 queue with
 the device's residency set, `Mtl4Queue`, `Mtl4Encoding` and the bridge's unix side as DXMT runs them,
@@ -1548,13 +1552,15 @@ barrier can hold it; `split` puts the writer and the reader in a chunk's two com
 on `Mtl4Queue`, and the second must start on the GPU after the first ended; `present` makes the writer
 a Metal 3 present's command buffer (`beginMetal3Present`, `commitMetal3Present` with the wait the part
 asks for) and the reader a Metal 4 blit after it; `stages` reads the token in a render pass's vertex
-function behind a fence waited only before its fragment stage; `relays` passes the writer's fence on
-through an encoder that only waits and updates. Each reader must copy the token in every round, and
+function behind a fence waited only before its fragment stage; `relays` has the writer put the token
+in a relay slot's first word and the reader read the slot's second word, which only the relay's own
+copy fills (the same relay without its wait runs as an unchecked control). Each reader must copy the
+token in every round, and
 `METAL4 serialize` must count each part's barriers, waits, presents, widened fence operations and
 copies, and nothing for parts that are off. `1` runs #382's checks again. The same rounds without any
 part run first and print, unchecked, how often each reader came too early (on the M1: 8 of the 9
 pairs, the second command buffer, the reader after a Metal 3 present and the vertex read, in every
-round; a reader through a fence-only relay never, since the M1 orders that relay itself). Its `RESULT
+round). Its `RESULT
 cost` lines give the GPU span and the encoding time of chunks of 46 independent compute encoders in
 two command buffers, with and without `1`, `barriers` and `exec`, alternating.
 

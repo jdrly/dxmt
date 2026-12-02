@@ -365,26 +365,27 @@ Mtl4Queue::useResidencySet(uint64_t seq, WMT::ResidencySet set) {
 }
 
 // gw2 (#382, #384)
-bool
+uint32_t
 Mtl4Queue::enableSerialize(uint32_t parts) {
   parts &= kSerializeAll;
   if (parts & kSerializeSplit) {
     serial_event_ = device_.newSharedEvent();
     if (!serial_event_.handle)
-      return false;
+      parts &= ~uint32_t(kSerializeSplit);
   }
   if (parts & kSerializeRelays) {
     WMTBufferInfo info{};
-    info.length = 8;
-    info.options = WMTResourceOptions(WMTResourceStorageModePrivate | WMTResourceHazardTrackingModeUntracked);
+    info.length = 8 * kRelaySlots;
+    info.options = WMTResourceOptions(WMTResourceStorageModeShared | WMTResourceHazardTrackingModeUntracked);
     info.memory.set(nullptr);
     relay_word_ = device_.newBuffer(info);
     if (!relay_word_.handle)
-      return false;
+      parts &= ~uint32_t(kSerializeRelays);
   }
   serial_parts_ = parts;
-  g_serial_parts.store(parts, std::memory_order_relaxed);
-  return true;
+  if (parts)
+    g_serial_parts.store(parts, std::memory_order_relaxed);
+  return parts;
 }
 
 void

@@ -326,8 +326,8 @@ present(Fixture &fx, SwapChain &sc, const char *what, uint32_t index, uint64_t t
         encoding.commitMetal3Present(cmdbuf, value);
       } else {
         auto drawable = sc.presenter->encodeCommandsMetal4(
-            encoding, WMT::Texture{H(sc.backbuffer)}, state.metadata, [](WMT::MTL4RenderCommandEncoder) {},
-            [](WMT::MTL4RenderCommandEncoder) {}
+            encoding, WMT::Texture{H(sc.backbuffer)}, state.metadata, [](dxmt::gw2::Mtl4RenderEncoder &) {},
+            [](dxmt::gw2::Mtl4RenderEncoder &) {}
         );
         // gw2 (#324): as the context: no drawable and DXMT_PRESENT_SKIP_NIL=1, an empty blit encoder in
         // the pass's place (the context's carries the pass's fences), nothing waited for or presented
@@ -534,8 +534,9 @@ presentName(Present how) {
 
 // gw2 (#227): 320 frames through the Metal 3 present on the Metal 4 queue (see the header). `split`:
 // the frame's commit before the present, as DXMT_PRESENT_SPLIT=1 does; without it, beginMetal3Present
-// commits it. gw2 (#242): `how`: also the Metal 4 present.
-static void
+// commits it. gw2 (#242): `how`: also the Metal 4 present. gw2 (#384): returns the run's METAL4 line
+// (empty for mtl3).
+static std::string
 colours(Fixture &fx, Present how, bool split) {
   constexpr uint32_t kFrames = 320;
   constexpr uint32_t kInFlight = kSlots - 1; // a ring slot is reused only after its chunk retired
@@ -614,8 +615,8 @@ colours(Fixture &fx, Present how, bool split) {
         // gw2 (#242): the present, as the context encodes it on Metal 4
         auto drawable = sc.presenter->encodeCommandsMetal4(
             encoding, WMT::Texture{H(sc.backbuffer)}, state.metadata,
-            [&](WMT::MTL4RenderCommandEncoder e) { e.waitForFence(WMT::Fence{H(clear_fence)}, WMTRenderStageFragment); },
-            [&](WMT::MTL4RenderCommandEncoder e) { e.updateFence(WMT::Fence{H(pass_fence)}, WMTRenderStageFragment); }
+            [&](dxmt::gw2::Mtl4RenderEncoder &e) { e.waitForFence(WMT::Fence{H(clear_fence)}, WMTRenderStageFragment); },
+            [&](dxmt::gw2::Mtl4RenderEncoder &e) { e.updateFence(WMT::Fence{H(pass_fence)}, WMTRenderStageFragment); }
         );
         CHECK(drawable.handle, "%s %u: no drawable", mode, i);
         if (!drawable.handle)
@@ -709,13 +710,15 @@ colours(Fixture &fx, Present how, bool split) {
               wrong, next);
   CHECK(readbacks.size() == kFrames, "%s: %zu of %u frames presented", mode, readbacks.size(), kFrames);
   CHECK(wrong == 0, "%s: %u frames read a back buffer that wasn't theirs (%u the next frame's)", mode, wrong, next);
+  std::string metal4_line;
   if (metal4) {
-    std::string metal4_line = dxmt::gw2::g_metal4 ? dxmt::gw2::g_metal4(2000, 0) : std::string();
+    metal4_line = dxmt::gw2::g_metal4 ? dxmt::gw2::g_metal4(2000, 0) : std::string();
     std::string present_line = dxmt::gw2::g_present ? dxmt::gw2::g_present(2000, 0) : std::string();
     std::printf("METAL4 (%s): %s\nPRESENT (%s): %s\n", mode, metal4_line.c_str(), mode, present_line.c_str());
     dxmt::gw2::g_stats = false;
   }
   releaseSwapChain(fx, sc);
+  return metal4_line;
 }
 
 int
@@ -793,6 +796,21 @@ main() {
     if (dxmt::gw2::presentSkipNil()) // gw2 (#324)
       nilDrawable(fx);
     queue.waitIdle();
+    {
+      // gw2 (#384): DXMT_MTL4_SERIALIZE's `stages` reaches the Metal 4 present's fences through
+      // encodeCommandsMetal4's callbacks: each frame widens the clear's wait and update and the
+      // present pass's wait and update, and the colours still hold
+      Mtl4Queue stages(fx.wmt_device, kSlots);
+      CHECK(stages.valid() && stages.enableSerialize(dxmt::gw2::kSerializeStages) == dxmt::gw2::kSerializeStages,
+            "stages: the queue");
+      stages.queue().addResidencySet(WMT::ResidencySet{H(fx.device_set)});
+      fx.queue = &stages;
+      std::string line = colours(fx, Present::Mtl4, true);
+      CHECK(line.find(" serialize=stages:1280") != std::string::npos,
+            "stages: METAL4 doesn't count 4 widened fence operations a frame for 320 frames: %s", line.c_str());
+      stages.waitIdle();
+      fx.queue = &queue;
+    }
 #ifdef DXMT_GW2_LIFETIME_CHECK
     if (dxmt::gw2::g_lifecheck) {
       std::string line = dxmt::gw2::g_lifecheck(0, 0);

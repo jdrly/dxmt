@@ -59,10 +59,11 @@ private:
 };
 
 // gw2 (#384): a blit encoder (a Metal 4 compute encoder) as Mtl4Encoding gives it out. With
-// DXMT_MTL4_SERIALIZE's `relays` (relay_word), an encoder that updates a fence before any blit command
-// of its own copies 4 bytes in relay_word first: the waits before it hold that copy, and the update
-// follows its store, as Apple documents a fence wait and update. Fence-only encoders are the
-// present's relay, MetalFX's begin and end, and the passes the Metal 4 path skips.
+// DXMT_MTL4_SERIALIZE's `relays` (relays, the queue), an encoder that updates a fence before any blit
+// command of its own first copies the first word of a relay slot of its own into the second
+// (Mtl4Queue::relayWord): the waits before it hold that copy, and the update follows its store, as
+// Apple documents a fence wait and update. Fence-only encoders are the present's relay, MetalFX's
+// begin and end, and the passes the Metal 4 path skips.
 class Mtl4BlitEncoder : public WMT::MTL4BlitCommandEncoder {
 public:
   Mtl4BlitEncoder() = default;
@@ -75,7 +76,7 @@ public:
   }
   void updateFence(WMT::Fence fence);
 
-  WMT::Buffer relay_word;
+  Mtl4Queue *relays = nullptr;
 
 private:
   bool worked_ = false;
