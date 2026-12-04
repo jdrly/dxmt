@@ -4,7 +4,7 @@
 // gw2 (#56): host-side test of the Subsample detector's DXBC scan (gw2::scanDxbc). Not part of the
 // DLL build; run it on the Mac:
 //
-//   clang++ -std=c++20 -Itests/gw2/shim -Isrc/dxmt tests/gw2/subsample_dxbc_test.cpp \
+//   clang++ -std=c++20 -DGW2_TEST_REAL_ENV -Itests/gw2/shim -Isrc/dxmt tests/gw2/subsample_dxbc_test.cpp \
 //     src/dxmt/dxmt_gw2_subsample.cpp src/dxmt/dxmt_gw2_stats.cpp src/dxmt/dxmt_gw2_switches.cpp -o /tmp/subsample_dxbc_test \
 //     && /tmp/subsample_dxbc_test [<dir of .dxbc files>]
 //
