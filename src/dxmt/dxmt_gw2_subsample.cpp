@@ -3,13 +3,13 @@
 #include "log/log.hpp"
 #include "util_env.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <cstring>
 #include <format>
 #include <mutex>
 #include <unordered_map>
-#include <unordered_set>
 
 namespace dxmt::gw2 {
 
@@ -17,13 +17,36 @@ namespace {
 
 using counter = std::atomic<uint64_t>;
 
+struct Sha1Key {
+  uint8_t bytes[20]{};
+  bool
+  operator==(const Sha1Key &other) const {
+    return std::memcmp(bytes, other.bytes, sizeof(bytes)) == 0;
+  }
+};
+
+struct Sha1KeyHash {
+  size_t
+  operator()(const Sha1Key &k) const noexcept {
+    return size_t(subsampleSha1Hash(k.bytes));
+  }
+};
+
+inline Sha1Key
+makeSha1Key(const uint8_t sha1[20]) {
+  Sha1Key k;
+  std::memcpy(k.bytes, sha1, sizeof(k.bytes));
+  return k;
+}
+
 counter g_candidates, g_accepted, g_upscaled;
 std::atomic<uint64_t> g_swapchain_size{0}; // width << 32 | height
 
-std::mutex g_mutex; // the shader table and the sighting set (creation and candidate draws only)
-std::unordered_map<std::string, DxbcCounts> g_shaders;
-std::unordered_set<uint64_t> g_sightings;
-bool g_sightings_full = false;
+std::mutex g_mutex; // the shader table and the sighting table (creation and cold candidate draws)
+std::unordered_map<Sha1Key, DxbcCounts, Sha1KeyHash> g_shaders;
+std::array<uint64_t, 64> g_sightings{};
+size_t g_sighting_count = 0;
+std::atomic<bool> g_sightings_full{false};
 
 inline uint64_t
 take(counter &total) {
@@ -70,6 +93,9 @@ subsampleMode() {
     else if (m == SubsampleMode::On)
       Logger::info("SUBSAMPLE: on (DXMT_SUBSAMPLE_METALFX=1): an accepted Subsample pass reads a MetalFX "
                    "spatial upscale of its source");
+    // gw2 (#386): resolve DXMT_SUBSAMPLE_METALFX_PS here so the first draw never allocates for it
+    if (m != SubsampleMode::Off)
+      (void)subsamplePsPin();
     return m;
   }();
   return mode;
@@ -167,17 +193,72 @@ scanDxbc(const void *bytecode, size_t length) {
 }
 
 void
-notePixelShader(const std::string &sha1, const void *bytecode, size_t length) {
+formatSha1Hex(const uint8_t sha1[20], char out[41]) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  for (size_t i = 0; i < 20; i++) {
+    out[2 * i] = kHex[sha1[i] >> 4];
+    out[2 * i + 1] = kHex[sha1[i] & 0xf];
+  }
+  out[40] = '\0';
+}
+
+uint64_t
+subsampleSha1Hash(const uint8_t sha1[20]) {
+  uint64_t a = 0, b = 0;
+  uint32_t c = 0;
+  std::memcpy(&a, sha1, 8);
+  std::memcpy(&b, sha1 + 8, 8);
+  std::memcpy(&c, sha1 + 16, 4);
+  uint64_t h = 1469598103934665603ull;
+  h = (h ^ a) * 1099511628211ull;
+  h = (h ^ b) * 1099511628211ull;
+  h = (h ^ c) * 1099511628211ull;
+  return h;
+}
+
+bool
+subsamplePinMatches(const uint8_t sha1[20], std::string_view pin) {
+  if (pin.empty())
+    return true;
+  if (pin.size() > 40)
+    return false;
+  char hex[41];
+  formatSha1Hex(sha1, hex);
+  for (size_t i = 0; i < pin.size(); i++) {
+    if (hex[i] != char(std::tolower(static_cast<unsigned char>(pin[i]))))
+      return false;
+  }
+  return true;
+}
+
+void
+notePixelShader(const uint8_t sha1[20], const void *bytecode, size_t length) {
   auto counts = scanDxbc(bytecode, length);
+  auto key = makeSha1Key(sha1);
   std::lock_guard<std::mutex> lock(g_mutex);
-  g_shaders.emplace(sha1, counts);
+  g_shaders.emplace(key, counts);
 }
 
 DxbcCounts
-pixelShaderCounts(const std::string &sha1) {
+pixelShaderCounts(const uint8_t sha1[20]) {
+  auto key = makeSha1Key(sha1);
   std::lock_guard<std::mutex> lock(g_mutex);
-  auto it = g_shaders.find(sha1);
+  auto it = g_shaders.find(key);
   return it == g_shaders.end() ? DxbcCounts{} : it->second;
+}
+
+SubsampleShaderInfo
+subsampleShaderInfo(const uint8_t sha1[20], std::string_view pin) {
+  SubsampleShaderInfo info;
+  info.counts = pixelShaderCounts(sha1);
+  info.verdict = classifySubsampleShader(info.counts, subsamplePinMatches(sha1, pin));
+  info.sha1_hash = subsampleSha1Hash(sha1);
+  return info;
+}
+
+SubsampleShaderInfo
+subsampleShaderInfo(const uint8_t sha1[20]) {
+  return subsampleShaderInfo(sha1, subsamplePsPin());
 }
 
 void
@@ -194,17 +275,21 @@ swapchainSize(uint32_t &width, uint32_t &height) {
 
 bool
 subsampleFirstSighting(uint64_t key) {
-  std::lock_guard<std::mutex> lock(g_mutex);
-  if (g_sightings.count(key))
+  if (g_sightings_full.load(std::memory_order_relaxed))
     return false;
-  if (g_sightings.size() >= 64) {
-    if (!g_sightings_full) {
-      g_sightings_full = true;
+  std::lock_guard<std::mutex> lock(g_mutex);
+  for (size_t i = 0; i < g_sighting_count; i++) {
+    if (g_sightings[i] == key)
+      return false;
+  }
+  if (g_sighting_count >= g_sightings.size()) {
+    if (!g_sightings_full.load(std::memory_order_relaxed)) {
+      g_sightings_full.store(true, std::memory_order_relaxed);
       Logger::info("SUBSAMPLE: 64 candidate shapes logged; no more candidate lines");
     }
     return false;
   }
-  g_sightings.insert(key);
+  g_sightings[g_sighting_count++] = key;
   return true;
 }
 
