@@ -93,6 +93,9 @@ subsampleMode() {
     else if (m == SubsampleMode::On)
       Logger::info("SUBSAMPLE: on (DXMT_SUBSAMPLE_METALFX=1): an accepted Subsample pass reads a MetalFX "
                    "spatial upscale of its source");
+    // gw2 (#386): resolve DXMT_SUBSAMPLE_METALFX_PS here so the first draw never allocates for it
+    if (m != SubsampleMode::Off)
+      (void)subsamplePsPin();
     return m;
   }();
   return mode;

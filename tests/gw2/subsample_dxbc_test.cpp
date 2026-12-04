@@ -1,5 +1,5 @@
 // gw2-test: pure
-// gw2-build: clang++ -std=c++20 -Itests/gw2/shim -Isrc/dxmt tests/gw2/subsample_dxbc_test.cpp src/dxmt/dxmt_gw2_subsample.cpp src/dxmt/dxmt_gw2_stats.cpp src/dxmt/dxmt_gw2_switches.cpp -o $OUT
+// gw2-build: clang++ -std=c++20 -DGW2_TEST_REAL_ENV -Itests/gw2/shim -Isrc/dxmt tests/gw2/subsample_dxbc_test.cpp src/dxmt/dxmt_gw2_subsample.cpp src/dxmt/dxmt_gw2_stats.cpp src/dxmt/dxmt_gw2_switches.cpp -o $OUT
 //
 // gw2 (#56): host-side test of the Subsample detector's DXBC scan (gw2::scanDxbc). Not part of the
 // DLL build; run it on the Mac:
@@ -389,15 +389,25 @@ shaderVerdictAndCache() {
   CHECK(cache.get(&dummy_a, fetch_ok).eligible());
   CHECK(lookups == 3);
 
-  // Sighting cap (64 distinct shapes) and zero heap allocations on the Native Render Sampling hot path.
+  // Sighting cap (64 distinct shapes): first 64 distinct keys allocate nothing inside subsampleFirstSighting.
+  g_alloc_count.store(0, std::memory_order_relaxed);
+  g_count_allocs.store(true, std::memory_order_relaxed);
   for (uint64_t k = 1; k <= 64; k++)
     CHECK(subsampleFirstSighting(k));
-  // Duplicate keys before a 65th distinct key still return false.
+  // Duplicate keys before a 65th distinct key still return false without allocating.
   CHECK(!subsampleFirstSighting(1));
   CHECK(!subsampleFirstSighting(64));
-  // 65th distinct key trips the cap.
+  g_count_allocs.store(false, std::memory_order_relaxed);
+  CHECK(g_alloc_count.load(std::memory_order_relaxed) == 0);
+  // 65th distinct key trips the one-time cap log.
   CHECK(!subsampleFirstSighting(65));
   CHECK(!subsampleFirstSighting(66));
+
+  // Eagerly resolve DXMT_SUBSAMPLE_METALFX and DXMT_SUBSAMPLE_METALFX_PS (>24 chars to exceed SSO)
+  // before any draw (as context creation does), then confirm cold 1-arg lookups allocate nothing.
+  setenv("DXMT_SUBSAMPLE_METALFX", "1", 1);
+  setenv("DXMT_SUBSAMPLE_METALFX_PS", "abcdef01234567891020304050", 1);
+  CHECK(subsampleMode() == SubsampleMode::On);
 
   // Confirm our operator new hook observes container heap allocations even under -O2.
   g_alloc_count.store(0, std::memory_order_relaxed);
@@ -410,15 +420,27 @@ shaderVerdictAndCache() {
   g_count_allocs.store(false, std::memory_order_relaxed);
   CHECK(g_alloc_count.load(std::memory_order_relaxed) >= 1);
 
-  // Measure heap allocations across the hot-path operations (cached verdict lookup, fast-reject,
-  // bitmask SRV scan, and already-seen / post-cap sighting check).
+  // Measure heap allocations across both cold 1-arg shader lookups (pin-mismatched and eligible)
+  // and the steady-state Native Render Sampling hot path (cached verdicts, fast-reject, bitmask
+  // SRV scan, and already-seen / post-cap sighting checks).
+  cache.clear();
   g_alloc_count.store(0, std::memory_order_relaxed);
   g_count_allocs.store(true, std::memory_order_relaxed);
+  {
+    // Cold first lookup with 1-arg subsampleShaderInfo (uses eagerly initialized DXMT_SUBSAMPLE_METALFX_PS).
+    const auto &cold_pin = cache.get(&dummy_b, [&] { return subsampleShaderInfo(sha_ld); });
+    CHECK(cold_pin.verdict == SubsampleShaderVerdict::RejectedPin);
+    CHECK(subsampleCanFastRejectShader(SubsampleMode::On, cold_pin.verdict));
+
+    const auto &cold_ok = cache.get(&dummy_a, [&] { return subsampleShaderInfo(sha_ok); });
+    CHECK(cold_ok.eligible());
+    CHECK(!subsampleCanFastRejectShader(SubsampleMode::On, cold_ok.verdict));
+  }
   for (int i = 0; i < 300; i++) {
-    const auto &ld_cached = cache.get(&dummy_b, fetch_ld);
+    const auto &ld_cached = cache.get(&dummy_b, [&] { return subsampleShaderInfo(sha_ld); });
     CHECK(subsampleCanFastRejectShader(SubsampleMode::On, ld_cached.verdict));
 
-    const auto &ok_cached = cache.get(&dummy_a, fetch_ok);
+    const auto &ok_cached = cache.get(&dummy_a, [&] { return subsampleShaderInfo(sha_ok); });
     CHECK(!subsampleCanFastRejectShader(SubsampleMode::On, ok_cached.verdict));
     auto scan = scanSubsampleSrvs(
         (uint64_t(1) << 0) | (uint64_t(1) << 2), 0, 3840, 2160,
