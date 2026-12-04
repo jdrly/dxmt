@@ -961,7 +961,8 @@ At `Draw`, `DrawIndexed`, and `DrawInstanced`/`DrawIndexedInstanced` with one in
 
 - **Candidate**: at most 6 vertices or indices (per instance), triangle list or strip, no GS/HS/DS, a pixel shader,
   a render target in slot 0, and among the pixel shader's bound 2D SRVs one at least 1.25× smaller
-  than that target on both axes.
+  than that target on both axes. With `=1`, a pixel shader already disqualified by `pin`,
+  `ps_unparsed` or `ps_load` returns before scanning its SRVs (#386); `=log` still scans and logs it.
 - **Accepted** if, in this order (the first failure is the reason): exactly one render target
   (`rtvs`); its size is the swapchain's buffers' (`swapchain`); viewport 0 is the whole target
   (`viewport`); exactly one SRV is smaller like that (`srvs`); no SRV as large as the target, which

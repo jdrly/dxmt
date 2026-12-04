@@ -662,9 +662,9 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     if (!managed_shader) {
       return E_FAIL;
     }
-    // gw2 (#56): the DXBC instruction counts the Subsample detector checks (only with its switch)
+    // gw2 (#56, #386): the DXBC instruction counts the Subsample detector checks (only with its switch)
     if (gw2::subsampleMode() != gw2::SubsampleMode::Off)
-      gw2::notePixelShader(managed_shader->sha1().string(), pBytecode, BytecodeLength);
+      gw2::notePixelShader(managed_shader->sha1().data, pBytecode, BytecodeLength);
     *ppShader = ref(new TShaderBase<ID3D11PixelShader, MTLD3D10PixelShader>(device, managed_shader));
     return S_OK;
   }

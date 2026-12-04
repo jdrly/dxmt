@@ -4477,9 +4477,7 @@ public:
     Rc<Texture> output;
   };
   std::vector<Gw2SubsampleTarget> gw2_subsample_targets_;
-  ManagedShader gw2_subsample_ps_ = nullptr; // a one-entry cache of the last candidate's pixel shader
-  std::string gw2_subsample_ps_hash_;
-  gw2::DxbcCounts gw2_subsample_ps_counts_;
+  gw2::SubsampleShaderCache gw2_subsample_ps_cache_; // gw2 (#386): per-context pixel shader verdict cache
 
   struct Gw2SubsampleGuard {
     MTLD3D11DeviceContextImplBase *ctx;
@@ -4606,55 +4604,53 @@ public:
     uint32_t out_w = rtv_desc.Width, out_h = rtv_desc.Height;
     if (!out_w || !out_h)
       return;
-    auto managed = PS.Shader->GetManagedShader();
-    auto &refl = managed->reflection();
+    auto managed = PS.ShaderManaged;
+    const MTL_SHADER_REFLECTION *refl = PS.ShaderReflection;
+    GW2_CHECK_CACHED(managed == PS.Shader->GetManagedShader());
+    GW2_CHECK_CACHED(!managed || refl == &managed->reflection());
+    if (!managed || !refl)
+      return;
 
-    struct Src {
-      unsigned slot;
-      D3D11ShaderResourceView *srv;
-      uint32_t w, h;
-    };
-    std::vector<Src> srvs;
-    int small = -1, smaller = 0, fullsize = 0;
-    // every SRV slot the shader declares, t0-t127 (SRVSlotMaskLo: t0-t63, SRVSlotMaskHi: t64-t127)
-    for (unsigned slot = 0; slot < 128; slot++) {
-      uint64_t mask = slot < 64 ? refl.SRVSlotMaskLo : refl.SRVSlotMaskHi;
-      if (!(mask & (uint64_t(1) << (slot & 63))) || !PS.SRVs.test_bound(slot))
-        continue;
-      auto *srv = PS.SRVs[slot].SRV.ptr();
-      auto texture = srv->texture();
-      if (!texture)
-        continue;
-      TextureViewKey view = srv->viewId();
-      if (texture->textureType(view) != WMTTextureType2D)
-        continue;
-      uint32_t w = texture->width(view), h = texture->height(view);
-      srvs.push_back({slot, srv, w, h});
-      if (w >= out_w && h >= out_h)
-        fullsize++;
-      else if (w * 5 <= out_w * 4 && h * 5 <= out_h * 4) { // at least 1.25x smaller on both axes
-        smaller++;
-        if (small < 0)
-          small = int(srvs.size() - 1);
-      }
-    }
-    if (small < 0)
+    // gw2 (#386): only SRV slots both declared by the pixel shader and bound (t0-t63, t64-t127)
+    uint64_t srv_lo = refl->SRVSlotMaskLo & PS.SRVs.bound_range(0, 64);
+    uint64_t srv_hi = refl->SRVSlotMaskHi & PS.SRVs.bound_range(64, 64);
+    if (!(srv_lo | srv_hi))
+      return;
+
+    const auto &ps_info = gw2_subsample_ps_cache_.get(managed, [&] {
+      return gw2::subsampleShaderInfo(managed->sha1().data);
+    });
+    if (gw2::subsampleCanFastRejectShader(gw2_subsample_mode_, ps_info.verdict))
+      return;
+
+    auto scan = gw2::scanSubsampleSrvs(
+        srv_lo, srv_hi, out_w, out_h,
+        [&](unsigned slot, uint32_t &w, uint32_t &h) {
+          auto *srv = PS.SRVs[slot].SRV.ptr();
+          auto texture = srv->texture();
+          if (!texture)
+            return false;
+          TextureViewKey view = srv->viewId();
+          if (texture->textureType(view) != WMTTextureType2D)
+            return false;
+          w = texture->width(view);
+          h = texture->height(view);
+          return true;
+        }
+    );
+    if (!scan.hasCandidate())
       return; // not a candidate
-    auto &src = srvs[small];
 
-    // the shader's DXBC counts, once per pixel shader in a row
-    if (managed != gw2_subsample_ps_) {
-      gw2_subsample_ps_ = managed;
-      gw2_subsample_ps_hash_ = managed->sha1().string();
-      gw2_subsample_ps_counts_ = gw2::pixelShaderCounts(gw2_subsample_ps_hash_);
-    }
-    auto &counts = gw2_subsample_ps_counts_;
+    unsigned src_slot = unsigned(scan.first_small_slot);
+    auto *src_srv = PS.SRVs[src_slot].SRV.ptr();
+    uint32_t src_w = scan.first_small_w, src_h = scan.first_small_h;
+    auto &counts = ps_info.counts;
     uint32_t sc_w, sc_h;
     gw2::swapchainSize(sc_w, sc_h);
     auto &vp = state_.Rasterizer.viewports[0];
-    double rx = double(out_w) / src.w, ry = double(out_h) / src.h;
-    auto source = src.srv->texture();
-    TextureViewKey src_view = src.srv->viewId();
+    double rx = double(out_w) / src_w, ry = double(out_h) / src_h;
+    auto source = src_srv->texture();
+    TextureViewKey src_view = src_srv->viewId();
     WMTPixelFormat src_format = source->pixelFormat(src_view);
     bool blend = false;
     if (OM.BlendState) {
@@ -4665,7 +4661,6 @@ public:
     unsigned rtv_count = 0;
     for (unsigned i = 0; i < OM.NumRTVs; i++)
       rtv_count += OM.RTVs[i] ? 1 : 0;
-    auto &pin = gw2::subsamplePsPin();
 
     const char *reason = nullptr;
     if (rtv_count != 1)
@@ -4675,20 +4670,16 @@ public:
     else if (state_.Rasterizer.NumViewports < 1 || vp.TopLeftX != 0 || vp.TopLeftY != 0 || vp.Width != out_w ||
              vp.Height != out_h)
       reason = "viewport";
-    else if (smaller != 1)
+    else if (scan.smaller != 1)
       reason = "srvs";
-    else if (fullsize)
+    else if (scan.fullsize)
       reason = "fullsize";
     else if (rx > 4.0 || std::abs(rx - ry) > 0.02 * rx)
       reason = "ratio";
     else if (blend)
       reason = "blend";
-    else if (!pin.empty() && gw2_subsample_ps_hash_.compare(0, pin.size(), pin) != 0)
-      reason = "pin";
-    else if (!counts.parsed)
-      reason = "ps_unparsed";
-    else if (counts.load)
-      reason = "ps_load";
+    else if (const char *ps_reason = gw2::subsampleShaderRejectReason(ps_info.verdict))
+      reason = ps_reason;
     else if (src_view.mip_start != 0 || source->miplevelCount() != 1)
       reason = "mips";
     else if (source->sampleCount() != 1 || rtv_desc.SampleCount > 1)
@@ -4700,7 +4691,7 @@ public:
 
     Gw2SubsampleTarget *target = nullptr;
     if (!reason && gw2_subsample_mode_ == gw2::SubsampleMode::On) {
-      target = &gw2SubsampleTarget(src_format, src.w, src.h, out_w, out_h);
+      target = &gw2SubsampleTarget(src_format, src_w, src_h, out_w, out_h);
       if (!target->scaler)
         reason = "metalfx";
     }
@@ -4712,21 +4703,28 @@ public:
     mix(count);
     mix(std::hash<std::string_view>{}(draw));
     mix(uint64_t(out_w) << 32 | out_h);
-    mix(uint64_t(src.w) << 32 | src.h);
+    mix(uint64_t(src_w) << 32 | src_h);
     mix(src_format);
     mix(rtv->pixelFormat());
-    mix(std::hash<std::string>{}(gw2_subsample_ps_hash_));
+    mix(ps_info.sha1_hash);
     mix(std::hash<std::string_view>{}(reason ? reason : "yes"));
     if (gw2::subsampleFirstSighting(key)) {
+      char ps_hash[41];
+      gw2::formatSha1Hex(managed->sha1().data, ps_hash);
       std::string list;
-      for (auto &s : srvs) {
-        auto t = s.srv->texture();
-        TextureViewKey v = s.srv->viewId();
+      gw2::forEachSrvSlot(srv_lo, srv_hi, [&](unsigned slot) {
+        auto *srv = PS.SRVs[slot].SRV.ptr();
+        auto t = srv->texture();
+        if (!t)
+          return;
+        TextureViewKey v = srv->viewId();
+        if (t->textureType(v) != WMTTextureType2D)
+          return;
         list += std::format(
-            "{}t{} {}x{} f{} m{}", list.empty() ? "" : ",", s.slot, s.w, s.h, uint32_t(t->pixelFormat(v)),
-            t->miplevelCount()
+            "{}t{} {}x{} f{} m{}", list.empty() ? "" : ",", slot, t->width(v), t->height(v),
+            uint32_t(t->pixelFormat(v)), t->miplevelCount()
         );
-      }
+      });
       std::string dsv = "none";
       if (OM.DSV) {
         auto d = OM.DSV->description();
@@ -4738,13 +4736,13 @@ public:
           "srvs=[{}]",
           reason ? std::string("no(") + reason + ")" : std::string("yes"), draw,
           count, out_w, out_h, uint32_t(rtv->pixelFormat()), sc_w, sc_h, vp.TopLeftX, vp.TopLeftY, vp.Width,
-          vp.Height, dsv, blend ? "on" : "off", gw2_subsample_ps_hash_, counts.sample, counts.load,
-          counts.resinfo, counts.total, src.slot, src.w, src.h, uint32_t(src_format), rx, ry, list
+          vp.Height, dsv, blend ? "on" : "off", ps_hash, counts.sample, counts.load,
+          counts.resinfo, counts.total, src_slot, src_w, src_h, uint32_t(src_format), rx, ry, list
       ));
       if (!reason && target)
         Logger::info(std::format(
-            "SUBSAMPLE: upscaling t{} {}x{} -> {}x{} with MetalFX for pixel shader {}", src.slot, src.w, src.h,
-            out_w, out_h, gw2_subsample_ps_hash_
+            "SUBSAMPLE: upscaling t{} {}x{} -> {}x{} with MetalFX for pixel shader {}", src_slot, src_w, src_h,
+            out_w, out_h, ps_hash
         ));
     }
     if (reason || !target)
@@ -4757,12 +4755,12 @@ public:
       enc.upscale(input, input_view, output, scaler);
     });
     // forward_rc: a deferred context's command list may be executed more than once (copy, not move)
-    EmitST([slot = src.slot, output = target->output](ArgumentEncodingContext &enc) mutable {
+    EmitST([slot = src_slot, output = target->output](ArgumentEncodingContext &enc) mutable {
       auto view = output->fullView;
       enc.bindTexture<PipelineStage::Pixel>(slot, forward_rc(output), view);
     });
-    PS.SRVs.set_dirty(src.slot);
-    guard.slot = int(src.slot);
+    PS.SRVs.set_dirty(src_slot);
+    guard.slot = int(src_slot);
     gw2::subsampleUpscaled();
   }
 
