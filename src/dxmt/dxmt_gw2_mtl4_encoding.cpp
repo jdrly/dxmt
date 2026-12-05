@@ -109,7 +109,10 @@ Mtl4Encoding::renderCommandEncoder(WMTRenderPassInfo &info, uint32_t flags) {
   auto &commit = open();
   prepare(Kind::Render, flags);
   Mtl4RenderEncoder encoder(withRefill(WMT::MTL4CommandBuffer{commit.cmdbuf.handle}.renderCommandEncoder(info, &state_)));
-  encoder.all_stages = queue_.serialParts() & kSerializeStages; // gw2 (#384)
+  // gw2 (#384): DXMT_MTL4_RENDER_FENCE_ALL_STAGES=1 (no serialize counter) or DXMT_MTL4_SERIALIZE's `stages`
+  const bool serial_stages = (queue_.serialParts() & kSerializeStages) != 0;
+  encoder.all_stages = queue_.renderFenceAllStages() || serial_stages;
+  encoder.count_stages = serial_stages;
   return encoder;
 }
 
@@ -141,7 +144,8 @@ WMTRenderStages
 Mtl4RenderEncoder::widen(WMTRenderStages stages) {
   if (!all_stages || stages == kAllStages)
     return stages;
-  metal4SerialCount(kSerializeStages);
+  if (count_stages)
+    metal4SerialCount(kSerializeStages);
   return kAllStages;
 }
 

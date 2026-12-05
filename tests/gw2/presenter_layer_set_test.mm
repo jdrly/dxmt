@@ -797,6 +797,22 @@ main() {
       nilDrawable(fx);
     queue.waitIdle();
     {
+      // gw2 (#384): DXMT_MTL4_RENDER_FENCE_ALL_STAGES=1 widens the clear's and Metal 4 present's
+      // fences through Mtl4RenderEncoder without enabling DXMT_MTL4_SERIALIZE's counter, and the
+      // colours still hold (before the `stages` check below sets METAL4's serialize field)
+      Mtl4Queue all_stages(fx.wmt_device, kSlots);
+      CHECK(all_stages.valid() && !all_stages.renderFenceAllStages(), "all-stages: the queue");
+      all_stages.enableRenderFenceAllStages();
+      CHECK(all_stages.renderFenceAllStages(), "all-stages: enabled");
+      all_stages.queue().addResidencySet(WMT::ResidencySet{H(fx.device_set)});
+      fx.queue = &all_stages;
+      std::string line = colours(fx, Present::Mtl4, true);
+      CHECK(line.find(" serialize=") == std::string::npos,
+            "all-stages: METAL4 shouldn't have a serialize field: %s", line.c_str());
+      all_stages.waitIdle();
+      fx.queue = &queue;
+    }
+    {
       // gw2 (#384): DXMT_MTL4_SERIALIZE's `stages` reaches the Metal 4 present's fences through
       // encodeCommandsMetal4's callbacks: each frame widens the clear's wait and update and the
       // present pass's wait and update, and the colours still hold

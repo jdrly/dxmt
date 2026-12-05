@@ -225,6 +225,8 @@ The decisions these rules rest on, and the ones a change must stay consistent wi
   a switch orders every Metal 4 pass after the one before, `DXMT_MTL4_SERIALIZE`.
 - [ADR 0024](../docs/gw2/adr/0024-the-serialize-switch-takes-parts.md): `DXMT_MTL4_SERIALIZE` takes
   parts, one class of order each, so a tester's sessions can bisect #353's hang.
+- [ADR 0025](../docs/gw2/adr/0025-metal-4-render-fences-cover-all-render-stages-behind-a-switch.md):
+  Metal 4 render fences cover all render stages behind `DXMT_MTL4_RENDER_FENCE_ALL_STAGES`.
 
 ## Definition of Done
 

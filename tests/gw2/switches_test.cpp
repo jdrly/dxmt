@@ -653,6 +653,35 @@ testMtl4Serialize() {
   CHECK_EQ(shownWaitWriteInEffect(false, true, 0), false, "next, mtl3");
 }
 
+// gw2 (#384): DXMT_MTL4_RENDER_FENCE_ALL_STAGES, declared as dxmt_gw2_metal4.cpp declares it:
+// `1` only, off by default, listed on the startup line (`0`, `1` on Metal 4, `unused` off Metal 4).
+static void
+testMtl4RenderFenceAllStages() {
+  for (auto &input : kInputs) {
+    Env env;
+    if (input)
+      env.vars["DXMT_MTL4_RENDER_FENCE_ALL_STAGES"] = *input;
+    sw::Registry registry(env.source());
+    bool active = true;
+    sw::Switch<bool> all_stages{
+        "DXMT_MTL4_RENDER_FENCE_ALL_STAGES", false, sw::legacy::exactlyOne, sw::Line::Listed, registry
+    };
+    sw::Effective line{
+        "DXMT_MTL4_RENDER_FENCE_ALL_STAGES",
+        [&] { return std::string(!all_stages() ? "0" : active ? "1" : "unused"); }, registry
+    };
+    const bool want = input && *input == "1";
+    CHECK_EQ(all_stages(), want, "DXMT_MTL4_RENDER_FENCE_ALL_STAGES=" + show(input));
+    CHECK_EQ(sw::startupLine(registry, {}),
+             std::string("DXMT_MTL4_RENDER_FENCE_ALL_STAGES=") + (want ? "1" : "0"),
+             "startup line, active, " + show(input));
+    active = false;
+    CHECK_EQ(sw::startupLine(registry, {}),
+             std::string("DXMT_MTL4_RENDER_FENCE_ALL_STAGES=") + (want ? "unused" : "0"),
+             "startup line, inactive, " + show(input));
+  }
+}
+
 int
 main() {
   testPresentDeadlineRange();
@@ -660,6 +689,7 @@ main() {
   testMtl4DefaultsOn();
   testMtl4ShownWait();
   testMtl4Serialize();
+  testMtl4RenderFenceAllStages();
   testMigratedGrammars();
   testReadSequences();
   testRequestedVsEffective();

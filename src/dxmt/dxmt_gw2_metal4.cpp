@@ -63,6 +63,14 @@ sw::Effective kMtl4ShownWaitLine{"DXMT_MTL4_SHOWN_WAIT", [] {
 // DXMT_MTL4_PRESENT=mtl3 on Metal 4
 sw::Switch<bool> kMtl4PresentFences{"DXMT_MTL4_PRESENT_FENCES", false, sw::legacy::exactlyOne};
 sw::Effective kMtl4PresentFencesLine{"DXMT_MTL4_PRESENT_FENCES", [] { return std::string(mtl4PresentFencesState()); }};
+// gw2 (#384): =1 only, off by default (ADR 0007, ADR 0025). The startup line shows `unused` for 1
+// off Metal 4
+sw::Switch<bool> kMtl4RenderFenceAllStages{"DXMT_MTL4_RENDER_FENCE_ALL_STAGES", false, sw::legacy::exactlyOne};
+sw::Effective kMtl4RenderFenceAllStagesLine{"DXMT_MTL4_RENDER_FENCE_ALL_STAGES", [] {
+  if (!mtl4RenderFenceAllStages())
+    return std::string("0");
+  return std::string(metal4Active() ? "1" : "unused");
+}};
 // gw2 (#382, #384): off by default; `1` or a list of parts (dxmt_gw2_serialize.hpp). The startup line
 // shows the parts by name, `0`, `invalid`, `unused` off Metal 4, and `failed` when a queue couldn't
 // make what its parts need
@@ -120,6 +128,12 @@ mtl4PresentFencesState() {
   if (!mtl4PresentFences())
     return "0";
   return mtl4PresentMetal3() && metal4Active() ? "1" : "unused";
+}
+
+bool
+mtl4RenderFenceAllStages() {
+  static const bool on = kMtl4RenderFenceAllStages();
+  return on;
 }
 
 uint32_t
