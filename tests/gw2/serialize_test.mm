@@ -45,8 +45,9 @@
 // aren't checked: they show what each part takes away.
 // Then the cost, as RESULT lines: chunks of 46 independent compute encoders (each 4,096 threads of
 // arithmetic into words of its own) in two command buffers, as GW2's aerodrome frame has,
-// alternately with a part and without; the GPU span of a chunk and its encoding time on the CPU,
-// medians, for `1`, `barriers` and `exec`.
+// alternately with a part and without, for `1`, `barriers` and `exec`; and chunks of 37 fenced
+// render passes in two command buffers alternately with DXMT_MTL4_RENDER_FENCE_ALL_STAGES=1 and
+// without; the GPU span of a chunk and its encoding time on the CPU, medians.
 
 #import <Metal/Metal.h>
 #include <algorithm>
@@ -750,6 +751,58 @@ costChunk(Mtl4Queue &queue, uint64_t seq, id<MTLBuffer> out, id<MTLBuffer> steps
   queue.retire(seq);
 }
 
+// gw2 (#384): one aerodrome-sized chunk of 37 fenced render passes in two command buffers, for the
+// cost of DXMT_MTL4_RENDER_FENCE_ALL_STAGES=1 against narrow stage masks
+static void
+renderCostChunk(Mtl4Queue &queue, uint64_t seq, id<MTLTexture> target, id<MTLBuffer> data, id<MTLBuffer> out,
+                const std::vector<id<MTLFence>> &fences, Cost &cost) {
+  constexpr unsigned kPasses = 37, kSplit = 35;
+  std::vector<Draw> draws;
+  draws.reserve(kPasses);
+  for (unsigned e = 0; e < kPasses; e++)
+    draws.emplace_back(g_reader_vs, data, 0, out, uint64_t(e) * 4, true);
+  WMTRenderPassInfo info{};
+  info.colors[0].texture = H(target);
+  info.colors[0].load_action = WMTLoadActionDontCare;
+  info.colors[0].store_action = WMTStoreActionStore;
+  info.default_raster_sample_count = 1;
+  info.render_target_width = uint32_t(target.width);
+  info.render_target_height = uint32_t(target.height);
+  {
+    Mtl4Encoding encoding(queue, seq, bytesAllocator(), seq);
+    encoding.open();
+    auto start = std::chrono::steady_clock::now();
+    for (unsigned e = 0; e < kPasses; e++) {
+      if (e == kSplit)
+        encoding.commitOpen();
+      auto encoder = encoding.renderCommandEncoder(info);
+      if (e > 0)
+        encoder.waitForFence(WMT::Fence{H(fences[e - 1])}, WMTRenderStageFragment);
+      encoder.encodeCommands(draws[e].head());
+      if (e + 1 < kPasses)
+        encoder.updateFence(WMT::Fence{H(fences[e])}, WMTRenderStageFragment);
+      encoder.endEncoding();
+    }
+    encoding.commitOpen();
+    cost.encode_us.push_back(
+        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count()
+    );
+  }
+  auto &commits = queue.wait(seq);
+  bool ok = commits.size() == 2;
+  uint64_t first = ~0ull, last = 0;
+  for (auto *commit : commits) {
+    ok = ok && !commit->feedback.error && commit->gpuStartNs();
+    first = std::min(first, commit->gpuStartNs());
+    last = std::max(last, commit->gpuEndNs());
+  }
+  CHECK(ok, "render cost chunk %llu: %zu commits, or a GPU error, or no GPU times", (unsigned long long)seq,
+        commits.size());
+  if (ok)
+    cost.gpu_ms.push_back((last - first) / 1e6);
+  queue.retire(seq);
+}
+
 static double
 median(std::vector<double> v) {
   if (v.empty())
@@ -1023,6 +1076,32 @@ main() {
                   "without, %.2f ms with DXMT_MTL4_SERIALIZE=%s; encoding %.0f us without, %.0f us with (medians)\n",
                   median(cost_off.gpu_ms), median(cost_on.gpu_ms), parts == kSerializeOne ? "1" : serializePartNames(parts).c_str(),
                   median(cost_off.encode_us), median(cost_on.encode_us));
+      off.waitIdle();
+      on.waitIdle();
+    }
+    // gw2 (#384): render-pass fence widening cost (DXMT_MTL4_RENDER_FENCE_ALL_STAGES=1)
+    {
+      Mtl4Queue off(device, 4), on(device, 4);
+      CHECK(off.valid() && on.valid(), "render cost queues");
+      on.enableRenderFenceAllStages();
+      td.width = td.height = 128;
+      id<MTLTexture> render_target = [g_device newTextureWithDescriptor:td];
+      id<MTLBuffer> data = newBuffer(16), out = newBuffer(37 * 4);
+      *(uint32_t *)data.contents = 1;
+      std::vector<id<MTLFence>> fences;
+      fences.reserve(36);
+      for (unsigned i = 0; i < 36; i++)
+        fences.push_back([g_device newFence]);
+      Cost cost_off, cost_on;
+      for (uint64_t seq = 1; seq <= 40; seq++) {
+        renderCostChunk(off, seq, render_target, data, out, fences, cost_off);
+        renderCostChunk(on, seq, render_target, data, out, fences, cost_on);
+      }
+      std::printf("RESULT cost, 40 chunks each of 37 fenced render passes in 2 command buffers: GPU span %.2f ms "
+                  "without, %.2f ms with DXMT_MTL4_RENDER_FENCE_ALL_STAGES=1; encoding %.0f us without, %.0f us "
+                  "with (medians)\n",
+                  median(cost_off.gpu_ms), median(cost_on.gpu_ms), median(cost_off.encode_us),
+                  median(cost_on.encode_us));
       off.waitIdle();
       on.waitIdle();
     }
