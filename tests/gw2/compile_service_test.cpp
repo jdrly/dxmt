@@ -1176,9 +1176,9 @@ declaredSpeculativeJobs() {
               failures ? "?   " : "ok  ");
 }
 
-// gw2 (#391): port of athei 39899f4: in the legacy policy, stop() races live workers with jobs in
-// queue_, continuations_ and parked_. Every submitted job must finish or be settled exactly once,
-// with the queue gauge back to zero and idempotent stop().
+// gw2 (#391): invariant check for legacy stop() racing live workers with jobs in queue_,
+// continuations_ and parked_: every submitted job finishes or is settled exactly once, the queue
+// gauge returns to zero, and a second stop() is idempotent.
 static void
 legacyStopSettlesQueued() {
   for (int round = 0; round < 200; round++) {
