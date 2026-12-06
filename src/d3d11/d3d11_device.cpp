@@ -78,7 +78,10 @@ public:
   ~MTLD3D11DeviceImpl() {
     d3d10_.reset();
     context_.reset();
-    device_.queue().WaitCommittedRetired();
+    // gw2 (#391): port of athei 4b20d95's detach guard: during DLL detach at process exit the
+    // queue's finish thread is already gone, so WaitCommittedRetired would never return
+    if (!this_thread::isInModuleDetachment())
+      device_.queue().WaitCommittedRetired();
   }
 
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid,

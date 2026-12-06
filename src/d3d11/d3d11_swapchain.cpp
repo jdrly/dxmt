@@ -376,7 +376,10 @@ public:
   };
 
   ~MTLD3D11SwapChain() {
-    device_context_->WaitUntilGPUIdle();
+    // gw2 (#391): port of athei 7fe7e38: during DLL detach at process exit the command queue's
+    // threads are already gone, so nothing would signal the wait
+    if (!this_thread::isInModuleDetachment())
+      device_context_->WaitUntilGPUIdle();
     WMT::ReleaseMetalView(native_view_);
     native_view_ = {};
     CloseHandle(present_semaphore_);

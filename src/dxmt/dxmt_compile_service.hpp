@@ -350,6 +350,11 @@ Service<Job, Traits>::workerLoop() {
         worker_cond_.wait(lock, [this]() { return queue_.size() || continuations_.size() || destroyed_.load(); });
       }
 
+      // gw2 (#391): port of athei 39899f4: a stopped service drops queued jobs instead of
+      // starting another one; stop() settles them after joining the workers
+      if (destroyed_.load())
+        break;
+
       if (!continuations_.empty()) {
         job = continuations_.front();
         continuations_.pop();
