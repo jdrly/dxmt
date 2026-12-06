@@ -31,9 +31,10 @@
 
 namespace dxmt::gw2 {
 
-// gw2 (#384): a render encoder as Mtl4Encoding gives it out. With DXMT_MTL4_SERIALIZE's `stages`
-// (all_stages), a fence wait holds every stage of the pass and an update follows all of them, where
-// DXMT asks for pre-raster or fragment.
+// gw2 (#384): a render encoder as Mtl4Encoding gives it out. With DXMT_MTL4_RENDER_FENCE_ALL_STAGES=1
+// or DXMT_MTL4_SERIALIZE's `stages` (all_stages), a fence wait holds every render stage of the pass
+// and an update follows all of them, where DXMT asks for pre-raster or fragment. Only
+// DXMT_MTL4_SERIALIZE's `stages` sets count_stages (METAL4 serialize=stages).
 class Mtl4RenderEncoder : public WMT::MTL4RenderCommandEncoder {
 public:
   static constexpr WMTRenderStages kAllStages = WMTRenderStages(
@@ -53,6 +54,7 @@ public:
   }
 
   bool all_stages = false;
+  bool count_stages = false;
 
 private:
   WMTRenderStages widen(WMTRenderStages stages);

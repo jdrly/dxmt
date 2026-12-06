@@ -129,6 +129,9 @@ CommandQueue::gw2AttachSubmission(WMT::Device device) {
     else {
       if (gw2::residencyAuditRequested()) // gw2 (#375): DXMT_MTL4_RESIDENCY_AUDIT, before the first chunk
         mtl4->setAudit(gw2::newResidencyAudit(gw2::residencySetHandle()));
+      // gw2 (#384): DXMT_MTL4_RENDER_FENCE_ALL_STAGES=1, before the first chunk
+      if (gw2::mtl4RenderFenceAllStages())
+        mtl4->enableRenderFenceAllStages();
       // gw2 (#382, #384): DXMT_MTL4_SERIALIZE's parts, before the first chunk
       const uint32_t serialize_asked = gw2::mtl4SerializeParts();
       const uint32_t serialize_parts = serialize_asked ? mtl4->enableSerialize(serialize_asked) : 0;
@@ -170,6 +173,10 @@ CommandQueue::gw2AttachSubmission(WMT::Device device) {
       if (gw2::mtl4PresentMetal3() && gw2::mtl4PresentFences())
         Logger::info("Metal 4: a present's fence waits and update go to the Metal 4 queue, in an encoder of their "
                      "own before the frame's commit (DXMT_MTL4_PRESENT_FENCES=1)");
+      // gw2 (#384): off by default (ADR 0007, ADR 0025); unset, no line
+      if (gw2::mtl4RenderFenceAllStages())
+        Logger::info("Metal 4: render passes wait on fences before all render stages and update them after all render "
+                     "stages (DXMT_MTL4_RENDER_FENCE_ALL_STAGES=1)");
       // gw2 (#382, #384): a diagnostic, off by default; unset, no line. `split` without the event Metal
       // didn't give is off on this device, says so, and the startup line shows `failed` (that session
       // can't answer for it); the other parts stay

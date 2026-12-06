@@ -205,6 +205,18 @@ public:
   // gw2 (#375): chunk `seq`'s open command buffer uses `set` (the layer's, for a Metal 4 present)
   void useResidencySet(uint64_t seq, WMT::ResidencySet set);
 
+  // gw2 (#384): DXMT_MTL4_RENDER_FENCE_ALL_STAGES=1, before the first chunk: every render pass
+  // widens its fence waits and updates to Mtl4RenderEncoder::kAllStages, with no diagnostic warning
+  // and no METAL4 serialize counter
+  void
+  enableRenderFenceAllStages() {
+    render_fence_all_stages_ = true;
+  }
+  bool
+  renderFenceAllStages() const {
+    return render_fence_all_stages_;
+  }
+
   // gw2 (#382, #384): DXMT_MTL4_SERIALIZE's parts (dxmt_gw2_serialize.hpp), before the first chunk.
   // `split` makes the event that orders commits: from then on every command buffer waits at the queue
   // for the one committed before it (commit). Mtl4Encoding applies `barriers`, `exec`, `relays` and
@@ -331,6 +343,7 @@ private:
   WMT::Reference<WMT::SharedEvent> frame_event_, shown_event_;
   WMT::Reference<WMT::SharedEvent> serial_event_; // gw2 (#382): reaches each commit's value on the GPU
   uint32_t serial_parts_ = 0;                     // gw2 (#384): DXMT_MTL4_SERIALIZE's parts in effect
+  bool render_fence_all_stages_ = false;          // gw2 (#384): DXMT_MTL4_RENDER_FENCE_ALL_STAGES=1
   bool relay_failed_ = false;                     // gw2 (#384): encode thread, a relay buffer was refused
   ShownRepair shown_repair_; // gw2 (#316): finish thread, then waitIdle
   bool metal3_present_ = false;

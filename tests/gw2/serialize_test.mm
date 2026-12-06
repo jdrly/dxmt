@@ -30,8 +30,11 @@
 //   commitMetal3Present with the wait the context passes, from the decision the pure suite checks),
 //   the reader a Metal 4 blit after it; METAL4 present counts one per present;
 // - stages: a render pass that reads the token in its vertex function and waits on the writer's
-//   fence only before its fragment stage, as DXMT waits when the trackers filed an access under the
-//   fragment stage: with the part the wait holds the vertex stage too; METAL4 stages counts it;
+//   fence only before its fragment stage, and a slow render pass whose fragment function writes the
+//   token and updates a fence only after its pre-raster stages before a compute reader: with the
+//   part (and with DXMT_MTL4_RENDER_FENCE_ALL_STAGES=1, tested before any serialize part so METAL4
+//   keeps no serialize field) both waits and updates cover all render stages; METAL4 stages counts
+//   only DXMT_MTL4_SERIALIZE's;
 // - relays: the writer writes the token into a relay slot's first word (Mtl4Queue::relayWord), then an
 //   encoder that only waits on the writer's fence and updates another, then a reader waiting on that
 //   one reads the slot's second word: it holds the token only if the relay's copy ran after the
@@ -42,8 +45,9 @@
 // aren't checked: they show what each part takes away.
 // Then the cost, as RESULT lines: chunks of 46 independent compute encoders (each 4,096 threads of
 // arithmetic into words of its own) in two command buffers, as GW2's aerodrome frame has,
-// alternately with a part and without; the GPU span of a chunk and its encoding time on the CPU,
-// medians, for `1`, `barriers` and `exec`.
+// alternately with a part and without, for `1`, `barriers` and `exec`; and chunks of 37 fenced
+// render passes in two command buffers alternately with DXMT_MTL4_RENDER_FENCE_ALL_STAGES=1 and
+// without; the GPU span of a chunk and its encoding time on the CPU, medians.
 
 #import <Metal/Metal.h>
 #include <algorithm>
@@ -540,6 +544,49 @@ stagesCase(Mtl4Queue &queue, uint64_t &seq, id<MTLTexture> target) {
   return ordered;
 }
 
+// gw2 (#384), `stages` and DXMT_MTL4_RENDER_FENCE_ALL_STAGES: a slow render pass whose fragment
+// function writes the token and updates a fence only after its pre-raster stages, then a compute
+// reader waiting on that fence
+static uint32_t
+stagesUpdateCase(Mtl4Queue &queue, uint64_t &seq) {
+  id<MTLBuffer> data = newBuffer(64), out = newBuffer(4 * kRounds);
+  std::memset(out.contents, 0, 4 * kRounds);
+  id<MTLFence> fence = [g_device newFence]; // alive for the case
+  uint32_t ordered = 0;
+  for (uint32_t round = 0; round < kRounds; round++, seq++) {
+    armWriter(data, round + 1);
+    Draw writer(g_writer_fs, data, 0, g_scratch, 0);
+    Dispatch reader(g_reader, {data, out}, {1, 1, 1}, {1, 1, 1}, 4);
+    reader.buffers[1].offset = round * 4;
+    {
+      Mtl4Encoding encoding(queue, seq, bytesAllocator(), seq);
+      {
+        WMTRenderPassInfo info{};
+        info.colors[0].texture = H(g_writer_target);
+        info.colors[0].load_action = WMTLoadActionDontCare;
+        info.colors[0].store_action = WMTStoreActionDontCare;
+        info.default_raster_sample_count = 1;
+        info.render_target_width = kWriterSize;
+        info.render_target_height = kWriterSize;
+        auto encoder = encoding.renderCommandEncoder(info);
+        encoder.encodeCommands(writer.head());
+        encoder.updateFence(WMT::Fence{H(fence)}, WMTRenderStagePreRaster);
+        encoder.endEncoding();
+      }
+      {
+        auto encoder = encoding.computeCommandEncoder(false);
+        encoder.waitForFence(WMT::Fence{H(fence)});
+        encoder.encodeCommands(reader.head());
+        encoder.endEncoding();
+      }
+      encoding.commitOpen();
+    }
+    CHECK(finish(queue, seq), "stages update, chunk %llu: a GPU error", (unsigned long long)seq);
+    ordered += ((const uint32_t *)out.contents)[round] == round + 1;
+  }
+  return ordered;
+}
+
 // gw2 (#384), `relays`, on a queue with the part: a compute writer spins and writes the token into
 // the first of the two words the chunk's relay will copy between (Mtl4Queue::relayWord, asked before
 // the chunk is encoded) and updates fence A; then an encoder that only waits on A and updates B, whose
@@ -704,6 +751,58 @@ costChunk(Mtl4Queue &queue, uint64_t seq, id<MTLBuffer> out, id<MTLBuffer> steps
   queue.retire(seq);
 }
 
+// gw2 (#384): one aerodrome-sized chunk of 37 fenced render passes in two command buffers, for the
+// cost of DXMT_MTL4_RENDER_FENCE_ALL_STAGES=1 against narrow stage masks
+static void
+renderCostChunk(Mtl4Queue &queue, uint64_t seq, id<MTLTexture> target, id<MTLBuffer> data, id<MTLBuffer> out,
+                const std::vector<id<MTLFence>> &fences, Cost &cost) {
+  constexpr unsigned kPasses = 37, kSplit = 35;
+  std::vector<Draw> draws;
+  draws.reserve(kPasses);
+  for (unsigned e = 0; e < kPasses; e++)
+    draws.emplace_back(g_reader_vs, data, 0, out, uint64_t(e) * 4, true);
+  WMTRenderPassInfo info{};
+  info.colors[0].texture = H(target);
+  info.colors[0].load_action = WMTLoadActionDontCare;
+  info.colors[0].store_action = WMTStoreActionStore;
+  info.default_raster_sample_count = 1;
+  info.render_target_width = uint32_t(target.width);
+  info.render_target_height = uint32_t(target.height);
+  {
+    Mtl4Encoding encoding(queue, seq, bytesAllocator(), seq);
+    encoding.open();
+    auto start = std::chrono::steady_clock::now();
+    for (unsigned e = 0; e < kPasses; e++) {
+      if (e == kSplit)
+        encoding.commitOpen();
+      auto encoder = encoding.renderCommandEncoder(info);
+      if (e > 0)
+        encoder.waitForFence(WMT::Fence{H(fences[e - 1])}, WMTRenderStageFragment);
+      encoder.encodeCommands(draws[e].head());
+      if (e + 1 < kPasses)
+        encoder.updateFence(WMT::Fence{H(fences[e])}, WMTRenderStageFragment);
+      encoder.endEncoding();
+    }
+    encoding.commitOpen();
+    cost.encode_us.push_back(
+        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count()
+    );
+  }
+  auto &commits = queue.wait(seq);
+  bool ok = commits.size() == 2;
+  uint64_t first = ~0ull, last = 0;
+  for (auto *commit : commits) {
+    ok = ok && !commit->feedback.error && commit->gpuStartNs();
+    first = std::min(first, commit->gpuStartNs());
+    last = std::max(last, commit->gpuEndNs());
+  }
+  CHECK(ok, "render cost chunk %llu: %zu commits, or a GPU error, or no GPU times", (unsigned long long)seq,
+        commits.size());
+  if (ok)
+    cost.gpu_ms.push_back((last - first) / 1e6);
+  queue.retire(seq);
+}
+
 static double
 median(std::vector<double> v) {
   if (v.empty())
@@ -785,11 +884,36 @@ main() {
       // as the context: DXMT_MTL4_SHOWN_WAIT=write (the default) with mtl3, no part
       uint32_t present = presentCase(queue, mtl3, seq, !shownWaitWriteInEffect(true, true, queue.serialParts()));
       uint32_t stages = stagesCase(queue, seq, target);
+      uint32_t stages_update = stagesUpdateCase(queue, seq);
       CHECK(serialCount(metal4Section(), "barriers") == -1, "METAL4 has a serialize field without the switch");
       std::printf("RESULT without DXMT_MTL4_SERIALIZE (not checked), rounds of %u whose reader saw the token: %s; "
                   "across two command buffers %u, the second started before the first ended in %u; after a "
-                  "Metal 3 present without its wait %u; a vertex read behind a fragment-only fence wait %u\n",
-                  kRounds, pairsText(pairs).c_str(), two, overlapped, present, stages);
+                  "Metal 3 present without its wait %u; a vertex read behind a fragment-only fence wait %u; a "
+                  "compute read behind a pre-raster-only fence update %u\n",
+                  kRounds, pairsText(pairs).c_str(), two, overlapped, present, stages, stages_update);
+      queue.waitIdle();
+    }
+
+    // DXMT_MTL4_RENDER_FENCE_ALL_STAGES=1 (before any enableSerialize sets METAL4's serialize field)
+    {
+      Mtl4Queue queue(device, 4);
+      CHECK(queue.valid() && !queue.renderFenceAllStages() && !queue.serialParts(),
+            "all-stages: initial queue state");
+      queue.enableRenderFenceAllStages();
+      CHECK(queue.renderFenceAllStages() && !queue.serialParts(), "all-stages: enableRenderFenceAllStages");
+      metal4Section();
+      uint64_t seq = 1;
+      uint32_t wait_seen = stagesCase(queue, seq, target);
+      uint32_t update_seen = stagesUpdateCase(queue, seq);
+      CHECK(wait_seen == kRounds, "all-stages: the vertex read saw the token in %u of %u rounds", wait_seen, kRounds);
+      CHECK(update_seen == kRounds, "all-stages: the compute read saw the fragment token in %u of %u rounds",
+            update_seen, kRounds);
+      std::string section = metal4Section();
+      CHECK(section.find(" serialize=") == std::string::npos,
+            "all-stages: METAL4 has a serialize field without DXMT_MTL4_SERIALIZE: %s", section.c_str());
+      std::printf("with DXMT_MTL4_RENDER_FENCE_ALL_STAGES=1, vertex read behind fragment-only wait %u of %u, "
+                  "compute read behind pre-raster-only update %u of %u, no serialize field\n",
+                  wait_seen, kRounds, update_seen, kRounds);
       queue.waitIdle();
     }
 
@@ -865,12 +989,17 @@ main() {
       metal4Section();
       uint64_t seq = 1;
       uint32_t seen = stagesCase(queue, seq, target);
+      uint32_t update_seen = stagesUpdateCase(queue, seq);
       CHECK(seen == kRounds, "stages: the vertex read saw the token in %u of %u rounds", seen, kRounds);
+      CHECK(update_seen == kRounds, "stages: the compute read saw the fragment token in %u of %u rounds", update_seen,
+            kRounds);
       std::string section = metal4Section();
-      CHECK(serialCount(section, "stages") == kRounds, "stages: %ld widened, want %u (one wait a round)",
-            serialCount(section, "stages"), kRounds);
-      std::printf("with DXMT_MTL4_SERIALIZE=stages, a vertex read behind a fragment-only fence wait %u of %u\n", seen,
-                  kRounds);
+      CHECK(serialCount(section, "stages") == 2 * kRounds,
+            "stages: %ld widened, want %u (one wait and one update a round)", serialCount(section, "stages"),
+            2 * kRounds);
+      std::printf("with DXMT_MTL4_SERIALIZE=stages, a vertex read behind a fragment-only fence wait %u of %u, a "
+                  "compute read behind a pre-raster-only fence update %u of %u\n",
+                  seen, kRounds, update_seen, kRounds);
       queue.waitIdle();
     }
 
@@ -947,6 +1076,32 @@ main() {
                   "without, %.2f ms with DXMT_MTL4_SERIALIZE=%s; encoding %.0f us without, %.0f us with (medians)\n",
                   median(cost_off.gpu_ms), median(cost_on.gpu_ms), parts == kSerializeOne ? "1" : serializePartNames(parts).c_str(),
                   median(cost_off.encode_us), median(cost_on.encode_us));
+      off.waitIdle();
+      on.waitIdle();
+    }
+    // gw2 (#384): render-pass fence widening cost (DXMT_MTL4_RENDER_FENCE_ALL_STAGES=1)
+    {
+      Mtl4Queue off(device, 4), on(device, 4);
+      CHECK(off.valid() && on.valid(), "render cost queues");
+      on.enableRenderFenceAllStages();
+      td.width = td.height = 128;
+      id<MTLTexture> render_target = [g_device newTextureWithDescriptor:td];
+      id<MTLBuffer> data = newBuffer(16), out = newBuffer(37 * 4);
+      *(uint32_t *)data.contents = 1;
+      std::vector<id<MTLFence>> fences;
+      fences.reserve(36);
+      for (unsigned i = 0; i < 36; i++)
+        fences.push_back([g_device newFence]);
+      Cost cost_off, cost_on;
+      for (uint64_t seq = 1; seq <= 40; seq++) {
+        renderCostChunk(off, seq, render_target, data, out, fences, cost_off);
+        renderCostChunk(on, seq, render_target, data, out, fences, cost_on);
+      }
+      std::printf("RESULT cost, 40 chunks each of 37 fenced render passes in 2 command buffers: GPU span %.2f ms "
+                  "without, %.2f ms with DXMT_MTL4_RENDER_FENCE_ALL_STAGES=1; encoding %.0f us without, %.0f us "
+                  "with (medians)\n",
+                  median(cost_off.gpu_ms), median(cost_on.gpu_ms), median(cost_off.encode_us),
+                  median(cost_on.encode_us));
       off.waitIdle();
       on.waitIdle();
     }

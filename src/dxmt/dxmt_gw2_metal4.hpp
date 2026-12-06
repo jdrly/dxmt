@@ -45,6 +45,12 @@ bool mtl4PresentFences();
 // For the startup line and the device-error line: "0", "1", or "unused" (on without mtl3 on Metal 4)
 const char *mtl4PresentFencesState();
 
+// gw2 (#384): DXMT_MTL4_RENDER_FENCE_ALL_STAGES=1 (exactly), read once per process. Off by default
+// (ADR 0007, ADR 0025). On Metal 4, every render pass (render, clear, resolve, Metal 4 present)
+// waits on its fences before all render stages and updates them after all render stages
+// (Mtl4RenderEncoder::kAllStages), with no diagnostic warning and no serialize counter.
+bool mtl4RenderFenceAllStages();
+
 // gw2 (#382, #384): DXMT_MTL4_SERIALIZE's parts (dxmt_gw2_serialize.hpp's SerializePart bits), read
 // once per process. A diagnostic, off by default: each part orders one class of Metal 4 work
 // (gw2::Mtl4Queue::enableSerialize). The `present` part, with DXMT_MTL4_PRESENT=mtl3, turns
