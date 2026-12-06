@@ -161,6 +161,105 @@ extern const char *const kRefuseNames[kRefuseCount];
 enum class Aspect : uint8_t { Color, Depth, Stencil, Count };
 constexpr unsigned kAspectCount = (unsigned)Aspect::Count;
 
+// gw2 (#389): bitmask of depth (1) and stencil (2) planes, matching DepthStencilPlanarFlags.
+constexpr uint8_t kDepthPlane = 1;
+constexpr uint8_t kStencilPlane = 2;
+
+// gw2 (#389): which depth/stencil planes a D3D11_DEPTH_STENCIL_DESC tests or writes.
+// D3D11_COMPARISON_ALWAYS is 8, D3D11_STENCIL_OP_KEEP is 1, D3D11_DEPTH_WRITE_MASK_ZERO is 0.
+constexpr uint8_t
+depthStencilPlanesUsed(bool depth_enable, uint32_t depth_write_mask, uint32_t depth_func, bool stencil_enable,
+                       uint8_t stencil_write_mask, uint32_t front_func, uint32_t front_depth_fail, uint32_t front_pass,
+                       uint32_t back_func, uint32_t back_depth_fail, uint32_t back_pass) {
+  constexpr uint32_t kComparisonAlways = 8;
+  constexpr uint32_t kStencilOpKeep = 1;
+  uint8_t used = 0;
+  if (depth_enable && (depth_write_mask != 0 || depth_func != kComparisonAlways))
+    used |= kDepthPlane;
+  auto face_uses = [&](uint32_t func, uint32_t depth_fail, uint32_t pass) {
+    return func != kComparisonAlways ||
+           (stencil_write_mask != 0 && (depth_fail != kStencilOpKeep || pass != kStencilOpKeep));
+  };
+  if (stencil_enable &&
+      (face_uses(front_func, front_depth_fail, front_pass) || face_uses(back_func, back_depth_fail, back_pass)))
+    used |= kStencilPlane;
+  return used;
+}
+
+template <typename D3D11DepthStencilDesc>
+constexpr uint8_t
+depthStencilPlanesUsed(const D3D11DepthStencilDesc &d) {
+  return depthStencilPlanesUsed(
+      d.DepthEnable != 0, uint32_t(d.DepthWriteMask), uint32_t(d.DepthFunc), d.StencilEnable != 0,
+      uint8_t(d.StencilWriteMask), uint32_t(d.FrontFace.StencilFunc), uint32_t(d.FrontFace.StencilDepthFailOp),
+      uint32_t(d.FrontFace.StencilPassOp), uint32_t(d.BackFace.StencilFunc), uint32_t(d.BackFace.StencilDepthFailOp),
+      uint32_t(d.BackFace.StencilPassOp)
+  );
+}
+
+// gw2 (#389): whether a clear (same view, same depth plane, covering width/height/layers)
+// overwrites the entire colour store of an earlier render pass.
+constexpr bool
+colorStoreOverwrittenByClear(const void *render_view, bool render_stores, uint32_t render_depth_plane,
+                             uint32_t render_width, uint32_t render_height, uint32_t render_array_length,
+                             const void *clear_view, uint32_t clear_depth_plane, uint32_t clear_width,
+                             uint32_t clear_height, uint32_t clear_array_length) {
+  if (!render_view || !render_stores || render_view != clear_view)
+    return false;
+  if (render_depth_plane != clear_depth_plane)
+    return false;
+  if (clear_width < render_width || clear_height < render_height)
+    return false;
+  uint32_t render_layers = render_array_length ? render_array_length : 1u;
+  uint32_t clear_layers = clear_array_length ? clear_array_length : 1u;
+  return clear_layers >= render_layers;
+}
+
+// gw2 (#389): mark colour slots of `render` whose store is overwritten by a standalone Clear encoder.
+template <typename Render, typename Clear, typename StoresFn>
+inline void
+markDeadColorStoreByClear(Render *render, const Clear *clear, StoresFn &&stores) {
+  unsigned count = render->render_target_count < render->colors.size() ? render->render_target_count
+                                                                       : unsigned(render->colors.size());
+  for (unsigned i = 0; i < count; i++) {
+    auto &color = render->colors[i];
+    if (colorStoreOverwrittenByClear(
+            color.attachment.ptr(), stores(color.store_action), color.depth_plane, render->render_target_width,
+            render->render_target_height, render->render_target_array_length, clear->attachment.ptr(), 0,
+            clear->width, clear->height, clear->array_length
+        ))
+      render->gw2_dead_color_store |= uint8_t(1u << i);
+  }
+}
+
+// gw2 (#389): mark colour slots of `r0` whose store is overwritten by a clear folded into `r1`'s load.
+template <typename Render, typename StoresFn, typename ClearsFn>
+inline void
+markDeadColorStoreByRender(Render *r0, const Render *r1, StoresFn &&stores, ClearsFn &&clears) {
+  unsigned count0 = r0->render_target_count < r0->colors.size() ? r0->render_target_count
+                                                                : unsigned(r0->colors.size());
+  unsigned count1 = r1->render_target_count < r1->colors.size() ? r1->render_target_count
+                                                                : unsigned(r1->colors.size());
+  for (unsigned i = 0; i < count0; i++) {
+    auto &a0 = r0->colors[i];
+    if (!a0.attachment || !stores(a0.store_action))
+      continue;
+    for (unsigned k = 0; k < count1; k++) {
+      auto &a1 = r1->colors[k];
+      if (!clears(a1.load_action))
+        continue;
+      if (colorStoreOverwrittenByClear(
+              a0.attachment.ptr(), true, a0.depth_plane, r0->render_target_width, r0->render_target_height,
+              r0->render_target_array_length, a1.attachment.ptr(), a1.depth_plane, r1->render_target_width,
+              r1->render_target_height, r1->render_target_array_length
+          )) {
+        r0->gw2_dead_color_store |= uint8_t(1u << i);
+        break;
+      }
+    }
+  }
+}
+
 // The encode thread's counters (ArgumentEncodingContext).
 struct EncodeCounters {
   bool on = statsEnabled(); // DXMT_STATS, cached: off, nothing is counted
@@ -174,7 +273,46 @@ struct EncodeCounters {
   uint32_t refuse[kRefuseCount] = {};
   uint64_t load_bytes[kAspectCount] = {};
   uint64_t store_bytes[kAspectCount] = {};
+  // gw2 (#389): colour stores overwritten by a later clear, unused depth/stencil attachment bytes,
+  // and render passes carrying each depth/stencil plane
+  uint64_t dead_store_color_bytes = 0;
+  uint64_t unused_depth_bytes = 0;
+  uint64_t unused_stencil_bytes = 0;
+  uint32_t depth_passes = 0;
+  uint32_t stencil_passes = 0;
   uint32_t chunk_encoders = 0; // encoders of the chunk being flushed
+
+  // gw2 (#389): count one render pass's colour attachment and whether its store is overwritten by a clear
+  void
+  countColorAttachment(uint64_t bytes, bool loads, bool stores, bool dead_store, uint64_t resolve_bytes) {
+    if (loads)
+      load_bytes[(unsigned)Aspect::Color] += bytes;
+    if (stores) {
+      store_bytes[(unsigned)Aspect::Color] += bytes;
+      if (dead_store)
+        dead_store_color_bytes += bytes;
+    }
+    store_bytes[(unsigned)Aspect::Color] += resolve_bytes;
+  }
+
+  // gw2 (#389): count one render pass's depth or stencil plane, its pass count, and unused bytes
+  // (a plane whose load_action is Clear performs the clear, so it isn't counted as unused)
+  void
+  countDepthStencilPlane(Aspect aspect, uint64_t bytes, bool loads, bool stores, bool clears, bool used) {
+    if (loads)
+      load_bytes[(unsigned)aspect] += bytes;
+    if (stores)
+      store_bytes[(unsigned)aspect] += bytes;
+    uint64_t unused = (!used && !clears) ? (loads ? bytes : 0) + (stores ? bytes : 0) : 0;
+    if (aspect == Aspect::Depth) {
+      depth_passes++;
+      unused_depth_bytes += unused;
+    } else if (aspect == Aspect::Stencil) {
+      stencil_passes++;
+      unused_stencil_bytes += unused;
+    }
+  }
+
   // Adds the chunk's counters to the shared totals and clears them (end of flushCommands).
   void publishChunk();
 };

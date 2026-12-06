@@ -698,6 +698,7 @@ ArgumentEncodingContext::startRenderPass(
   encoder_info->allocated_argbuf_mapping = gpu_buffer_contents;
   encoder_current = encoder_info;
   gw2_pass_depth_ = nullptr; // gw2 (#2): gw2NotePassDepth sets it once the pass has its attachments
+  encoder_info->gw2_ds_used = dsv_planar_flags; // gw2 (#389): internal passes assume attached planes used; D3D11 clears it
 
   currentFrameStatistics().render_pass_count++;
 
@@ -992,32 +993,49 @@ gw2PixelBytes(TextureView *view, gw2::Aspect aspect) {
   return uint64_t(texel) * std::max(texture->sampleCount(), 1u);
 }
 
-// gw2 (#4): ENCODE's loadMB/storeMB for one render pass: the render area times each attachment's
-// pixel size, for a Load action and for a store (a resolve adds the resolved target).
+// gw2 (#4, #389): whether a store action writes the attachment itself
+static bool
+gw2StoresAttachment(WMTStoreAction store) {
+  return store == WMTStoreActionStore || store == WMTStoreActionStoreAndMultisampleResolve;
+}
+
+// gw2 (#4, #389): ENCODE's loadMB/storeMB, deadstoreMB, unusedMB and passes for one render pass:
+// the render area times each attachment's pixel size, for a Load action and for a store (a resolve
+// adds the resolved target).
 void
 ArgumentEncodingContext::gw2CountAttachments(RenderEncoderData *data) {
   uint64_t area = uint64_t(data->render_target_width) * data->render_target_height *
                   std::max<uint32_t>(data->render_target_array_length, 1);
-  auto count = [&](TextureView *view, WMTLoadAction load, WMTStoreAction store, gw2::Aspect aspect) {
-    uint64_t bytes = area * gw2PixelBytes(view, aspect);
-    if (load == WMTLoadActionLoad)
-      gw2_enc_.load_bytes[(unsigned)aspect] += bytes;
-    if (store == WMTStoreActionStore || store == WMTStoreActionStoreAndMultisampleResolve)
-      gw2_enc_.store_bytes[(unsigned)aspect] += bytes;
-  };
-  for (auto &color : data->colors) {
+  for (unsigned i = 0; i < data->colors.size(); i++) {
+    auto &color = data->colors[i];
     if (!color.attachment)
       continue;
-    count(color.attachment.ptr(), color.load_action, color.store_action, gw2::Aspect::Color);
+    uint64_t bytes = area * gw2PixelBytes(color.attachment.ptr(), gw2::Aspect::Color);
+    uint64_t resolve_bytes = 0;
     if (color.resolve_attachment && (color.store_action == WMTStoreActionMultisampleResolve ||
                                      color.store_action == WMTStoreActionStoreAndMultisampleResolve))
-      gw2_enc_.store_bytes[(unsigned)gw2::Aspect::Color] +=
-          area * gw2PixelBytes(color.resolve_attachment.ptr(), gw2::Aspect::Color);
+      resolve_bytes = area * gw2PixelBytes(color.resolve_attachment.ptr(), gw2::Aspect::Color);
+    gw2_enc_.countColorAttachment(
+        bytes, color.load_action == WMTLoadActionLoad, gw2StoresAttachment(color.store_action),
+        (data->gw2_dead_color_store & (1u << i)) != 0, resolve_bytes
+    );
   }
-  if (data->depth.attachment)
-    count(data->depth.attachment.ptr(), data->depth.load_action, data->depth.store_action, gw2::Aspect::Depth);
-  if (data->stencil.attachment)
-    count(data->stencil.attachment.ptr(), data->stencil.load_action, data->stencil.store_action, gw2::Aspect::Stencil);
+  if (data->depth.attachment) {
+    uint64_t bytes = area * gw2PixelBytes(data->depth.attachment.ptr(), gw2::Aspect::Depth);
+    gw2_enc_.countDepthStencilPlane(
+        gw2::Aspect::Depth, bytes, data->depth.load_action == WMTLoadActionLoad,
+        gw2StoresAttachment(data->depth.store_action), data->depth.load_action == WMTLoadActionClear,
+        (data->gw2_ds_used & gw2::kDepthPlane) != 0
+    );
+  }
+  if (data->stencil.attachment) {
+    uint64_t bytes = area * gw2PixelBytes(data->stencil.attachment.ptr(), gw2::Aspect::Stencil);
+    gw2_enc_.countDepthStencilPlane(
+        gw2::Aspect::Stencil, bytes, data->stencil.load_action == WMTLoadActionLoad,
+        gw2StoresAttachment(data->stencil.store_action), data->stencil.load_action == WMTLoadActionClear,
+        (data->gw2_ds_used & gw2::kStencilPlane) != 0
+    );
+  }
 }
 
 // gw2 (#153): every attachment the pass info names (colors, resolves, depth, stencil) is in the device's
@@ -2036,6 +2054,8 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
         render->depth.store_action = WMTStoreActionDontCare;
       if (clear->clear_dsv & 2 && render->stencil.attachment == clear->attachment)
         render->stencil.store_action = WMTStoreActionDontCare;
+      if (gw2_enc_.on && !clear->clear_dsv)
+        gw2::markDeadColorStoreByClear(render, clear, gw2StoresAttachment); // gw2 (#389)
     }
     if (former->type == EncoderType::Render && latter->type == EncoderType::Resolve) {
       auto render = reinterpret_cast<RenderEncoderData *>(former);
@@ -2121,6 +2141,7 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
       );
       r1->gw2_checkpoint |= r0->gw2_checkpoint;
       r1->gw2_shown_wait |= r0->gw2_shown_wait; // gw2 (#271)
+      r1->gw2_ds_used |= r0->gw2_ds_used; // gw2 (#389)
 
       currentFrameStatistics().render_pass_optimized++;
       r0->~RenderEncoderData();
@@ -2129,6 +2150,10 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
 
       return DXMT_ENCODER_LIST_OP_SYNCHRONIZE;
     }
+    if (gw2_enc_.on)
+      gw2::markDeadColorStoreByRender( // gw2 (#389)
+          r0, r1, gw2StoresAttachment, [](WMTLoadAction l) { return l == WMTLoadActionClear; }
+      );
   }
 
   if (hasDataDependency(latter, former)) {
@@ -2432,6 +2457,7 @@ SimpleCommandContext<ArgumentEncodingContext>::setDepthStencilAttachment(
     encoder->stencil.store_action = WMTStoreActionStore;
   }
   encoder->dsv_planar_flags = dsv_flag;
+  encoder->gw2_ds_used = dsv_flag; // gw2 (#389): ClearRTV writes the planes it attaches
   encoder->render_target_width = std::min<uint32_t>(encoder->render_target_width, texture->width(viewId));
   encoder->render_target_height = std::min<uint32_t>(encoder->render_target_height, texture->height(viewId));
   encoder->render_target_array_length = texture->arrayLength(viewId);
