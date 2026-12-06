@@ -35,6 +35,8 @@ counter g_draws, g_dispatches, g_tile, g_pso, g_use_resource, g_blit_cmds;
 counter g_enc[kEncCount];
 counter g_refuse[kRefuseCount];
 counter g_load[kAspectCount], g_store[kAspectCount];
+counter g_dead_store_color, g_unused_depth, g_unused_stencil; // gw2 (#389)
+counter g_depth_passes, g_stencil_passes;                     // gw2 (#389)
 counter g_chunks, g_chunk_encoders;
 counter g_d24_bias, g_d24_slope; // gw2 (#266): from the immediate context (FrontCounters)
 std::atomic<uint32_t> g_chunk_encoders_max{0};
@@ -119,6 +121,11 @@ encodeSection(double, uint32_t frames) {
   for (unsigned i = (unsigned)Refuse::Target; i < kRefuseCount; i++)
     out += std::format("{}{}:{:.1f}", i == (unsigned)Refuse::Target ? "" : ",", kRefuseNames[i], take(g_refuse[i]) / f);
   out += std::format(" d24bias={:.1f} d24slope={:.1f}", take(g_d24_bias) / f, take(g_d24_slope) / f);
+  out += std::format(
+      " deadstoreMB=color:{:.1f} unusedMB=depth:{:.1f},stencil:{:.1f} passes=depth:{:.1f},stencil:{:.1f}",
+      take(g_dead_store_color) / 1e6 / f, take(g_unused_depth) / 1e6 / f, take(g_unused_stencil) / 1e6 / f,
+      take(g_depth_passes) / f, take(g_stencil_passes) / f
+  );
   return out;
 }
 
@@ -175,6 +182,11 @@ EncodeCounters::publishChunk() {
     add(g_load[i], load_bytes[i]);
     add(g_store[i], store_bytes[i]);
   }
+  add(g_dead_store_color, dead_store_color_bytes);
+  add(g_unused_depth, unused_depth_bytes);
+  add(g_unused_stencil, unused_stencil_bytes);
+  add(g_depth_passes, depth_passes);
+  add(g_stencil_passes, stencil_passes);
   g_chunks.fetch_add(1, std::memory_order_relaxed);
   add(g_chunk_encoders, chunk_encoders);
   // one producer (the encode thread); the drain resets it to 0

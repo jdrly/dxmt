@@ -5069,6 +5069,7 @@ public:
         auto pool = WMT::MakeAutoreleasePool();
         uint32_t dsv_planar_flags = DepthStencilPlanarFlags(dsv.PixelFormat);
         auto& info = *ctx.startRenderPass(dsv_planar_flags, dsv.ReadOnlyFlags, rtvs.size(), *encoder_argbuf_size.get());
+        info.gw2_ds_used = 0; // gw2 (#389): PreDraw marks each plane a draw's depth-stencil state uses
 
         for (auto &rtv : rtvs.span()) {
           if (rtv.PixelFormat == WMTPixelFormatInvalid) {
@@ -5433,6 +5434,11 @@ public:
         cmd.type = WMTRenderCommandSetDSSO;
         cmd.dsso = state->GetDepthStencilState(encoder->dsv_planar_flags);
         cmd.stencil_ref = stencil_ref;
+        if (enc.gw2StatsEnabled()) { // gw2 (#389)
+          D3D11_DEPTH_STENCIL_DESC desc;
+          state->GetDesc(&desc);
+          encoder->gw2_ds_used |= gw2::depthStencilPlanesUsed(desc);
+        }
       });
     }
     if (dirty_state.any(DirtyState::RasterizerState)) {

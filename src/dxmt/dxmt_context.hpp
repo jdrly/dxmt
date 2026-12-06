@@ -221,6 +221,8 @@ struct RenderEncoderData : EncoderData {
   bool use_tessellation = 0;
   bool use_geometry = 0;
   bool use_emulated_so = 0;
+  uint8_t gw2_ds_used = 0;          // gw2 (#389): depth (1) / stencil (2) planes used by a draw in this pass
+  uint8_t gw2_dead_color_store = 0; // gw2 (#389): colour slots whose store is overwritten by a later clear
   TileBarrierPSOKey tile_barrier_pso_key = {};
   WMT::RenderPipelineState last_pso = {};
   // gw2 (#30): the pipeline this encoder's command list has bound last through bindDrawPipeline, or
@@ -934,6 +936,8 @@ public:
 
   // gw2 (#3): DXMT_PRESENT_SPLIT, for the startup line
   bool presentSplit() const { return present_split_; }
+  // gw2 (#389): DXMT_STATS, cached on the encode thread
+  bool gw2StatsEnabled() const { return gw2_enc_.on; }
 
   void
   $$setEncodingContext(uint64_t seq_id, uint64_t frame_id);
