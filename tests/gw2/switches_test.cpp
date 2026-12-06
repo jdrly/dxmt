@@ -682,6 +682,30 @@ testMtl4RenderFenceAllStages() {
   }
 }
 
+// gw2 (#371): DXMT_LAYER_ALPHA, declared as dxmt_gw2_present.cpp declares it:
+// `1` only, off by default, listed on the startup line (`0` or `1`), and the Presenter log line
+// for each state.
+static void
+testLayerAlpha() {
+  for (auto &input : kInputs) {
+    Env env;
+    if (input)
+      env.vars["DXMT_LAYER_ALPHA"] = *input;
+    sw::Registry registry(env.source());
+    sw::Switch<bool> layer_alpha{"DXMT_LAYER_ALPHA", false, sw::legacy::exactlyOne, sw::Line::Listed, registry};
+    const bool want = input && *input == "1";
+    CHECK_EQ(layer_alpha(), want, "DXMT_LAYER_ALPHA=" + show(input));
+    CHECK_EQ(sw::startupLine(registry, {}),
+             std::string("DXMT_LAYER_ALPHA=") + (want ? "1" : "0"),
+             "startup line, " + show(input));
+  }
+  CHECK_EQ(gw2::presentLayerOpaqueLine(true), std::string("Presenter: layer opaque=1"), "opaque line");
+  CHECK_EQ(gw2::presentLayerOpaqueLine(true).find("DXMT_LAYER_ALPHA") == std::string::npos, true,
+           "opaque line has no DXMT_LAYER_ALPHA");
+  CHECK_EQ(gw2::presentLayerOpaqueLine(false), std::string("Presenter: layer opaque=0 (DXMT_LAYER_ALPHA=1)"),
+           "alpha line");
+}
+
 int
 main() {
   testPresentDeadlineRange();
@@ -690,6 +714,7 @@ main() {
   testMtl4ShownWait();
   testMtl4Serialize();
   testMtl4RenderFenceAllStages();
+  testLayerAlpha();
   testMigratedGrammars();
   testReadSequences();
   testRequestedVsEffective();

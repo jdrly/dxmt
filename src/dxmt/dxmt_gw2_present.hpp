@@ -24,6 +24,18 @@ bool presentNoDrawable();
 // gw2 (#324): DXMT_PRESENT_SKIP_NIL, =1 only, read once per process
 bool presentSkipNil();
 
+// gw2 (#371): DXMT_LAYER_ALPHA, =1 only, off by default. On, the presenter sets
+// layer_props_.opaque = false so a transparent overlay's premultiplied alpha composites over what
+// is behind the window. Read at swap chain creation.
+bool presentLayerAlpha();
+// gw2 (#371): the log line Presenter::Presenter writes at swap chain creation.
+inline std::string
+presentLayerOpaqueLine(bool opaque) {
+  return opaque ? "Presenter: layer opaque=1" : "Presenter: layer opaque=0 (DXMT_LAYER_ALPHA=1)";
+}
+// gw2 (#371): Presenter::Presenter: applies DXMT_LAYER_ALPHA to layer_props_.opaque and logs it.
+void presentApplyLayerOpaque(bool &opaque);
+
 // Finish thread: a command buffer of `frame` ended on the GPU at gpu_end_ns (GPUEndTime, ns).
 void presentGpuEnd(uint64_t frame, uint64_t gpu_end_ns);
 

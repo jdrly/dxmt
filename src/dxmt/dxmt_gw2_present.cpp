@@ -92,6 +92,8 @@ std::atomic<double> g_limiter_ms = 0;
 
 // gw2 (#324): =1 only (exactly "1"), off by default
 sw::Switch<bool> kPresentSkipNil{"DXMT_PRESENT_SKIP_NIL", false, sw::legacy::exactlyOne};
+// gw2 (#371): =1 only (exactly "1"), off by default
+sw::Switch<bool> kLayerAlpha{"DXMT_LAYER_ALPHA", false, sw::legacy::exactlyOne};
 // gw2 (#324): presents whose layer gave no drawable since the last PRESENT line
 std::atomic<uint64_t> g_no_drawable{0};
 
@@ -307,6 +309,18 @@ bool
 presentSkipNil() {
   static const bool on = kPresentSkipNil();
   return on;
+}
+
+bool
+presentLayerAlpha() {
+  return kLayerAlpha();
+}
+
+void
+presentApplyLayerOpaque(bool &opaque) {
+  if (presentLayerAlpha())
+    opaque = false;
+  Logger::info(presentLayerOpaqueLine(opaque));
 }
 
 bool
