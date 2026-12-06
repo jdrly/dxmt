@@ -1397,12 +1397,11 @@ left to that scope in `PACE`, and the 1 in 64 timing, scaled, lands near the tru
 `PACE` taking the same interval. Since #150 it also checks the clock's floor (an empty interval reads 0
 on average, though the clock steps 100 ns), that a buffer's `Map` reads the clock twice a timed call
 (the shim counts `QueryPerformanceCounter` calls) with `MAP` and `PACE` on the same interval, and that
-a texture's `Map` is still timed on every call at scale 1. Since #390 it also checks one blocking
-staging `Map` alongside 1,000 fast-path maps in the same presenting-thread frame (both when the
-staging call lands on a sampled draw and on an unsampled draw: `map=` stays within 10% of the real
-total and matches `MAP`), `UpdateScope::beginCopy()`'s separate map and `dcb.copy` timing (three
-clock reads per timed update, `MAP` `calls=` unchanged, `MAP` `ms=` equal to `PACE` `map=`), and
-`Api::Set`'s 1 in 64 sampling.
+a texture's `Map` is still timed on every call at scale 1. Since #390 it also checks one unsampled
+staging `Map` alongside 1,000 sampled fast-path maps in the same presenting-thread frame (`map=`
+stays within 10% of the real total and matches `MAP`, with two clock reads for the staging call),
+`UpdateScope::beginCopy()`'s separate map and `dcb.copy` timing (three clock reads per timed update,
+`MAP` `calls=` unchanged, `MAP` `ms=` equal to `PACE` `map=`), and `Api::Set`'s 1 in 64 sampling.
 
 `create_line_test.cpp` (pure, #202) checks the `CREATE` line's counting: the size classes at their
 edges, the buffer usage split, the render and depth targets, and the texture bytes estimate (mip
