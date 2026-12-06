@@ -1,5 +1,5 @@
 // gw2-test: pure
-// gw2-build: clang++ -std=c++20 -Itests/gw2/shim -Isrc/dxmt tests/gw2/update_scope_test.cpp src/dxmt/dxmt_gw2_stats.cpp src/dxmt/dxmt_gw2_switches.cpp -o $OUT
+// gw2-build: clang++ -std=c++20 -Itests/gw2/shim -Isrc/dxmt tests/gw2/update_scope_test.cpp src/dxmt/dxmt_gw2_stats.cpp src/dxmt/dxmt_gw2_map.cpp src/dxmt/dxmt_gw2_switches.cpp -o $OUT
 //
 // gw2 (#145): host-side test of gw2::UpdateScope, the counting of an UpdateSubresource that the
 // immediate context handles in one call, without its Map and Unmap. MAP and PACE must count what the
@@ -7,17 +7,36 @@
 // their counts whichever way the update is made), and both lines must take the one timed interval.
 // gw2 (#150): a Map's MapScope takes its ApiScope's interval (two clock reads a timed call), and the
 // clock's floor makes an empty interval read 0 on average. Simulated Win32 threads (shim/windows.h).
+// gw2 (#390): a blocking staging Map is timed every time at scale 1 alongside 1,000 fast-path maps
+// in the same frame; UpdateScope::beginCopy times the copy phase into dcb.copy and PACE's map
+// without inflating MAP calls=; Api::Set samples 1 in 64.
 // Run it on the Mac:
 //
 //   clang++ -std=c++20 -Itests/gw2/shim -Isrc/dxmt tests/gw2/update_scope_test.cpp \
-//     src/dxmt/dxmt_gw2_stats.cpp src/dxmt/dxmt_gw2_switches.cpp -o /tmp/update_scope_test && /tmp/update_scope_test
+//     src/dxmt/dxmt_gw2_stats.cpp src/dxmt/dxmt_gw2_map.cpp src/dxmt/dxmt_gw2_switches.cpp -o /tmp/update_scope_test && /tmp/update_scope_test
 
 #include "dxmt_gw2_map.hpp"
+#include "log/log.hpp"
 #include <windows.h>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <string>
+#include <thread>
+
+namespace dxmt::gw2 {
+// Stubs for dxmt_dynamic.cpp symbols referenced by dxmt_gw2_map.cpp's MAP section.
+RenameQueues
+renameQueues() {
+  return {};
+}
+uint32_t
+renameTrimAge() {
+  return 0;
+}
+} // namespace dxmt::gw2
 
 using namespace dxmt::gw2;
 
@@ -31,10 +50,26 @@ static int failures = 0;
   } while (0)
 
 constexpr unsigned kDefCb = (unsigned)MapKind::DefCb;
+constexpr unsigned kCb = (unsigned)MapKind::Cb;
+constexpr unsigned kStaging = (unsigned)MapKind::Staging;
+constexpr unsigned kRead = (unsigned)MapOp::Read;
 constexpr unsigned kDiscard = (unsigned)MapOp::Discard;
 constexpr unsigned kNoOverwrite = (unsigned)MapOp::NoOverwrite;
 constexpr unsigned kUnmap = (unsigned)MapOp::Unmap;
+constexpr unsigned kCopy = (unsigned)MapOp::Copy;
 constexpr unsigned kMap = (unsigned)Api::Map;
+constexpr unsigned kSet = (unsigned)Api::Set;
+
+static uint32_t
+peekDraw(const ApiThread &t) {
+  uint32_t x = t.sample_state;
+  if (!x)
+    x = (t.tid.load(std::memory_order_relaxed) * 2654435761u) | 1u;
+  x ^= x << 13;
+  x ^= x >> 17;
+  x ^= x << 5;
+  return x;
+}
 
 // The nested path, which the base context's UpdateSubresource1 still takes: Map, then Unmap, each with
 // its own ApiScope and MapScope (d3d11_context_impl.cpp).
@@ -222,6 +257,222 @@ main() {
     int64_t ns = spun.ns[(unsigned)MapKind::Tex][(unsigned)MapOp::Write];
     CHECK(ns > 0.8 * kCalls * 1000 && ns <= wall);
     otherDrain();
+  }
+
+  // gw2 (#390): one blocking staging Map (unscaled) and 1,000 fast-path buffer maps (sampled 1 in
+  // 64, scaled) in the same presenting-thread frame. Tested twice: once positioned so the staging
+  // Map's draw WOULD have been sampled (would have multiplied 30 ms by 64 = 1,920 ms before #390),
+  // and once on an unsampled draw (would have dropped the 30 ms wait before #390).
+  {
+    fake::tid = 42;
+    takeThreadInterval(); // mark this thread as the presenting thread
+    ApiThreadCache cache;
+    ApiThread &t = cache.get();
+    constexpr int kFastBefore = 500, kFastAfter = 500;
+    constexpr int kWaitMs = 30;
+    for (bool want_sample_hit : {true, false}) {
+      // Advance sample_state so that after kFastBefore fast-path draws, the next draw would
+      // match want_sample_hit if staging Map drew from the sampler.
+      for (int tries = 0; tries < 10000; tries++) {
+        ApiThread probe;
+        probe.tid.store(t.tid.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        probe.sample_state = t.sample_state;
+        for (int i = 0; i < kFastBefore; i++)
+          probe.draw();
+        if (((peekDraw(probe) >> (32 - sampleBits(Api::Map))) == 0) == want_sample_hit)
+          break;
+        t.draw();
+      }
+
+      MapCounters c;
+      takeThreadInterval();
+      int64_t real_ns = 0;
+      {
+        int64_t t0 = nowNs();
+        for (int i = 0; i < kFastBefore; i++) {
+          ApiScope api(Api::Map, true, &cache);
+          MapScope map(c, MapKind::Cb, MapOp::Discard, api);
+        }
+        real_ns += nowNs() - t0;
+      }
+      uint64_t staging_reads0 = fake::qpc_reads;
+      int64_t staging_t0 = nowNs();
+      {
+        // Non-fast-path (staging): Map passes sampled=false since #390.
+        ApiScope api(Api::Map, false, &cache);
+        MapScope map(c, MapKind::Staging, MapOp::Read, api);
+        std::this_thread::sleep_for(std::chrono::milliseconds(kWaitMs));
+      }
+      int64_t staging_wall = nowNs() - staging_t0;
+      uint64_t staging_reads = fake::qpc_reads - staging_reads0 - 2; // minus staging_t0 and staging_wall reads
+      real_ns += staging_wall;
+      {
+        int64_t t0 = nowNs();
+        for (int i = 0; i < kFastAfter; i++) {
+          ApiScope api(Api::Map, true, &cache);
+          MapScope map(c, MapKind::Cb, MapOp::Discard, api);
+        }
+        real_ns += nowNs() - t0;
+      }
+
+      ThreadInterval iv = takeThreadInterval();
+      int64_t pace_map_ns = iv.api.ns[kMap];
+      int64_t staging_ns = c.ns[kStaging][kRead];
+      int64_t fast_ns = c.ns[kCb][kDiscard];
+      CHECK(iv.api.calls[kMap] == kFastBefore + 1 + kFastAfter);
+      CHECK(c.calls[kStaging][kRead] == 1);
+      CHECK(c.calls[kCb][kDiscard] == kFastBefore + kFastAfter);
+      CHECK(staging_reads == 2); // shared between ApiScope and MapScope
+      CHECK(pace_map_ns == staging_ns + fast_ns);
+      CHECK(staging_ns >= int64_t(0.9 * kWaitMs * 1'000'000) && staging_ns <= staging_wall);
+      double err = std::fabs(double(pace_map_ns - real_ns)) / double(real_ns);
+      CHECK(err <= 0.10);
+      std::printf("staging+1000 fast (hit=%d): map=%.2f ms, real=%.2f ms (err=%.1f%%)\n", int(want_sample_hit),
+                  pace_map_ns / 1e6, real_ns / 1e6, err * 100.0);
+    }
+  }
+
+  // gw2 (#390): UpdateScope::beginCopy() separates map time (dcb.discard) and copy time (dcb.copy)
+  // on one 1-in-64 draw (3 clock reads per timed update), adds both to PACE's map, and keeps MAP
+  // calls= at 2 per update (discard + unmap, not copy).
+  {
+    fake::tid = 7;
+    ApiThreadCache cache;
+    MapCounters c;
+    otherDrain();
+    for (int i = 0; i < 1000; i++) {
+      UpdateScope u(c, MapKind::DefCb, i % 4 ? MapOp::Discard : MapOp::NoOverwrite, cache);
+      u.beginCopy();
+    }
+    ApiTotals pace = otherDrain();
+    CHECK(pace.calls[kMap] == 2000);
+    CHECK(c.calls[kDefCb][kDiscard] == 750);
+    CHECK(c.calls[kDefCb][kNoOverwrite] == 250);
+    CHECK(c.calls[kDefCb][kUnmap] == 1000);
+    CHECK(c.calls[kDefCb][kCopy] == 1000);
+    CHECK(c.ns[kDefCb][kUnmap] == 0);
+
+    // Format the MAP section: calls= stays 200.0 (not 300.0), and dcb.copy= is present.
+    static std::string map_line;
+    map_line.clear();
+    dxmt::Logger::on_info = [](const std::string &s) {
+      if (s.starts_with("MAP "))
+        map_line = s;
+    };
+    c.publish(1);
+    emitSections(2000.0, 10);
+    dxmt::Logger::on_info = nullptr;
+    CHECK(map_line.find("calls=200.0 ") != std::string::npos);
+    CHECK(map_line.find("dcb.discard=75.0/") != std::string::npos);
+    CHECK(map_line.find("dcb.nooverwrite=25.0/") != std::string::npos);
+    CHECK(map_line.find("dcb.unmap=100.0/") != std::string::npos);
+    CHECK(map_line.find("dcb.copy=100.0/") != std::string::npos);
+
+    // Separate map and copy timing brackets, 3 clock reads per timed update, PACE == map + copy.
+    MapCounters timed_c;
+    otherDrain();
+    constexpr int kUpdates = 4096;
+    constexpr int64_t kMapSpin = 1000, kCopySpin = 3000, kScale = 64;
+    int64_t floor_ns = clockFloorNs();
+    int timed = 0, map_outside = 0, copy_outside = 0;
+    uint64_t scope_reads = 0;
+    for (int i = 0; i < kUpdates; i++) {
+      int64_t m_before = timed_c.ns[kDefCb][kDiscard], c_before = timed_c.ns[kDefCb][kCopy];
+      int64_t b0 = nowNs();
+      int64_t mid0 = 0, mid1 = 0;
+      uint64_t r0 = fake::qpc_reads;
+      uint64_t spin_reads = 0;
+      {
+        UpdateScope u(timed_c, MapKind::DefCb, MapOp::Discard, cache);
+        uint64_t sr0 = fake::qpc_reads;
+        spinNs(kMapSpin);
+        spin_reads += fake::qpc_reads - sr0;
+        mid0 = nowNs();
+        spin_reads++;
+        u.beginCopy();
+        mid1 = nowNs();
+        spin_reads++;
+        sr0 = fake::qpc_reads;
+        spinNs(kCopySpin);
+        spin_reads += fake::qpc_reads - sr0;
+      }
+      scope_reads += (fake::qpc_reads - r0) - spin_reads;
+      int64_t b1 = nowNs();
+      int64_t dm = timed_c.ns[kDefCb][kDiscard] - m_before;
+      int64_t dc = timed_c.ns[kDefCb][kCopy] - c_before;
+      if (dm || dc) {
+        timed++;
+        map_outside += dm < kScale * (kMapSpin - floor_ns) || dm > kScale * (mid1 - b0);
+        copy_outside += dc < kScale * (kCopySpin - floor_ns) || dc > kScale * (b1 - mid0);
+      }
+    }
+    int64_t pace_ns = otherDrain().ns[kMap];
+    int64_t map_ns = timed_c.ns[kDefCb][kDiscard];
+    int64_t copy_ns = timed_c.ns[kDefCb][kCopy];
+    CHECK(pace_ns == map_ns + copy_ns);
+    CHECK(map_outside == 0);
+    CHECK(copy_outside == 0);
+    CHECK(timed > kUpdates / kScale / 2 && timed < kUpdates / kScale * 2);
+    CHECK(scope_reads == uint64_t(3 * timed));
+    std::printf("update+copy: %d of %d timed, map=%.2f ms, copy=%.2f ms, reads=%llu\n", timed, kUpdates,
+                map_ns / 1e6, copy_ns / 1e6, (unsigned long long)scope_reads);
+
+    // Nested inside another ApiScope: MAP counts discard/unmap/copy, PACE leaves it to outer.
+    MapCounters nested_c;
+    otherDrain();
+    {
+      ApiScope outer(Api::Flush, false, &cache);
+      UpdateScope u(nested_c, MapKind::DefCb, MapOp::Discard, cache);
+      u.beginCopy();
+    }
+    ApiTotals nt = otherDrain();
+    CHECK(nt.calls[kMap] == 0);
+    CHECK(nt.calls[(unsigned)Api::Flush] == 1);
+    CHECK(nested_c.calls[kDefCb][kDiscard] == 1);
+    CHECK(nested_c.calls[kDefCb][kUnmap] == 1);
+    CHECK(nested_c.calls[kDefCb][kCopy] == 1);
+  }
+
+  // gw2 (#390): Api::Set (SRV and sampler setters) samples 1 in 64 and scales by 64.
+  {
+    CHECK(sampleBits(Api::Set) == 6);
+    CHECK(std::strcmp(kApiNames[kSet], "set") == 0);
+    fake::tid = 42;
+    takeThreadInterval();
+    ApiThreadCache cache;
+    constexpr int kCalls = 4096;
+    constexpr int64_t kSpin = 2000, kScale = 64;
+    int64_t floor_ns = clockFloorNs();
+    int timed = 0, outside = 0;
+    uint64_t scope_reads = 0;
+    int64_t prev_ns = 0;
+    for (int i = 0; i < kCalls; i++) {
+      int64_t b0 = nowNs();
+      uint64_t r0 = fake::qpc_reads, spin_reads = 0;
+      {
+        ApiScope api(Api::Set, true, &cache);
+        uint64_t sr0 = fake::qpc_reads;
+        spinNs(kSpin);
+        spin_reads = fake::qpc_reads - sr0;
+      }
+      scope_reads += (fake::qpc_reads - r0) - spin_reads;
+      int64_t bracket = nowNs() - b0;
+      int64_t cur_ns = cache.get().interval.api.ns[kSet];
+      int64_t delta = cur_ns - prev_ns;
+      prev_ns = cur_ns;
+      if (delta) {
+        timed++;
+        outside += delta < kScale * (kSpin - floor_ns) || delta > kScale * bracket;
+      }
+    }
+    ThreadInterval iv = takeThreadInterval();
+    CHECK(iv.api.calls[kSet] == kCalls);
+    CHECK(iv.api.calls[kMap] == 0);
+    CHECK(outside == 0);
+    CHECK(timed > kCalls / kScale / 2 && timed < kCalls / kScale * 2);
+    CHECK(scope_reads == uint64_t(2 * timed));
+    std::printf("set: %d of %d timed, %.2f ms, reads=%llu\n", timed, kCalls, iv.api.ns[kSet] / 1e6,
+                (unsigned long long)scope_reads);
   }
 
   if (failures) {

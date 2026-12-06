@@ -3693,6 +3693,7 @@ public:
   template <PipelineStage Stage>
   void
   SetShaderResource(UINT StartSlot, UINT NumViews, ID3D11ShaderResourceView *const *ppShaderResourceViews) {
+    GW2_API_SAMPLED_IN(Set, gw2_api_thread_); // gw2 (#390)
     std::lock_guard<mutex_t> lock(mutex);
 
 
@@ -3774,6 +3775,7 @@ public:
   template <PipelineStage Stage>
   void
   SetSamplers(UINT StartSlot, UINT NumSamplers, ID3D11SamplerState *const *ppSamplers) {
+    GW2_API_SAMPLED_IN(Set, gw2_api_thread_); // gw2 (#390)
     std::lock_guard<mutex_t> lock(mutex);
 
     auto &ShaderStage = state_.ShaderStages[Stage];
