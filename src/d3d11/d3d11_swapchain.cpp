@@ -1493,9 +1493,10 @@ public:
     w.start = w.last = now;
   }
 
-  // gw2 (#3): the game's own Present-to-Present interval on its render thread, the render
-  // thread's time inside DXMT in those intervals (Draw/Dispatch sampled 1 in 16 and scaled, Map 1 in
-  // 64; Map includes its waits), and the other threads' time inside DXMT.
+  // gw2 (#3, #390): the game's own Present-to-Present interval on its render thread, the render
+  // thread's time inside DXMT in those intervals (Draw/Dispatch sampled 1 in 16 and scaled,
+  // fast-path Map/Unmap/UpdateSubresource and Set 1 in 64; non-fast Map and the rest exact; Map
+  // includes its waits), and the other threads' time inside DXMT.
   void LogPace() {
     std::vector<PaceRecord> records;
     gw2::CreateTotals create;
@@ -1539,7 +1540,7 @@ public:
     }
     Logger::info(std::format(
         "PACE app=p50:{:.1f}/p95:{:.1f}/p99:{:.1f}/max:{:.1f} slow33={} slow50={} n={} dxmt={:.2f}ms/frame (sampled 1/16 "
-        "draw, 1/16 dispatch; ms/calls per frame:{}) other={:.2f}ms/frame{}",
+        "draw/dispatch, 1/64 fast map/set; ms/calls per frame:{}) other={:.2f}ms/frame{}",
         pct(0.50), pct(0.95), pct(0.99), app.back(), slow33, slow50, app.size(), total / frames, dxmt,
         other_total / frames, others.empty() ? std::string() : " (" + others.substr(1) + ")"
     ));

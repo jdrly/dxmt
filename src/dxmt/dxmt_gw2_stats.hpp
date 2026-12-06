@@ -5,9 +5,11 @@
 // - Sections: a feature registers a function that returns its part of the 2 s statistics window
 //   ("k=v ..."); the swapchain logs each non-empty one as its own line, "<NAME> <text>", after
 //   STATS. A feature adds its numbers without touching the STATS line.
-// - API time: time inside DXMT's entry points (Present, Map, Flush, Create*, Draw*, Dispatch*).
-//   Draw and Dispatch each time one call in 16 of their own and scale it, Map and Unmap one in 64
-//   (#150, with DXMT_MAP_FAST); all calls are counted. The sample is a per-thread pseudo-random draw
+// - API time: time inside DXMT's entry points (Present, Map, Flush, Create*, Draw*, Dispatch*,
+//   XXSetShaderResources/XXSetSamplers). Draw and Dispatch each time one call in 16 of their own
+//   and scale it; fast-path Map/Unmap/UpdateSubresource and Set time one in 64 (#150, #390);
+//   non-fast-path Map/Unmap (including blocking staging maps) and the rest are timed every time at
+//   scale 1. All calls are counted. The sample is a per-thread pseudo-random draw
 //   (sampleDraw), not a fixed position: a counter aliases with call patterns that repeat (Map/Unmap
 //   alternate) and times only part of them. gw2 (#150): every timed interval loses the clock's own
 //   cost (clockFloorNs), so an empty call reads 0 on average.
@@ -52,7 +54,8 @@ struct SectionRegistrar {
 };
 
 // PresentWait: Present's wait for frame N - maxlatency (PresentBoundary); Present is the rest of it.
-enum class Api : uint32_t { Present, Map, Flush, Create, Draw, Dispatch, PresentWait, Count };
+// gw2 (#390): Set is XXSetShaderResources and XXSetSamplers across all stages (sampled 1 in 64).
+enum class Api : uint32_t { Present, Map, Flush, Create, Draw, Dispatch, PresentWait, Set, Count };
 constexpr unsigned kApiCount = (unsigned)Api::Count;
 extern const char *const kApiNames[kApiCount];
 
@@ -139,11 +142,11 @@ CreateTotals otherCreateDrain();
 // from the top bits: `(draw >> (32 - bits)) == 0`.
 uint32_t sampleDraw();
 
-// gw2 (#150): a sampled ApiScope times 1 call in 2^sampleBits and scales it by that: Map and Unmap 1 in
-// 64 (about 300 timed calls a frame of 19,000), the others 1 in 16
+// gw2 (#150, #390): a sampled ApiScope times 1 call in 2^sampleBits and scales it by that: fast-path
+// Map/Unmap/UpdateSubresource and Set 1 in 64, Draw and Dispatch 1 in 16
 constexpr unsigned
 sampleBits(Api api) {
-  return api == Api::Map ? 6 : 4;
+  return (api == Api::Map || api == Api::Set) ? 6 : 4;
 }
 
 // gw2 (#28): one thread's API-time state; the free functions above act on the calling thread's.

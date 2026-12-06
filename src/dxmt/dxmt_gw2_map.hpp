@@ -3,14 +3,15 @@
 // gw2 (#25): Map and Unmap by resource kind and map type, logged as the MAP section (see
 // dxmt_gw2_stats.hpp), and the DXMT_MAP_FAST switch.
 //
-// The immediate context counts every Map and Unmap in its bucket (kind x op). It times every call on
-// a resource that isn't a dynamic or default-usage buffer, and a buffer call when the call's ApiScope
-// times it (1 in 64 with DXMT_MAP_FAST, sampleBits), scaled as PACE scales it: a timed call costs two
-// clock reads, and in Wine a clock read (QueryPerformanceCounter, see nowNs) is a syscall.
-// gw2 (#150): when the ApiScope times the call, MAP takes its interval (ApiScope::stop), from before
-// the device lock, instead of timing the call again; only a call the ApiScope doesn't time (a
-// texture's or staging map the sampler skipped, or a nested Map) reads the clock for MAP alone, from
-// after the lock. Every interval loses the clock's floor (sinceNs). Counting is plain increments under
+// The immediate context counts every Map and Unmap in its bucket (kind x op). With DXMT_MAP_FAST,
+// fast-path buffer Map/Unmap/UpdateSubresource calls are timed 1 in 64 (sampleBits) and scaled by 64;
+// every other call (staging, textures, unmappable, or all calls with DXMT_MAP_FAST=0) is timed on
+// every call at scale 1 (#390). A timed call costs two clock reads, and in Wine a clock read
+// (QueryPerformanceCounter, see nowNs) is a syscall.
+// gw2 (#150, #390): when the ApiScope times the call, MAP takes its interval (ApiScope::stop), from
+// before the device lock, instead of timing the call again; only a nested call that the outer
+// ApiScope doesn't time reads the clock for MAP alone, from after the lock. Every interval loses the
+// clock's floor (sinceNs). Counting is plain increments under
 // the device lock; publish() hands the totals over once per chunk with relaxed atomic adds, as
 // FrontCounters does. With DXMT_STATS=0 nothing is counted.
 
@@ -50,7 +51,7 @@ isBufferKind(MapKind kind) {
   return kind >= MapKind::Cb && kind <= MapKind::DefBuf;
 }
 
-enum class MapOp : uint8_t { Read, Write, ReadWrite, Discard, NoOverwrite, Invalid, Unmap, Count };
+enum class MapOp : uint8_t { Read, Write, ReadWrite, Discard, NoOverwrite, Invalid, Unmap, Copy, Count };
 constexpr unsigned kMapOpCount = (unsigned)MapOp::Count;
 extern const char *const kMapOpNames[kMapOpCount];
 
@@ -159,12 +160,13 @@ private:
   int64_t t0_ = 0;
 };
 
-// gw2 (#145): one UpdateSubresource of a buffer that the immediate context handles in one call,
+// gw2 (#145, #390): one UpdateSubresource of a buffer that the immediate context handles in one call,
 // without its Map and Unmap. It counts both in MAP (`op`, then unmap) and PACE (`map`, twice), as
 // their MapScopes and ApiScopes did, and PACE leaves them to an outer scope as a nested ApiScope does.
-// One draw decides whether it times the update (as ApiScope samples Map: 1 in 64 since #150, scaled);
-// both lines take that interval, less the clock's floor, MAP on `op`'s bucket. With stats off it does
-// nothing.
+// One draw decides whether it times the update (as ApiScope samples Map: 1 in 64 since #150, scaled):
+// MAP puts the map phase on `op`'s bucket and, when beginCopy() marks the copy before updateContents(),
+// the copy phase on `copy` (e.g. `dcb.copy`, #390); PACE takes both phases under `map`, less the
+// clock's floor once per timed phase. With stats off it does nothing.
 class UpdateScope {
 public:
   UpdateScope(MapCounters &counters, MapKind kind, MapOp op, ApiThreadCache &cache) :
@@ -179,20 +181,46 @@ public:
       t0_ = nowNs();
     }
   }
+  // gw2 (#390): ends the map phase and starts the copy phase on the same 1-in-64 draw (one clock
+  // read when timed, none otherwise).
+  void
+  beginCopy() {
+    if (!thread_)
+      return;
+    copied_ = true;
+    if (!timed_)
+      return;
+    int64_t t1 = nowNs();
+    map_ns_ = (t1 - t0_ - clockFloorNs()) * (1 << sampleBits(Api::Map));
+    t0_ = t1;
+  }
   ~UpdateScope() {
     if (!thread_)
       return;
-    int64_t ns = timed_ ? sinceNs(t0_) * (1 << sampleBits(Api::Map)) : 0;
+    constexpr int64_t scale = 1 << sampleBits(Api::Map);
+    int64_t map_ns = 0, copy_ns = 0;
+    if (timed_) {
+      if (copied_) {
+        map_ns = map_ns_;
+        copy_ns = sinceNs(t0_) * scale;
+      } else {
+        map_ns = sinceNs(t0_) * scale;
+      }
+    }
     c_.dirty = true;
     c_.calls[(unsigned)kind_][(unsigned)op_]++;
     c_.calls[(unsigned)kind_][(unsigned)MapOp::Unmap]++;
-    c_.ns[(unsigned)kind_][(unsigned)op_] += ns;
+    c_.ns[(unsigned)kind_][(unsigned)op_] += map_ns;
+    if (copied_) {
+      c_.calls[(unsigned)kind_][(unsigned)MapOp::Copy]++;
+      c_.ns[(unsigned)kind_][(unsigned)MapOp::Copy] += copy_ns;
+    }
     if (thread_->depth)
       return;
     thread_->call(Api::Map);
     thread_->call(Api::Map);
     if (timed_)
-      thread_->add(Api::Map, ns);
+      thread_->add(Api::Map, map_ns + copy_ns);
   }
   UpdateScope(const UpdateScope &) = delete;
   UpdateScope &operator=(const UpdateScope &) = delete;
@@ -203,7 +231,9 @@ private:
   MapKind kind_;
   MapOp op_;
   bool timed_ = false;
+  bool copied_ = false;
   int64_t t0_ = 0;
+  int64_t map_ns_ = 0;
 };
 
 } // namespace dxmt::gw2

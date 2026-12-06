@@ -121,7 +121,7 @@ emitSections(double window_ms, uint32_t frames) {
 
 // --- API time
 
-const char *const kApiNames[kApiCount] = {"present", "map", "flush", "create", "draw", "dispatch", "presentwait"};
+const char *const kApiNames[kApiCount] = {"present", "map", "flush", "create", "draw", "dispatch", "presentwait", "set"};
 
 // --- creates (gw2 #202)
 

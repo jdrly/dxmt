@@ -13,7 +13,7 @@ const char *const kMapKindNames[kMapKindCount] = {
     "other", "cb", "vb", "ib", "buf", "dcb", "dvb", "dib", "dbuf", "tex", "lintex", "staging",
 };
 const char *const kMapOpNames[kMapOpCount] = {
-    "read", "write", "readwrite", "discard", "nooverwrite", "invalid", "unmap",
+    "read", "write", "readwrite", "discard", "nooverwrite", "invalid", "unmap", "copy",
 };
 
 bool
@@ -68,7 +68,9 @@ mapSection(double, uint32_t frames) {
     for (unsigned o = 0; o < kMapOpCount; o++) {
       calls[k][o] = take(g_calls[k][o]);
       ns[k][o] = take(g_ns[k][o]);
-      total_calls += calls[k][o];
+      // gw2 (#390): copy is part of an UpdateSubresource already counted as op + unmap
+      if (o != (unsigned)MapOp::Copy)
+        total_calls += calls[k][o];
       total_ns += ns[k][o];
     }
   }

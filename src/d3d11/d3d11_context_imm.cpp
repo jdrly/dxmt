@@ -105,11 +105,11 @@ public:
       ctx_state({cmd_queue}),
       d3dmt_(this, mutex) {
         ignore_map_flag_no_wait_ = Config::getInstance().getOption<bool>("d3d11.ignoreMapFlagNoWait", false);
-        if (gw2_map_fast_) // gw2 (#25)
+        if (gw2_map_fast_) // gw2 (#25, #390)
           Logger::info(
               "Map fast path: on (DXMT_MAP_FAST): buffer Map/Unmap without virtual lookups, one lock per page "
               "rename, pages that grow up to 64 KB, default-usage buffers renamed into suballocated CPU-visible "
-              "pages, Map/Unmap API time sampled 1 in 16"
+              "pages, fast-path Map/Unmap API time sampled 1 in 64"
           );
         if (gw2_map_fast_) // gw2 (#145): part of DXMT_MAP_FAST since #287
           Logger::info(
@@ -258,11 +258,12 @@ public:
                                                  SrcDepthPitch, 0);
   }
 
-  // gw2 (#145): with DXMT_MAP_FAST, UpdateSubresource's fast branch (for a discard or
+  // gw2 (#145, #390): with DXMT_MAP_FAST, UpdateSubresource's fast branch (for a discard or
   // no-overwrite update of a buffer with a DynamicBuffer) runs here under one device lock:
   // MapBufferFast, then the copy, without the virtual Map and Unmap, their scopes and locks, or a
   // reference count on the DynamicBuffer. MAP and PACE still count one Map and one Unmap per update
-  // (gw2::UpdateScope), timed from after the lock to before the copy.
+  // (gw2::UpdateScope), timing the map phase into `op` and the copy phase into `copy` (e.g.
+  // `dcb.copy`), both sampled 1 in 64 and scaled, with both added to PACE's `map`.
   void
   STDMETHODCALLTYPE
   UpdateSubresource1(ID3D11Resource *pDstResource, UINT DstSubresource, const D3D11_BOX *pDstBox,
@@ -282,12 +283,11 @@ public:
       if (discard || (CopyFlags & D3D11_COPY_NO_OVERWRITE)) {
         std::lock_guard<d3d11_device_mutex> lock(mutex);
         DynamicBuffer &dynamic = *common->gw2_dynamic_;
-        {
-          gw2::UpdateScope gw2_update(gw2_map_, gw2::MapKind(common->gw2_map_kind_),
-                                      discard ? gw2::MapOp::Discard : gw2::MapOp::NoOverwrite, gw2_api_thread_);
-          D3D11_MAPPED_SUBRESOURCE mapped;
-          MapBufferFast(dynamic, common, discard ? D3D11_MAP_WRITE_DISCARD : D3D11_MAP_WRITE_NO_OVERWRITE, &mapped);
-        }
+        gw2::UpdateScope gw2_update(gw2_map_, gw2::MapKind(common->gw2_map_kind_),
+                                    discard ? gw2::MapOp::Discard : gw2::MapOp::NoOverwrite, gw2_api_thread_);
+        D3D11_MAPPED_SUBRESOURCE mapped;
+        MapBufferFast(dynamic, common, discard ? D3D11_MAP_WRITE_DISCARD : D3D11_MAP_WRITE_NO_OVERWRITE, &mapped);
+        gw2_update.beginCopy(); // gw2 (#390)
         dynamic.immediateNamePtr()->updateContents(copy_offset, pSrcData, copy_len, dynamic.immediateSuballocation());
         return;
       }
@@ -315,16 +315,18 @@ public:
   STDMETHODCALLTYPE
   Map(ID3D11Resource *pResource, UINT Subresource, D3D11_MAP MapType, UINT MapFlags,
       D3D11_MAPPED_SUBRESOURCE *pMappedResource) override {
-    // gw2 (#25): DXMT_MAP_FAST times Map and Unmap 1 call in 64 (#150), as Draw is 1 in 16 (each timed
-    // call is two clock syscalls in Wine); MAP takes the same interval (gw2::MapScope)
-    gw2::ApiScope gw2_api_scope_(gw2::Api::Map, gw2_map_fast_, &gw2_api_thread_);
+    // gw2 (#25, #390): DXMT_MAP_FAST times fast-path buffer Map and Unmap 1 call in 64 (#150), as
+    // Draw is 1 in 16; every other Map (staging, which can wait on a fence, dynamic textures,
+    // unmappable) is timed every time at scale 1, never scaled. MAP takes the same interval (gw2::MapScope)
+    auto gw2_common = pResource ? GetResourceCommon(pResource) : nullptr;
+    bool gw2_fast = gw2_map_fast_ && gw2_common && gw2_common->gw2_dynamic_;
+    gw2::ApiScope gw2_api_scope_(gw2::Api::Map, gw2_fast, &gw2_api_thread_);
     std::lock_guard<d3d11_device_mutex> lock(mutex);
 
     if (unlikely(!pResource))
       return E_INVALIDARG;
-    auto gw2_common = GetResourceCommon(pResource);
     gw2::MapScope gw2_map(gw2_map_, gw2::MapKind(gw2_common->gw2_map_kind_), gw2::mapOp(MapType), gw2_api_scope_); // gw2 (#25)
-    if (gw2_map_fast_ && gw2_common->gw2_dynamic_)
+    if (gw2_fast)
       return MapBufferFast(*gw2_common->gw2_dynamic_, gw2_common, MapType, pMappedResource);
     UINT buffer_length = 0, &row_pitch = buffer_length;
     UINT bind_flag = 0, &depth_pitch = bind_flag;
@@ -484,15 +486,16 @@ public:
   void
   STDMETHODCALLTYPE
   Unmap(ID3D11Resource *pResource, UINT Subresource) override {
-    gw2::ApiScope gw2_api_scope_(gw2::Api::Map, gw2_map_fast_, &gw2_api_thread_); // gw2 (#25): as Map
+    auto gw2_common = pResource ? GetResourceCommon(pResource) : nullptr; // gw2 (#390): as Map
+    bool gw2_fast = gw2_map_fast_ && gw2_common && gw2_common->gw2_dynamic_;
+    gw2::ApiScope gw2_api_scope_(gw2::Api::Map, gw2_fast, &gw2_api_thread_); // gw2 (#25): as Map
     std::lock_guard<d3d11_device_mutex> lock(mutex);
 
     if (unlikely(!pResource))
       return;
-    auto gw2_common = GetResourceCommon(pResource);
     gw2::MapScope gw2_map(gw2_map_, gw2::MapKind(gw2_common->gw2_map_kind_), gw2::MapOp::Unmap, gw2_api_scope_); // gw2 (#25)
     // gw2 (#25): a D3D11Buffer has nothing to unmap (its staging() and dynamicTexture() are null)
-    if (gw2_map_fast_ && gw2_common->gw2_dynamic_)
+    if (gw2_fast)
       return;
     UINT row_pitch = 0;
     UINT depth_pitch = 0;
