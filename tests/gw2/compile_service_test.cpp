@@ -1176,6 +1176,50 @@ declaredSpeculativeJobs() {
               failures ? "?   " : "ok  ");
 }
 
+// gw2 (#391): invariant check for legacy stop() racing live workers with jobs in queue_,
+// continuations_ and parked_: every submitted job finishes or is settled exactly once, the queue
+// gauge returns to zero, and a second stop() is idempotent.
+static void
+legacyStopSettlesQueued() {
+  for (int round = 0; round < 200; round++) {
+    g_queue = 0;
+    Scenario sc;
+    // Two roots, dependents that park on them (producing continuations_), and queued leaves.
+    auto *r0 = sc.add();
+    auto *r1 = sc.add();
+    for (int i = 0; i < 6; i++)
+      sc.add({i % 2});
+    for (int i = 0; i < 8; i++)
+      sc.add();
+    compile::Options o;
+    o.initial_workers = 2;
+    o.max_workers = 2;
+    o.policy = compile::Policy::Legacy;
+    compile::Service<FakeJob *> sched(o);
+    // Submit dependents before roots so workers park jobs and push continuations as stop() fires.
+    for (size_t i = 2; i < sc.jobs.size(); i++)
+      sched.submit(sc.jobs[i].get());
+    sched.submit(r0);
+    sched.submit(r1);
+    sched.stop();
+    sched.stop(); // idempotent
+
+    for (auto &j : sc.jobs) {
+      CHECK(j->GetIsDone(), "legacy stop round %d: job %d settled as done", round, j->id);
+      CHECK(j->done_count.load() == 1, "legacy stop round %d: job %d completed once (got %d)", round, j->id,
+            j->done_count.load());
+      CHECK(j->record.state.load() == compile::JobState::Complete,
+            "legacy stop round %d: job %d state Complete", round, j->id);
+    }
+    CHECK(g_queue.load() == 0, "legacy stop round %d: queue count back to 0 (got %lld)", round,
+          (long long)g_queue.load());
+    if (failures)
+      break;
+  }
+  std::printf("%s legacy, stop() under live queue/continuations/parked settles every job once\n",
+              failures ? "?   " : "ok  ");
+}
+
 int
 main() {
   scenario("chain", chain);
@@ -1192,6 +1236,7 @@ main() {
   scenario("GW2 burst, STATS on", burst);
   g_timing = false;
   recordsAndDemands();
+  legacyStopSettlesQueued();
   declaredNoPark();
   declaredDemand();
   declaredSpeculative();
