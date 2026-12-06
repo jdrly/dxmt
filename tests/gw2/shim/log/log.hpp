@@ -4,7 +4,11 @@
 #include <string>
 namespace dxmt {
 struct Logger {
-  static void info(const std::string &) {}
+  static inline void (*on_info)(const std::string &) = nullptr;
+  static void info(const std::string &s) {
+    if (on_info)
+      on_info(s);
+  }
   static void warn(const std::string &) {}
   static void err(const std::string &s) { fprintf(stderr, "%s\n", s.c_str()); }
 };

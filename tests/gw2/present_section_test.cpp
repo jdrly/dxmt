@@ -20,12 +20,16 @@
 // - skipArithmetic: skippedRefreshes and skipWasQueued on known values.
 // - noDrawable (#324): nodrawable counts the presents whose layer gave no drawable since the last line;
 //   with DXMT_PRESENT_SKIP_NIL unset none is skipped.
+// - layerAlpha (#371): with DXMT_LAYER_ALPHA unset, presentLayerAlpha is off and
+//   presentApplyLayerOpaque leaves opaque true and logs `Presenter: layer opaque=1` without naming
+//   DXMT_LAYER_ALPHA.
 //
 // Run it from the checkout's root (or through tests/gw2/run.zsh).
 
 #include "dxmt_gw2_commit_record.hpp"
 #include "dxmt_gw2_present.hpp"
 #include "dxmt_gw2_stats.hpp"
+#include "log/log.hpp"
 #include "winemetal.h"
 #include <algorithm>
 #include <cmath>
@@ -482,6 +486,31 @@ skipArithmetic() {
   CHECK(!skipWasQueued(20, 20) && !skipWasQueued(30, 20), "encoded at or after it: not queued");
 }
 
+// gw2 (#371): DXMT_LAYER_ALPHA unset (this test's env shim): layer stays opaque and logs the off line.
+static std::vector<std::string> *g_layer_alpha_info = nullptr;
+static void
+captureLayerAlphaInfo(const std::string &line) {
+  if (g_layer_alpha_info)
+    g_layer_alpha_info->push_back(line);
+}
+
+static void
+layerAlpha() {
+  CHECK(!dxmt::gw2::presentLayerAlpha(), "DXMT_LAYER_ALPHA unset: off");
+  std::vector<std::string> lines;
+  g_layer_alpha_info = &lines;
+  dxmt::Logger::on_info = captureLayerAlphaInfo;
+  bool opaque = true;
+  dxmt::gw2::presentApplyLayerOpaque(opaque);
+  dxmt::Logger::on_info = nullptr;
+  g_layer_alpha_info = nullptr;
+  CHECK(opaque, "switch off: layer_props_.opaque stays true");
+  CHECK(lines.size() == 1 && lines[0] == "Presenter: layer opaque=1",
+        "switch off: logged {} lines (first: {})", lines.size(), lines.empty() ? "" : lines[0]);
+  CHECK(lines.size() == 1 && lines[0].find("DXMT_LAYER_ALPHA") == std::string::npos,
+        "switch off: log line must not name DXMT_LAYER_ALPHA");
+}
+
 int
 main() {
   CHECK(dxmt::gw2::g_present != nullptr, "the PRESENT section registered");
@@ -489,6 +518,7 @@ main() {
     return 1;
   passRecord();
   skipArithmetic();
+  layerAlpha(); // gw2 (#371)
   fields();
   noDrawable(); // gw2 (#324)
   parity();
