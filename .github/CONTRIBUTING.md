@@ -77,7 +77,7 @@ GitHub's runner has no Metal 4. Ten tests show something only on a Mac with Meta
 `fence_relay_test`, `mtl4_bridge_test`, `mtl4_queue_test`, `mtl4_specialize_test`,
 `paired_replay_test`, `presenter_layer_set_test`, `residency_audit_test`, `serialize_test`, and the
 Metal 4 halves of `chunk_submission_test` and `mtl4fx_test`.
-The Mac run is `tests/gw2/run.zsh metal` on such a Mac. It runs those ten and the three Metal
+The Mac run is `tests/gw2/run.zsh metal` on such a Mac. It runs those ten and the four Metal
 tests the runner passes too. The pure tests print on a Mac what they print on the runner, so the
 Mac run leaves them out.
 

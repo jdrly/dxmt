@@ -1121,8 +1121,8 @@ so only the first run after a version change builds LLVM (about 25 minutes per a
   number default differs from the table's Default column, or when a row's Status doesn't start with
   one of the five words. The zsh checks run here because macOS has zsh,
   so they install nothing (#174). The runner's GPU is an Apple Paravirtual device
-  with Metal 3 and no Metal 4. There, `autorelease_count_test`, `commit_record_metal_test` and
-  `shared_event_listener_test` pass. `chunk_submission_test` and `mtl4fx_test` run their Metal 3 half and
+  with Metal 3 and no Metal 4. There, `autorelease_count_test`, `commit_record_metal_test`,
+  `presenter_layer_alpha_test` and `shared_event_listener_test` pass. `chunk_submission_test` and `mtl4fx_test` run their Metal 3 half and
   skip, while `mtl4_bridge_test`, `mtl4_queue_test`, `mtl4_specialize_test` and `paired_replay_test` skip
   outright (no Metal 4). A skip shows as `skip`
   with the test's reason. It never counts as a pass. The Metal 4 paths are still tested only on my Mac.

@@ -28,11 +28,6 @@ bool presentSkipNil();
 // layer_props_.opaque = false so a transparent overlay's premultiplied alpha composites over what
 // is behind the window. Read at swap chain creation.
 bool presentLayerAlpha();
-// gw2 (#371): the log line Presenter::Presenter writes at swap chain creation.
-inline std::string
-presentLayerOpaqueLine(bool opaque) {
-  return opaque ? "Presenter: layer opaque=1" : "Presenter: layer opaque=0 (DXMT_LAYER_ALPHA=1)";
-}
 // gw2 (#371): Presenter::Presenter: applies DXMT_LAYER_ALPHA to layer_props_.opaque and logs it.
 void presentApplyLayerOpaque(bool &opaque);
 

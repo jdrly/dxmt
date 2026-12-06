@@ -20,9 +20,9 @@
 // - skipArithmetic: skippedRefreshes and skipWasQueued on known values.
 // - noDrawable (#324): nodrawable counts the presents whose layer gave no drawable since the last line;
 //   with DXMT_PRESENT_SKIP_NIL unset none is skipped.
-// - layerAlpha (#371): with DXMT_LAYER_ALPHA unset, presentLayerAlpha is off, presentApplyLayerOpaque
-//   leaves opaque true and logs `Presenter: layer opaque=1` without naming DXMT_LAYER_ALPHA, and
-//   presentLayerOpaqueLine(false) names the switch.
+// - layerAlpha (#371): with DXMT_LAYER_ALPHA unset, presentLayerAlpha is off and
+//   presentApplyLayerOpaque leaves opaque true and logs `Presenter: layer opaque=1` without naming
+//   DXMT_LAYER_ALPHA.
 //
 // Run it from the checkout's root (or through tests/gw2/run.zsh).
 
@@ -509,8 +509,6 @@ layerAlpha() {
         "switch off: logged {} lines (first: {})", lines.size(), lines.empty() ? "" : lines[0]);
   CHECK(lines.size() == 1 && lines[0].find("DXMT_LAYER_ALPHA") == std::string::npos,
         "switch off: log line must not name DXMT_LAYER_ALPHA");
-  CHECK(dxmt::gw2::presentLayerOpaqueLine(false) == "Presenter: layer opaque=0 (DXMT_LAYER_ALPHA=1)",
-        "switch on: log line format");
 }
 
 int

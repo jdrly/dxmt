@@ -320,7 +320,7 @@ void
 presentApplyLayerOpaque(bool &opaque) {
   if (presentLayerAlpha())
     opaque = false;
-  Logger::info(presentLayerOpaqueLine(opaque));
+  Logger::info(opaque ? "Presenter: layer opaque=1" : "Presenter: layer opaque=0 (DXMT_LAYER_ALPHA=1)");
 }
 
 bool

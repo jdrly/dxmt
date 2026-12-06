@@ -683,8 +683,7 @@ testMtl4RenderFenceAllStages() {
 }
 
 // gw2 (#371): DXMT_LAYER_ALPHA, declared as dxmt_gw2_present.cpp declares it:
-// `1` only, off by default, listed on the startup line (`0` or `1`), and the Presenter log line
-// for each state.
+// `1` only, off by default, listed on the startup line (`0` or `1`).
 static void
 testLayerAlpha() {
   for (auto &input : kInputs) {
@@ -699,11 +698,6 @@ testLayerAlpha() {
              std::string("DXMT_LAYER_ALPHA=") + (want ? "1" : "0"),
              "startup line, " + show(input));
   }
-  CHECK_EQ(gw2::presentLayerOpaqueLine(true), std::string("Presenter: layer opaque=1"), "opaque line");
-  CHECK_EQ(gw2::presentLayerOpaqueLine(true).find("DXMT_LAYER_ALPHA") == std::string::npos, true,
-           "opaque line has no DXMT_LAYER_ALPHA");
-  CHECK_EQ(gw2::presentLayerOpaqueLine(false), std::string("Presenter: layer opaque=0 (DXMT_LAYER_ALPHA=1)"),
-           "alpha line");
 }
 
 int
