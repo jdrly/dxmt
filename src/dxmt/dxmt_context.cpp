@@ -502,6 +502,10 @@ ArgumentEncodingContext::clearColor(Rc<Texture> &&texture, uint64_t viewId, unsi
   encoder_info->height = texture->height(viewId);
   encoder_current = encoder_info;
 
+  // gw2 (sl-on-mac): snapshot reader/writer ids before clear overwrites them
+  auto *clear_alloc = texture->current();
+  encoder_info->gw2_prev_reader_id = clear_alloc->gw2LastReaderId;
+  encoder_info->gw2_prev_writer_id = clear_alloc->gw2LastWriterId;
   encoder_info->attachment = access(texture, viewId, ResourceAccess::Write);
 
   currentFrameStatistics().clear_pass_count++;
@@ -526,6 +530,10 @@ ArgumentEncodingContext::clearDepthStencil(
   encoder_info->height = texture->height(viewId);
   encoder_current = encoder_info;
 
+  // gw2 (sl-on-mac): snapshot reader/writer ids before clear overwrites them
+  auto *clear_alloc = texture->current();
+  encoder_info->gw2_prev_reader_id = clear_alloc->gw2LastReaderId;
+  encoder_info->gw2_prev_writer_id = clear_alloc->gw2LastWriterId;
   encoder_info->attachment = access(texture, viewId, ResourceAccess::Write);
 
   currentFrameStatistics().clear_pass_count++;
@@ -545,6 +553,9 @@ ArgumentEncodingContext::resolveTexture(
   encoder_info->fence_update = {encoder_info->id};
   encoder_current = encoder_info;
 
+  // gw2 (sl-on-mac): record whether Resolve is the sole reader since the last write to src
+  auto *src_alloc = src->current();
+  encoder_info->gw2_sole_reader = src_alloc->gw2LastReaderId <= src_alloc->gw2LastWriterId;
   encoder_info->src = access(src, src_view, ResourceAccess::Read);
   encoder_info->dst = access(dst, dst_view, ResourceAccess::Write);
 
@@ -1139,7 +1150,8 @@ ArgumentEncodingContext::flushCommandsImpl(CommandBuffer &cmdbuf, uint64_t seqId
     unsigned j, i;
     for (j = encoder_count - 2; j != ~0u; j--) {
       // TODO(fences): we don't actively move encoders other than clear and render
-      if (encoders[j]->type != EncoderType::Clear && encoders[j]->type != EncoderType::Render)
+      if (encoders[j]->type != EncoderType::Clear && encoders[j]->type != EncoderType::Render &&
+          !((gw2_enc_.on || elide_dead_store_) && encoders[j]->type == EncoderType::Resolve)) // gw2 (sl-on-mac)
         continue;
       for (i = j + 1; i < encoder_count; i++) {
         if (encoders[i]->type == EncoderType::Null)
@@ -1217,6 +1229,10 @@ ArgumentEncodingContext::flushCommandsImpl(CommandBuffer &cmdbuf, uint64_t seqId
     if (readbacks.timestamp && readbacks.timestamp->sampleBuffer())
       lt(readbacks.timestamp->sampleBuffer(), LtKind::CounterSampleBuffer);
   }
+
+  gw2ElideDeadRenderStores(encoders, encoder_count); // gw2 (sl-on-mac): DXMT_ELIDE_DEAD_STORE
+  if (unlikely(pass_dump_target_ != 0 && !pass_dump_done_)) // gw2 (sl-on-mac): DXMT_PASS_DUMP
+    gw2DumpChunkPasses(encoders, encoder_count, seqId);
 
   if constexpr (kMetal4)
     gw2_present_fences_.begin(encoder_count); // gw2 (#353)
@@ -1745,20 +1761,25 @@ ArgumentEncodingContext::flushCommandsImpl(CommandBuffer &cmdbuf, uint64_t seqId
       {
         WMTRenderPassInfo info;
         WMT::InitializeRenderPassInfo(info);
+        // gw2 (sl-on-mac): elide dead or discarded MSAA src store on standalone Resolve
+        bool elide_src = (elide_dead_store_ && data->gw2_dead_src_store) || (discard_view_ && data->gw2_discarded_src);
+        if (elide_dead_store_ && data->gw2_dead_src_store)
+          gw2::deadStoreElided();
         info.colors[0].texture = data->src.texture();
         info.colors[0].load_action = WMTLoadActionLoad;
-        info.colors[0].store_action = WMTStoreActionStoreAndMultisampleResolve;
+        info.colors[0].store_action =
+            elide_src ? WMTStoreActionMultisampleResolve : WMTStoreActionStoreAndMultisampleResolve;
         info.colors[0].resolve_texture = data->dst.texture();
         if (gw2_stats && data->src && data->dst) {
-          // gw2 (#4): loads the multisampled source, stores it and the resolved target
+          // gw2 (#4, sl-on-mac): loads the multisampled source, stores it (unless elided) and the resolved target
           auto src = data->src->allocation->descriptor;
           auto dst = data->dst->allocation->descriptor;
           uint64_t src_bytes = uint64_t(src->width(data->src->key)) * src->height(data->src->key) *
                                gw2PixelBytes(data->src.ptr(), gw2::Aspect::Color);
+          uint64_t dst_bytes = uint64_t(dst->width(data->dst->key)) * dst->height(data->dst->key) *
+                               gw2PixelBytes(data->dst.ptr(), gw2::Aspect::Color);
           gw2_enc_.load_bytes[(unsigned)gw2::Aspect::Color] += src_bytes;
-          gw2_enc_.store_bytes[(unsigned)gw2::Aspect::Color] +=
-              src_bytes + uint64_t(dst->width(data->dst->key)) * dst->height(data->dst->key) *
-                              gw2PixelBytes(data->dst.ptr(), gw2::Aspect::Color);
+          gw2_enc_.countColorAttachment(src_bytes, false, !elide_src, data->gw2_dead_src_store, dst_bytes);
         }
 
         auto encoder = cmdbuf.renderCommandEncoder(info);
@@ -1980,6 +2001,8 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
     return DXMT_ENCODER_LIST_OP_SWAP;
   if (latter->type == EncoderType::Null)
     return DXMT_ENCODER_LIST_OP_SWAP;
+  if (former->type == EncoderType::Resolve) // gw2 (sl-on-mac): standalone Resolve dead-MSAA check
+    return gw2CheckResolveRelation(static_cast<ResolveEncoderData *>(former), latter);
   // gw2 (#4): an event or timestamp encoder ends the search for a merge partner (refuse=sync)
   if (former->type == EncoderType::SignalEvent || latter->type == EncoderType::SignalEvent ||
       former->type == EncoderType::WaitForEvent || latter->type == EncoderType::WaitForEvent ||
@@ -2018,6 +2041,7 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
           render->fence_wait.subtract(clear->fence_update);
           render->gw2_checkpoint |= clear->gw2_checkpoint; // gw2 (#132)
           render->gw2_shown_wait |= clear->gw2_shown_wait; // gw2 (#271)
+          render->gw2_merged_count++; // gw2 (sl-on-mac)
           currentFrameStatistics().clear_pass_optimized++;
           clear->~ClearEncoderData();
           clear->next = nullptr;
@@ -2029,12 +2053,15 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
           if (attachment->load_action == WMTLoadActionLoad) {
             attachment->load_action = WMTLoadActionClear;
             attachment->clear_color = clear->color;
+            attachment->gw2_clear_prev_reader_id = clear->gw2_prev_reader_id; // gw2 (sl-on-mac)
+            attachment->gw2_clear_prev_writer_id = clear->gw2_prev_writer_id;
           }
           render->fence_update.merge(clear->fence_update);
           render->fence_wait.merge(clear->fence_wait);
           render->fence_wait.subtract(clear->fence_update);
           render->gw2_checkpoint |= clear->gw2_checkpoint; // gw2 (#132)
           render->gw2_shown_wait |= clear->gw2_shown_wait; // gw2 (#271)
+          render->gw2_merged_count++; // gw2 (sl-on-mac)
           currentFrameStatistics().clear_pass_optimized++;
           clear->~ClearEncoderData();
           clear->next = nullptr;
@@ -2054,7 +2081,7 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
         render->depth.store_action = WMTStoreActionDontCare;
       if (clear->clear_dsv & 2 && render->stencil.attachment == clear->attachment)
         render->stencil.store_action = WMTStoreActionDontCare;
-      if (gw2_enc_.on && !clear->clear_dsv)
+      if ((gw2_enc_.on || elide_dead_store_) && !clear->clear_dsv) // gw2 (#389, sl-on-mac)
         gw2::markDeadColorStoreByClear(render, clear, gw2StoresAttachment); // gw2 (#389)
     }
     if (former->type == EncoderType::Render && latter->type == EncoderType::Resolve) {
@@ -2062,12 +2089,15 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
       auto resolve = reinterpret_cast<ResolveEncoderData *>(latter);
       auto result = isResolveSignatureMatched(render, resolve);
       if (result.src) {
-        result.src->store_action = WMTStoreActionStoreAndMultisampleResolve;
+        result.src->store_action = (discard_view_ && resolve->gw2_discarded_src) // gw2 (sl-on-mac)
+                                       ? WMTStoreActionMultisampleResolve
+                                       : WMTStoreActionStoreAndMultisampleResolve;
         result.src->resolve_attachment = result.dst;
         render->fence_update.merge(resolve->fence_update);
         render->fence_wait.merge(resolve->fence_wait);
         render->gw2_checkpoint |= resolve->gw2_checkpoint; // gw2 (#132)
         render->gw2_shown_wait |= resolve->gw2_shown_wait; // gw2 (#271)
+        render->gw2_merged_count++; // gw2 (sl-on-mac)
         render->fence_wait.subtract(resolve->fence_update);
 
         currentFrameStatistics().resolve_pass_optimized++;
@@ -2106,10 +2136,12 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
 
       r1->depth.load_action = r0->depth.load_action;
       r1->depth.clear_depth = r0->depth.clear_depth;
-      r1->depth.store_action = r0->depth.store_action;
+      if (r1->depth.store_action != WMTStoreActionDontCare) // gw2 (sl-on-mac): preserve DiscardView/Clear DontCare
+        r1->depth.store_action = r0->depth.store_action;
       r1->stencil.load_action = r0->stencil.load_action;
       r1->stencil.clear_stencil = r0->stencil.clear_stencil;
-      r1->stencil.store_action = r0->stencil.store_action;
+      if (r1->stencil.store_action != WMTStoreActionDontCare) // gw2 (sl-on-mac): preserve DiscardView/Clear DontCare
+        r1->stencil.store_action = r0->stencil.store_action;
 
       if ((void *)r0->cmd_tail != &r0->cmd_head) {
         r0->cmd_tail->next.set(r1->cmd_head.next.get());
@@ -2142,6 +2174,7 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
       r1->gw2_checkpoint |= r0->gw2_checkpoint;
       r1->gw2_shown_wait |= r0->gw2_shown_wait; // gw2 (#271)
       r1->gw2_ds_used |= r0->gw2_ds_used; // gw2 (#389)
+      r1->gw2_merged_count += uint16_t(1 + r0->gw2_merged_count); // gw2 (sl-on-mac)
 
       currentFrameStatistics().render_pass_optimized++;
       r0->~RenderEncoderData();
@@ -2150,7 +2183,7 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
 
       return DXMT_ENCODER_LIST_OP_SYNCHRONIZE;
     }
-    if (gw2_enc_.on)
+    if (gw2_enc_.on || elide_dead_store_) // gw2 (#389, sl-on-mac)
       gw2::markDeadColorStoreByRender( // gw2 (#389)
           r0, r1, gw2StoresAttachment, [](WMTLoadAction l) { return l == WMTLoadActionClear; }
       );

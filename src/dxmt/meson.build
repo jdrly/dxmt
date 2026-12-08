@@ -51,6 +51,8 @@ dxmt_src += [
   'dxmt_gw2_deps.cpp', # gw2 (#132)
   'dxmt_gw2_present_fences.cpp', # gw2 (#353)
   'dxmt_gw2_cache_dir.cpp', # gw2 (#134)
+  'dxmt_gw2_rp_opt.cpp', # gw2 (sl-on-mac)
+  'dxmt_gw2_rp_opt_ctx.cpp', # gw2 (sl-on-mac)
 ]
 
 dxmt_shaders = [

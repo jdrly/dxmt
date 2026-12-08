@@ -43,6 +43,7 @@
 #include "dxmt_ring_bump_allocator.hpp"
 #include "dxmt_staging.hpp"
 #include "d3d11_resource.hpp"
+#include "d3d11_gw2_discard.hpp" // gw2 (sl-on-mac)
 #include "dxmt_texture.hpp"
 #include "util_flags.hpp"
 #include "util_math.hpp"
@@ -1308,6 +1309,22 @@ public:
   void
   STDMETHODCALLTYPE
   DiscardView1(ID3D11View *pResourceView, const D3D11_RECT *pRects, UINT NumRects) override {
+    if (gw2_discard_view_) { // gw2 (sl-on-mac): full-view DiscardView (d3d11_gw2_discard.hpp)
+      (void)pRects;
+      std::lock_guard<mutex_t> lock(mutex);
+      const bool in_render = cmdbuf_state == CommandBufferState::RenderEncoderActive ||
+                             cmdbuf_state == CommandBufferState::RenderPipelineReady ||
+                             cmdbuf_state == CommandBufferState::GeometryRenderPipelineReady ||
+                             cmdbuf_state == CommandBufferState::TessellationRenderPipelineReady;
+      const bool in_compute = cmdbuf_state == CommandBufferState::ComputeEncoderActive ||
+                              cmdbuf_state == CommandBufferState::ComputePipelineReady;
+      gw2::discardView1Impl(
+          pResourceView, NumRects, in_render, in_compute, state_,
+          [&] { InvalidateCurrentPass(false, gw2::PassClose::Other); },
+          [&](auto &&fn) { EmitST(std::forward<decltype(fn)>(fn)); }
+      );
+      return;
+    }
     ERR_ONCE("Not implemented");
   }
 #pragma endregion
@@ -4471,6 +4488,7 @@ public:
   // slot points at the upscaled texture for this one draw. The D3D11 state never changes; the guard
   // binds the game's SRV again when the draw call returns.
   const gw2::SubsampleMode gw2_subsample_mode_ = gw2::subsampleMode();
+  const bool gw2_discard_view_ = gw2::discardViewEnabled(); // gw2 (sl-on-mac): DXMT_DISCARD_VIEW
 
   struct Gw2SubsampleTarget {
     WMTPixelFormat format;
@@ -5078,27 +5096,31 @@ public:
             continue;
           }
           auto &color = info.colors[rtv.RenderTargetIndex];
+          bool discarded = ctx.gw2ConsumePendingDiscard(rtv.Texture, rtv.viewId, rtv.DepthPlane, gw2::kColorPlane) != 0; // gw2 (sl-on-mac)
           color.attachment = ctx.access<PipelineStage::Pixel>(rtv.Texture, rtv.viewId, ResourceAccess::ReadWrite);
           color.depth_plane = rtv.DepthPlane;
-          color.load_action = WMTLoadActionLoad;
+          color.load_action = discarded ? WMTLoadActionDontCare : WMTLoadActionLoad; // gw2 (sl-on-mac)
           color.store_action = WMTStoreActionStore;
           info.tile_barrier_pso_key.color_formats[rtv.RenderTargetIndex] = rtv.PixelFormat;
         };
 
         if (dsv.Texture.ptr()) {
           auto access_flag = ResourceAccess::Read;
+          uint8_t dsv_discarded = ctx.gw2ConsumePendingDiscard( // gw2 (sl-on-mac): DXMT_DISCARD_VIEW
+              dsv.Texture, dsv.viewId, 0, uint8_t(dsv_planar_flags & ~dsv.ReadOnlyFlags)
+          );
           // TODO: ...should know more about store behavior (e.g. DiscardView)
           if (dsv_planar_flags & 1) {
             auto &depth = info.depth;
             depth.attachment = ctx.access<PipelineStage::Pixel>(dsv.Texture, dsv.viewId, access_flag);
-            depth.load_action = WMTLoadActionLoad;
+            depth.load_action = (dsv_discarded & gw2::kDepthPlane) ? WMTLoadActionDontCare : WMTLoadActionLoad; // gw2 (sl-on-mac)
             depth.store_action = WMTStoreActionStore;
           }
 
           if (dsv_planar_flags & 2) {
             auto &stencil = info.stencil;
             stencil.attachment = ctx.access<PipelineStage::Pixel>(dsv.Texture, dsv.viewId, access_flag);
-            stencil.load_action = WMTLoadActionLoad;
+            stencil.load_action = (dsv_discarded & gw2::kStencilPlane) ? WMTLoadActionDontCare : WMTLoadActionLoad; // gw2 (sl-on-mac)
             stencil.store_action = WMTStoreActionStore;
           }
           // gw2 (#2): DEPTHSRV, if a shader of this pass reads the same texture

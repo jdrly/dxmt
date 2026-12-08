@@ -1,0 +1,258 @@
+# Isolated ARM64X + arm64 unixlib CI for the sl-on-mac branch.
+# Builds only the ARM64X and aarch64-unix tree (omitting x86_64 and i386 builds), uploads the
+# build as a 7-day workflow artifact (never touches any GitHub Release), runs the native test
+# suite and switch-table check, and lints this workflow with actionlint.
+name: SL ARM64
+
+on:
+  pull_request:
+    branches: [sl-on-mac]
+  push:
+    branches: [sl-on-mac]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sl-on-mac-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # The PR's own commit, not GitHub's merge commit, so VERSION and the artifact name match it.
+  COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+  XCODE_VERSION: "27.2"
+  MACOSX_DEPLOYMENT_TARGET: "26.0"
+  MESON_VERSION: 1.12.1
+  NINJA_VERSION: 1.13.0
+  LLVM_VERSION: 15.0.7
+  LLVM_SHA256: 8b5fcb24b4128cf04df1b0b9410ce8b1a729cb3c544e6da885d234280dedeac6
+  LLVM_BUILD: 1
+  WINE_ARM64EC_VERSION: wine-11.2
+  WINE_ARM64EC_SHA256: 834ec0d4f1dff94de187f29891dc9938306ea2602d0fff603b407225c916d881
+  LLVM_MINGW_VERSION: "20261104"
+  LLVM_MINGW_SHA256: 66cbd5178c4a71b0d473e68ede172f8eb7d15d023e67f39201d0a69e21f6bf3c
+  MACH9_VERSION: v0.4.0
+  MACH9_SHA256: 3b81aac9b93d5652872673b400769ec525f3bc2f1f7e2ec82c9f851d0a0db05d
+  CCACHE_VERSION: 4.14.3
+  CCACHE_SHA256: 764dd2a8100ff83e6bbd7b9a1e2016cc401be34bee8a70ea99698186622c34d5
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  arm64:
+    name: Build arm64
+    runs-on: xcode-27
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.COMMIT }}
+          fetch-depth: 0
+          submodules: true
+          persist-credentials: false
+      - name: Select Xcode
+        run: sudo xcode-select -s "/Applications/Xcode_$XCODE_VERSION.app"
+      - name: Metal Toolchain
+        run: |
+          if ! xcrun -sdk macosx metal --version >/dev/null 2>&1; then
+            echo "::warning::this runner's Xcode can't run metal, so the job downloads its Metal Toolchain"
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          xcrun -sdk macosx metal --version
+
+      - name: Restore Mach9
+        id: mach9
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: mach9-${{ env.MACH9_VERSION }}-ntdll
+          path: toolchains/mach9
+      - name: Download Mach9
+        if: steps.mach9.outputs.cache-hit != 'true'
+        run: |
+          w=wine/lib/wine
+          .github/gw2/toolchain.zsh fetch \
+            "https://github.com/athei/mach9/releases/download/$MACH9_VERSION/wine-$MACH9_VERSION-macos-arm64.tar.xz" \
+            "$MACH9_SHA256" toolchains/mach9 --strip-components 1 \
+            $w/aarch64-unix/winemac.so $w/aarch64-unix/ntdll.so $w/aarch64-unix/winemetal.so $w/dxgi/dxmt \
+            $w/aarch64-windows/libwinecrt0.a $w/aarch64-windows/libntdll.a $w/aarch64-windows/libdbghelp.a \
+            $w/i386-windows/libwinecrt0.a $w/i386-windows/libntdll.a $w/i386-windows/libdbghelp.a \
+            $w/aarch64-windows/ntdll.dll $w/i386-windows/ntdll.dll
+          find toolchains/mach9 | sort
+      - name: Save Mach9
+        if: steps.mach9.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: mach9-${{ env.MACH9_VERSION }}-ntdll
+          path: toolchains/mach9
+
+      - name: Restore Wine
+        id: wine
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: wine-arm64ec-${{ env.WINE_ARM64EC_VERSION }}
+          path: toolchains/wine
+      - name: Download Wine
+        if: steps.wine.outputs.cache-hit != 'true'
+        run: .github/gw2/toolchain.zsh fetch "https://github.com/3Shain/wine/releases/download/$WINE_ARM64EC_VERSION/$WINE_ARM64EC_VERSION.tar.gz" "$WINE_ARM64EC_SHA256" toolchains/wine --strip-components 2
+      - name: Save Wine
+        if: steps.wine.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: wine-arm64ec-${{ env.WINE_ARM64EC_VERSION }}
+          path: toolchains/wine
+
+      - name: Restore llvm-mingw
+        id: mingw
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: llvm-mingw-${{ env.LLVM_MINGW_VERSION }}
+          path: toolchains/llvm-mingw
+      - name: Download llvm-mingw
+        if: steps.mingw.outputs.cache-hit != 'true'
+        run: .github/gw2/toolchain.zsh fetch "https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW_VERSION/llvm-mingw-$LLVM_MINGW_VERSION-ucrt-macos-universal.tar.xz" "$LLVM_MINGW_SHA256" toolchains/llvm-mingw --strip-components 1
+      - name: Save llvm-mingw
+        if: steps.mingw.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: llvm-mingw-${{ env.LLVM_MINGW_VERSION }}
+          path: toolchains/llvm-mingw
+
+      - name: Install meson
+        run: pip3 install --break-system-packages "meson==$MESON_VERSION" "ninja==$NINJA_VERSION"
+      - name: Restore LLVM
+        id: llvm
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: llvm-${{ env.LLVM_VERSION }}-arm64-macos${{ env.MACOSX_DEPLOYMENT_TARGET }}-${{ env.LLVM_BUILD }}
+          path: toolchains/llvm
+      - name: Build LLVM
+        if: steps.llvm.outputs.cache-hit != 'true'
+        run: .github/gw2/toolchain.zsh llvm arm64 toolchains/llvm
+      - name: Save LLVM
+        if: steps.llvm.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: llvm-${{ env.LLVM_VERSION }}-arm64-macos${{ env.MACOSX_DEPLOYMENT_TARGET }}-${{ env.LLVM_BUILD }}
+          path: toolchains/llvm
+
+      - name: Fetch ccache
+        run: .github/gw2/toolchain.zsh fetch "https://github.com/ccache/ccache/releases/download/v$CCACHE_VERSION/ccache-$CCACHE_VERSION-darwin.tar.gz" "$CCACHE_SHA256" toolchains/ccache --strip-components 1 "ccache-$CCACHE_VERSION-darwin/ccache"
+      - name: Compiler cache settings
+        id: ccache
+        run: PATH="$PATH:$PWD/toolchains/llvm-mingw/bin" .github/gw2/ccache.zsh setup sl-arm64 build-arm64ec.txt
+      - name: Restore the compiler cache
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ steps.ccache.outputs.key }}
+          restore-keys: ${{ steps.ccache.outputs.prefix }}
+          path: ${{ runner.temp }}/ccache
+
+      - name: Build
+        run: |
+          export PATH="$CCACHE_LINKS:$PATH:$PWD/toolchains/llvm-mingw/bin"
+          mkdir -p toolchains/mach9/bin
+          ln -sf "$PWD/toolchains/wine/bin/winebuild" toolchains/mach9/bin/winebuild
+          arm64ec-w64-mingw32-gcc --version | head -1
+          stats=${CCACHE_STATSLOG%.log}
+          export CCACHE_STATSLOG=$stats-build-arm64.log CCACHE_DEPEND=1
+          meson setup build-arm64 --cross-file build-arm64ec.txt --buildtype release --strip --prefix "$PWD/install" \
+            -Dwine_install_path=toolchains/mach9 -Dnative_llvm_path=toolchains/llvm
+          meson compile -C build-arm64
+          meson install -C build-arm64 --quiet
+      - name: Compiler cache statistics
+        run: |
+          { echo '```'; .github/gw2/ccache.zsh stats; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Save the compiler cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/sl-on-mac'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ steps.ccache.outputs.key }}
+          path: ${{ runner.temp }}/ccache
+      - name: What a bridge thunk calls
+        run: |
+          export PATH="$PATH:$PWD/toolchains/llvm-mingw/bin"
+          {
+            echo '```'
+            python3 -I .github/gw2/unix-call.py build-arm64 __wine_unix_call_arm64ec toolchains/llvm-mingw/bin/llvm-objdump
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Stage and verify arm64 tree
+        run: |
+          rm -f install/*/*.dll.a
+          mkdir dist
+          mv install/aarch64-windows install/aarch64-unix dist/
+          rmdir install
+          wine=$(strings -a toolchains/mach9/lib/wine/aarch64-unix/ntdll.so | grep -oE 'wine-[0-9]+\.[0-9]+(-[0-9]+-g[0-9a-f]+)?' | sort -u)
+          {
+            git -c diff.ignoreSubmodules=all describe --always --dirty
+            echo "commit: $COMMIT"
+            echo "engine: Mach9 $MACH9_VERSION (wine-$MACH9_VERSION-macos-arm64.tar.xz, sha256 $MACH9_SHA256), $wine"
+            echo "toolchain: llvm-mingw $LLVM_MINGW_VERSION, Xcode $XCODE_VERSION (macOS SDK $(xcrun -sdk macosx --show-sdk-version)), LLVM $LLVM_VERSION, macOS $MACOSX_DEPLOYMENT_TARGET, meson $MESON_VERSION"
+          } >dist/VERSION
+          cp COPYING.LIB LICENSE dist/
+          cat dist/VERSION
+          find dist -type f | sort
+          # Verify winemetal.so links to @rpath/winemac.so and @rpath/ntdll.so and d3d11.dll carries VERSION.
+          [[ $(lipo -archs dist/aarch64-unix/winemetal.so) == arm64 ]]
+          otool -L dist/aarch64-unix/winemetal.so | tee /dev/stderr |
+            grep -c -E '^[[:space:]]+@rpath/(winemac|ntdll)\.so ' | grep -qx 2
+          version=$(head -1 dist/VERSION)
+          strings -a dist/aarch64-windows/d3d11.dll | grep -xF "$version" >/dev/null
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dxmt-arm64-${{ env.COMMIT }}
+          path: dist
+          retention-days: 7
+          if-no-files-found: error
+
+  tests:
+    name: Native tests
+    runs-on: xcode-27
+    timeout-minutes: 30
+    env:
+      GW2_TEST_DIR: ${{ github.workspace }}/gw2-tests
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.COMMIT }}
+          persist-credentials: false
+      - name: zsh syntax
+        run: |
+          for f in tests/gw2/*.zsh .github/gw2/*.zsh; do zsh -n "$f"; echo "ok $f"; done
+      - name: Switch table against the sources
+        run: |
+          python3 -I .github/gw2/switch-table.py --self-test
+          python3 -I .github/gw2/switch-table.py
+      - name: Select Xcode
+        run: sudo xcode-select -s "/Applications/Xcode_$XCODE_VERSION.app"
+      - name: Pure and Metal tests
+        run: |
+          status=0
+          tests/gw2/run.zsh all | tee "$RUNNER_TEMP/tests.txt" || status=$?
+          awk '$1 == "skip" { print $2 }' "$RUNNER_TEMP/tests.txt" | while read -r t; do
+            echo "== $t"
+            grep -i -E 'skip|device' "$GW2_TEST_DIR/$t.log" | head -4 || true
+          done
+          exit "$status"
+
+  lint:
+    name: Lint
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.COMMIT }}
+          persist-credentials: false
+      - name: actionlint
+        env:
+          ACTIONLINT_VERSION: 1.7.12
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          f="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$f" "https://github.com/rhysd/actionlint/releases/download/v$ACTIONLINT_VERSION/$f"
+          echo "$ACTIONLINT_SHA256  $RUNNER_TEMP/$f" | sha256sum -c
+          tar -xzf "$RUNNER_TEMP/$f" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" -color .github/workflows/sl-on-mac.yml
