@@ -15,6 +15,7 @@ sw::Switch<bool> kDedupResolve{"DXMT_DEDUP_RESOLVE", true, sw::legacy::notZero};
 sw::Switch<bool> kOpaqueFullscreenDontCare{"DXMT_OPAQUE_FULLSCREEN_DONTCARE", true, sw::legacy::notZero};
 sw::Switch<bool> kBatchBlitCompute{"DXMT_BATCH_BLIT_COMPUTE", true, sw::legacy::notZero};
 sw::Switch<uint32_t> kPassDump{"DXMT_PASS_DUMP", 0, sw::legacy::strtoul32};
+sw::Switch<bool> kPassTiming{"DXMT_PASS_TIMING", false, sw::legacy::notZero};
 std::atomic<bool> g_pass_dump_done{false};
 
 } // namespace
@@ -164,6 +165,17 @@ passDumpPending() {
 void
 markPassDumpDone() {
   g_pass_dump_done.store(true, std::memory_order_relaxed);
+}
+
+bool
+passTimingEnabled() {
+  static const bool on = [] {
+    bool v = kPassTiming();
+    if (v)
+      Logger::info("Render passes: per-encoder GPU timestamp profiling on for DXMT_PASS_DUMP frame (DXMT_PASS_TIMING)");
+    return v;
+  }();
+  return on;
 }
 
 } // namespace dxmt::gw2

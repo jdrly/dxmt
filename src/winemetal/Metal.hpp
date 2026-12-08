@@ -742,6 +742,16 @@ public:
     return RenderCommandEncoder{MTLCommandBuffer_renderCommandEncoder(handle, &info)};
   }
 
+  // gw2 (sl-on-mac): DXMT_PASS_TIMING
+  RenderCommandEncoder
+  renderCommandEncoderWithSampleBuffers(
+      const WMTRenderPassInfo &info, const WMTRenderSampleBufferAttachmentInfo *attachments, uint64_t num_attachments
+  ) {
+    return RenderCommandEncoder{
+        MTLCommandBuffer_renderCommandEncoderWithSampleBuffers(handle, &info, attachments, num_attachments)
+    };
+  }
+
   BlitCommandEncoder
   blitCommandEncoder() {
     return BlitCommandEncoder{MTLCommandBuffer_blitCommandEncoder(handle)};
@@ -755,6 +765,16 @@ public:
   ComputeCommandEncoder
   computeCommandEncoder(bool concurrent) {
     return ComputeCommandEncoder{MTLCommandBuffer_computeCommandEncoder(handle, concurrent)};
+  }
+
+  // gw2 (sl-on-mac): DXMT_PASS_TIMING
+  ComputeCommandEncoder
+  computeCommandEncoderWithSampleBuffers(
+      bool concurrent, const WMTSampleBufferAttachmentInfo *attachments, uint64_t num_attachments
+  ) {
+    return ComputeCommandEncoder{
+        MTLCommandBuffer_computeCommandEncoderWithSampleBuffers(handle, concurrent, attachments, num_attachments)
+    };
   }
 
   void
@@ -1077,6 +1097,14 @@ public:
   Reference<CounterSampleBuffer>
   newCounterSampleBuffer(uint32_t sample_count, bool shared = true) {
     return Reference<CounterSampleBuffer>(MTLCounterSampleBuffer_newTimestampBuffer(handle, sample_count, shared));
+  }
+
+  // gw2 (sl-on-mac): DXMT_PASS_TIMING
+  WMTTimestampCalibrationSample
+  sampleTimestamps() {
+    WMTTimestampCalibrationSample out{};
+    MTLDevice_sampleTimestamps(handle, &out);
+    return out;
   }
 
   Reference<IndirectCommandBuffer>

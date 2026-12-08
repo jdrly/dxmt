@@ -296,3 +296,44 @@ MTL4CommandBuffer_encodeSpatialScale(
   params.residency_set = residency_set;
   UNIX_CALL(MTL4CommandBuffer_encodeSpatialScale, &params);
 }
+
+/* gw2 (sl-on-mac): DXMT_PASS_TIMING */
+WINEMETAL_API obj_handle_t
+MTLCommandBuffer_renderCommandEncoderWithSampleBuffers(
+    obj_handle_t cmdbuf, const struct WMTRenderPassInfo *info,
+    const struct WMTRenderSampleBufferAttachmentInfo *sample_buffer_attachments,
+    uint64_t num_sample_buffer_attachments
+) {
+  struct unixcall_mtlcommandbuffer_rendercommandencoderwithsamplebuffers params;
+  params.cmdbuf = cmdbuf;
+  WMT_MEMPTR_SET(params.info, info);
+  WMT_MEMPTR_SET(params.attachments, sample_buffer_attachments);
+  params.num_attachments = num_sample_buffer_attachments;
+  params.ret = NULL_OBJECT_HANDLE;
+  UNIX_CALL(MTLCommandBuffer_renderCommandEncoderWithSampleBuffers, &params);
+  return params.ret;
+}
+
+WINEMETAL_API obj_handle_t
+MTLCommandBuffer_computeCommandEncoderWithSampleBuffers(
+    obj_handle_t cmdbuf, bool concurrent,
+    const struct WMTSampleBufferAttachmentInfo *sample_buffer_attachments,
+    uint64_t num_sample_buffer_attachments
+) {
+  struct unixcall_mtlcommandbuffer_computecommandencoderwithsamplebuffers params;
+  params.cmdbuf = cmdbuf;
+  params.concurrent = concurrent ? 1 : 0;
+  WMT_MEMPTR_SET(params.attachments, sample_buffer_attachments);
+  params.num_attachments = num_sample_buffer_attachments;
+  params.ret = NULL_OBJECT_HANDLE;
+  UNIX_CALL(MTLCommandBuffer_computeCommandEncoderWithSampleBuffers, &params);
+  return params.ret;
+}
+
+WINEMETAL_API void
+MTLDevice_sampleTimestamps(obj_handle_t device, struct WMTTimestampCalibrationSample *out) {
+  struct unixcall_mtldevice_sampletimestamps params;
+  params.device = device;
+  WMT_MEMPTR_SET(params.out, out);
+  UNIX_CALL(MTLDevice_sampleTimestamps, &params);
+}

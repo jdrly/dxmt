@@ -6,6 +6,7 @@ winemetal_unix_src = files(
   'cache.c',
   'mtl4.c', # gw2 (#32)
   'mtl4fx.c', # gw2 (#56)
+  'pass_timing.c', # gw2 (sl-on-mac)
 )
 # ... and the frameworks and libraries it links, for the same targets
 winemetal_unix_link_args = [
