@@ -25,7 +25,7 @@
 #include "dxmt_counter.hpp"
 #include "dxmt_deptrack.hpp"
 #include "dxmt_gw2_cmds.hpp"
-#include "dxmt_gw2_rp_opt.hpp"
+#include "dxmt_gw2_rp_opt.hpp" // gw2 (sl-on-mac)
 #include "dxmt_gw2_rebind.hpp"
 #include "dxmt_gw2_residency.hpp"
 #include "dxmt_gw2_mtl4_encoding.hpp"
@@ -174,7 +174,7 @@ struct RenderEncoderColorAttachmentData {
   uint16_t resolve_level;
   uint16_t resolve_slice;
   uint32_t resolve_depth_plane;
-  uint64_t gw2_clear_prev_reader_id = 0;
+  uint64_t gw2_clear_prev_reader_id = 0; // gw2 (sl-on-mac): Resolve dead-MSAA check across folded clears
   uint64_t gw2_clear_prev_writer_id = 0;
 };
 
@@ -226,7 +226,7 @@ struct RenderEncoderData : EncoderData {
   bool use_emulated_so = 0;
   uint8_t gw2_ds_used = 0;          // gw2 (#389): depth (1) / stencil (2) planes used by a draw in this pass
   uint8_t gw2_dead_color_store = 0; // gw2 (#389): colour slots whose store is overwritten by a later clear
-  uint16_t gw2_merged_count = 0;    // count of earlier encoders folded/merged into this pass
+  uint16_t gw2_merged_count = 0;    // gw2 (sl-on-mac): earlier encoders folded/merged into this pass
   TileBarrierPSOKey tile_barrier_pso_key = {};
   WMT::RenderPipelineState last_pso = {};
   // gw2 (#30): the pipeline this encoder's command list has bound last through bindDrawPipeline, or
@@ -258,7 +258,7 @@ struct ClearEncoderData : EncoderData {
   unsigned array_length;
   unsigned width;
   unsigned height;
-  uint64_t gw2_prev_reader_id = 0;
+  uint64_t gw2_prev_reader_id = 0; // gw2 (sl-on-mac): snapshot before clear access for Resolve dead-MSAA check
   uint64_t gw2_prev_writer_id = 0;
 
   ClearEncoderData() {}
@@ -267,9 +267,9 @@ struct ClearEncoderData : EncoderData {
 struct ResolveEncoderData : EncoderData {
   TextureViewRef src;
   TextureViewRef dst;
-  bool gw2_sole_reader = false;
-  bool gw2_dead_src_store = false;
-  bool gw2_discarded_src = false;
+  bool gw2_sole_reader = false;    // gw2 (sl-on-mac): no prior reader since last write to src
+  bool gw2_dead_src_store = false; // gw2 (sl-on-mac): src overwritten by later clear
+  bool gw2_discarded_src = false;  // gw2 (sl-on-mac): src discarded by DiscardView
 };
 
 class Presenter;
@@ -404,7 +404,7 @@ public:
     auto allocation = texture->current();
     retainAllocation(allocation);
     gw2NoteShownWrite(allocation, flags); // gw2 (#271)
-    gw2NoteTextureAccess(allocation, flags);
+    gw2NoteTextureAccess(allocation, flags); // gw2 (sl-on-mac)
     if (!allocation->flags().test(TextureAllocationFlag::GpuReadonly)) {
       if (likely(allocation->flags().test(TextureAllocationFlag::ShaderReadonly))) {
         track<stage>(allocation->fenceTrackers[0], flags);
@@ -423,7 +423,7 @@ public:
     auto allocation = texture->current();
     retainAllocation(allocation);
     gw2NoteShownWrite(allocation, flags); // gw2 (#271)
-    gw2NoteTextureAccess(allocation, flags);
+    gw2NoteTextureAccess(allocation, flags); // gw2 (sl-on-mac)
     auto &view = texture->view(viewId, allocation);
     if (!allocation->flags().test(TextureAllocationFlag::GpuReadonly)) {
       if (likely(allocation->flags().test(TextureAllocationFlag::ShaderReadonly))) {
@@ -452,7 +452,7 @@ public:
       encoder_current->gw2_shown_wait = true;
   }
 
-  // Track last reader/writer encoder id and invalidate any pending DiscardView on texture access.
+  // gw2 (sl-on-mac): track last reader/writer encoder id and invalidate pending DiscardView on texture access
   void
   gw2NoteTextureAccess(TextureAllocation *allocation, int flags) {
     if (unlikely(allocation->gw2PendingDiscard.active()))
@@ -466,6 +466,7 @@ public:
     }
   }
 
+  // gw2 (sl-on-mac): defined in dxmt_gw2_rp_opt_ctx.cpp
   void gw2DiscardView(
       Rc<Texture> const &texture, uint64_t view_id, uint32_t depth_plane, uint32_t width, uint32_t height,
       uint32_t array_length, uint8_t planes
@@ -1058,6 +1059,9 @@ private:
   // gw2 (#4): was isEncoderSignatureMatched; returns why the two can't merge, Refuse::None if they can
   gw2::Refuse encoderSignatureMismatch(RenderEncoderData* former, RenderEncoderData* latter);
   void gw2CountAttachments(RenderEncoderData *data);
+  // gw2 (sl-on-mac): defined in dxmt_gw2_rp_opt_ctx.cpp
+  DXMT_ENCODER_LIST_OP gw2CheckResolveRelation(ResolveEncoderData *resolve, EncoderData *latter);
+  void gw2ElideDeadRenderStores(EncoderData **encoders, unsigned encoder_count);
   void gw2DumpChunkPasses(EncoderData **encoders, unsigned encoder_count, uint64_t seq_id);
   bool gw2AttachmentsResident(RenderEncoderData *data); // gw2 (#153)
   RenderEncoderColorAttachmentData *isClearColorSignatureMatched(ClearEncoderData* former, RenderEncoderData* latter);
@@ -1157,6 +1161,7 @@ private:
   gw2::RebindCounters gw2_rebind_; // gw2 (#30): the encode thread's REBIND counters
   bool skip_rebind_ = gw2::skipRebind(); // gw2 (#30): DXMT_SKIP_REBIND
   bool rebind_logged_ = false;           // gw2 (#30): the first skip is logged
+  // gw2 (sl-on-mac): DXMT_ELIDE_DEAD_STORE, DXMT_DISCARD_VIEW, DXMT_PASS_DUMP (dxmt_gw2_rp_opt.hpp)
   bool elide_dead_store_ = gw2::elideDeadStore();
   bool discard_view_ = gw2::discardViewEnabled();
   uint32_t pass_dump_target_ = gw2::passDumpTargetFrame();
