@@ -73,20 +73,58 @@ countBlitCommands(const wmtcmd_base *head) {
   return cmds;
 }
 
-uint32_t
-countDistinctRenderPsos(const wmtcmd_base *head) {
+gw2::RenderGeomStats
+inspectRenderCommands(const wmtcmd_base *head, uint32_t &pso_count) {
+  gw2::RenderGeomStats stats{};
   std::vector<obj_handle_t> psos;
   for (auto *cmd = static_cast<const wmtcmd_base *>(head->next.ptr); cmd;
        cmd = static_cast<const wmtcmd_base *>(cmd->next.ptr)) {
-    if (cmd->type == WMTRenderCommandSetPSO) {
+    switch (cmd->type) {
+    case WMTRenderCommandSetPSO: {
       auto handle = reinterpret_cast<const wmtcmd_render_setpso *>(cmd)->pso;
       if (handle)
         psos.push_back(handle);
+      break;
+    }
+    case WMTRenderCommandDraw: {
+      auto *d = reinterpret_cast<const wmtcmd_render_draw *>(cmd);
+      stats.recordDirectDraw(d->vertex_count, d->instance_count);
+      break;
+    }
+    case WMTRenderCommandDrawIndexed: {
+      auto *d = reinterpret_cast<const wmtcmd_render_draw_indexed *>(cmd);
+      stats.recordDirectDraw(d->index_count, d->instance_count);
+      break;
+    }
+    case WMTRenderCommandDrawIndirect:
+    case WMTRenderCommandDrawIndexedIndirect:
+    case WMTRenderCommandDrawMeshThreadgroupsIndirect:
+    case WMTRenderCommandDXMTGeometryDrawIndirect:
+    case WMTRenderCommandDXMTGeometryDrawIndexedIndirect:
+    case WMTRenderCommandDXMTTessellationMeshDrawIndirect:
+    case WMTRenderCommandDXMTTessellationMeshDrawIndexedIndirect:
+      stats.recordIndirectDraw();
+      break;
+    case WMTRenderCommandDrawMeshThreadgroups:
+    case WMTRenderCommandDXMTGeometryDraw:
+    case WMTRenderCommandDXMTGeometryDrawIndexed:
+    case WMTRenderCommandDXMTTessellationMeshDraw:
+    case WMTRenderCommandDXMTTessellationMeshDrawIndexed:
+      stats.recordOtherDraw();
+      break;
+    case WMTRenderCommandWaitForFence:
+    case WMTRenderCommandMemoryBarrier:
+    case WMTRenderCommandDispatchThreadsPerTile:
+      stats.recordBarrier();
+      break;
+    default:
+      break;
     }
   }
   std::sort(psos.begin(), psos.end());
   psos.erase(std::unique(psos.begin(), psos.end()), psos.end());
-  return uint32_t(psos.size());
+  pso_count = uint32_t(psos.size());
+  return stats;
 }
 
 uint32_t
@@ -692,7 +730,8 @@ ArgumentEncodingContext::gw2DumpChunkPasses(
       gw2::PassDumpRenderInfo info{};
       info.frame = frame_id_;
       info.index = idx;
-      info.draws = countRenderDraws(reinterpret_cast<const wmtcmd_base *>(&data->cmd_head));
+      info.geom = inspectRenderCommands(reinterpret_cast<const wmtcmd_base *>(&data->cmd_head), info.pso_count);
+      info.draws = info.geom.draws;
       info.width = data->render_target_width;
       info.height = data->render_target_height;
       info.layers = data->render_target_array_length;
@@ -700,7 +739,6 @@ ArgumentEncodingContext::gw2DumpChunkPasses(
       info.merged = data->gw2_merged_count;
       info.ds_used = data->gw2_ds_used;
       info.dead_store = data->gw2_dead_color_store;
-      info.pso_count = countDistinctRenderPsos(reinterpret_cast<const wmtcmd_base *>(&data->cmd_head));
       auto dom = data->gw2_shaders.dominant();
       info.vs_sha1 = dom.vs;
       info.ps_sha1 = dom.ps;
@@ -753,6 +791,7 @@ ArgumentEncodingContext::gw2DumpChunkPasses(
         m.samples = std::max(info.samples, 1u);
         m.merged = info.merged;
         m.pso_count = info.pso_count;
+        m.geom = info.geom;
         m.vs_sha1 = info.vs_sha1;
         m.ps_sha1 = info.ps_sha1;
         slot_to_meta[k] = int32_t(metas.size());

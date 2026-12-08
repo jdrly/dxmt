@@ -15,6 +15,7 @@ namespace dxmt::gw2 {
 struct PassTimingFrameAccumulator {
   uint64_t frame = 0;
   uint32_t chunks = 0;
+  PassTimingChunkSummary totals{};
   std::vector<PassTimingResolvedEntry> entries;
 
   explicit PassTimingFrameAccumulator(uint64_t f) : frame(f) {}
@@ -25,12 +26,20 @@ struct PassTimingFrameAccumulator {
     auto top = selectTopPassTimings(entries, kPassTimeTopN);
     for (const auto &e : top)
       Logger::info(formatPassTimeEntry(frame, e, true));
-    Logger::info(formatPassTimeEnd(frame, chunks, entries));
+    Logger::info(formatPassTimeEnd(frame, chunks, entries, &totals));
   }
 
   void
-  addChunk(const std::vector<PassTimingResolvedEntry> &chunk_entries) {
+  addChunk(const std::vector<PassTimingResolvedEntry> &chunk_entries, const PassTimingChunkSummary &summary) {
     chunks++;
+    totals.valid_count += summary.valid_count;
+    totals.total_count += summary.total_count;
+    totals.gpu_sum_ms += summary.gpu_sum_ms;
+    totals.wall_ms += summary.wall_ms;
+    totals.busy_ms += summary.busy_ms;
+    totals.v_sum_ms += summary.v_sum_ms;
+    totals.f_sum_ms += summary.f_sum_ms;
+    totals.vf_ovlp_ms += summary.vf_ovlp_ms;
     entries.insert(entries.end(), chunk_entries.begin(), chunk_entries.end());
   }
 };
@@ -62,21 +71,12 @@ public:
     std::vector<uint64_t> raw(total_samples_, kCounterErrorValue);
     sample_buffer_.resolveCounterRange(0, total_samples_, raw.data(), total_samples_ * sizeof(uint64_t));
     auto resolved = resolvePassTimingEntries(metas_.data(), metas_.size(), raw.data(), raw.size(), ns_per_tick);
-    uint32_t valid_count = 0;
-    double gpu_sum = 0.0;
-    for (const auto &e : resolved) {
-      if (e.valid) {
-        valid_count++;
-        gpu_sum += e.gpu_ms;
-      }
-    }
-    Logger::info(formatPassTimeChunk(
-        frame_, chunk_idx_, seq_id_, valid_count, uint32_t(resolved.size()), gpu_sum, ns_per_tick
-    ));
+    auto summary = summarizePassTimingChunk(resolved);
+    Logger::info(formatPassTimeChunk(frame_, chunk_idx_, seq_id_, summary, ns_per_tick));
     for (const auto &e : resolved)
       Logger::info(formatPassTimeEntry(frame_, e, false));
     if (accum_)
-      accum_->addChunk(resolved);
+      accum_->addChunk(resolved, summary);
   }
 
   PassTimingReadback(const PassTimingReadback &) = delete;

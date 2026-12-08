@@ -218,11 +218,17 @@ testResolveTopAndFormatting() {
   CHECK(resolved.size() == metas.size());
   CHECK(resolved[0].valid && near(resolved[0].v_ms, 1.10) && near(resolved[0].f_ms, 7.32) &&
         near(resolved[0].gpu_ms, 8.42));
-  CHECK(resolved[1].valid && near(resolved[1].gpu_ms, 2.50));
-  CHECK(resolved[2].valid && near(resolved[2].gpu_ms, 0.50));
+  CHECK(near(resolved[0].v_start_ms, 0.00) && near(resolved[0].v_end_ms, 1.10));
+  CHECK(near(resolved[0].f_start_ms, 2.00) && near(resolved[0].f_end_ms, 9.32));
+  CHECK(resolved[1].valid && resolved[1].e_valid && near(resolved[1].gpu_ms, 2.50));
+  CHECK(near(resolved[1].e_start_ms, 19.00) && near(resolved[1].e_end_ms, 21.50));
+  CHECK(resolved[2].valid && resolved[2].e_valid && near(resolved[2].gpu_ms, 0.50));
+  CHECK(near(resolved[2].e_start_ms, 22.00) && near(resolved[2].e_end_ms, 22.50));
   CHECK(resolved[3].valid && !resolved[3].v_valid && resolved[3].f_valid && near(resolved[3].gpu_ms, 0.25));
+  CHECK(near(resolved[3].f_start_ms, 23.00) && near(resolved[3].f_end_ms, 23.25));
   CHECK(resolved[4].valid && !resolved[4].v_valid && resolved[4].f_valid && near(resolved[4].gpu_ms, 0.75));
-  CHECK(!resolved[5].valid);
+  CHECK(near(resolved[4].f_start_ms, 24.00) && near(resolved[4].f_end_ms, 24.75));
+  CHECK(!resolved[5].valid && !resolved[5].v_valid && !resolved[5].f_valid && !resolved[5].e_valid);
 
   auto top = selectTopPassTimings(resolved, kPassTimeTopN);
   CHECK(top.size() == kPassTimeTopN);
@@ -236,33 +242,42 @@ testResolveTopAndFormatting() {
   }
 
   std::string top0 = formatPassTimeEntry(120, top[0], true);
-  CHECK(top0 == "PASSTIME top #233 Render gpu=8.42ms (v=1.10ms f=7.32ms) draws=575 dim=3840x2160 s=1 merged=0 psos=4 vs=112233445566 ps=abcd1234ef56");
+  CHECK(top0 == "PASSTIME top #233 Render gpu=8.42ms (v=1.10ms f=7.32ms) vt=[0.00..1.10] ft=[2.00..9.32] draws=575 dim=3840x2160 s=1 merged=0 psos=4 vs=112233445566 ps=abcd1234ef56");
   CHECK(top0.size() <= kPassDumpMaxLine);
 
   std::string enc0 = formatPassTimeEntry(120, resolved[0], false);
-  CHECK(enc0 == "PASSTIME f=120 #233 Render gpu=8.42ms (v=1.10ms f=7.32ms) draws=575 dim=3840x2160 s=1 merged=0 psos=4 vs=112233445566 ps=abcd1234ef56");
+  CHECK(enc0 == "PASSTIME f=120 #233 Render gpu=8.42ms (v=1.10ms f=7.32ms) vt=[0.00..1.10] ft=[2.00..9.32] draws=575 dim=3840x2160 s=1 merged=0 psos=4 vs=112233445566 ps=abcd1234ef56");
 
   std::string comp1 = formatPassTimeEntry(120, resolved[1], false);
-  CHECK(comp1 == "PASSTIME f=120 #10 Compute gpu=2.50ms dispatches=8 merged=0 psos=2 cs=deadbeef0001");
+  CHECK(comp1 == "PASSTIME f=120 #10 Compute gpu=2.50ms et=[19.00..21.50] dispatches=8 merged=0 psos=2 cs=deadbeef0001");
 
   std::string blit2 = formatPassTimeEntry(120, resolved[2], false);
-  CHECK(blit2 == "PASSTIME f=120 #11 Blit gpu=0.50ms cmds=3 merged=0");
+  CHECK(blit2 == "PASSTIME f=120 #11 Blit gpu=0.50ms et=[22.00..22.50] cmds=3 merged=0");
 
   std::string clear3 = formatPassTimeEntry(120, resolved[3], false);
-  CHECK(clear3 == "PASSTIME f=120 #12 Clear gpu=0.25ms (v=n/a f=0.25ms) dim=1920x1080 s=1");
+  CHECK(clear3 == "PASSTIME f=120 #12 Clear gpu=0.25ms (v=n/a f=0.25ms) ft=[23.00..23.25] dim=1920x1080 s=1");
 
   std::string resolve4 = formatPassTimeEntry(120, resolved[4], false);
-  CHECK(resolve4 == "PASSTIME f=120 #13 Resolve gpu=0.75ms (v=n/a f=0.75ms) dim=1920x1080 s=4");
+  CHECK(resolve4 == "PASSTIME f=120 #13 Resolve gpu=0.75ms (v=n/a f=0.75ms) ft=[24.00..24.75] dim=1920x1080 s=4");
 
   std::string bad5 = formatPassTimeEntry(120, resolved[5], false);
-  CHECK(bad5.find("PASSTIME f=120 #14 Render gpu=n/a (v=n/a f=n/a)") == 0);
+  CHECK(bad5.find("PASSTIME f=120 #14 Render gpu=n/a (v=n/a f=n/a) draws=") == 0);
 
-  std::string chunk_hdr = formatPassTimeChunk(120, 0, 77, 21, 22, 26.02, 41.6667);
-  CHECK(chunk_hdr == "PASSTIME frame=120 chunk=0 seq=77 encoders=21/22 gpu_sum=26.02ms scale=41.6667ns/t");
+  auto summary = summarizePassTimingChunk(resolved);
+  CHECK(summary.valid_count == 21 && summary.total_count == 22);
+  CHECK(near(summary.gpu_sum_ms, 26.02));
+  CHECK(near(summary.wall_ms, 30.60));
+  CHECK(near(summary.busy_ms, 14.02));
+  CHECK(near(summary.v_sum_ms, 1.10));
+  CHECK(near(summary.f_sum_ms, 8.32));
+  CHECK(near(summary.vf_ovlp_ms, 0.0));
+
+  std::string chunk_hdr = formatPassTimeChunk(120, 0, 77, summary, 41.6667);
+  CHECK(chunk_hdr == "PASSTIME frame=120 chunk=0 seq=77 encoders=21/22 gpu_sum=26.02ms wall=30.60ms busy=14.02ms v_sum=1.10ms f_sum=8.32ms vf_ovlp=0.00ms scale=41.6667ns/t");
   CHECK(chunk_hdr.size() <= kPassDumpMaxLine);
 
-  std::string end_line = formatPassTimeEnd(120, 2, resolved);
-  CHECK(end_line == "PASSTIME frame=120 end encoders=21/22 chunks=2 gpu_sum=26.02ms render=8.42ms compute=16.10ms blit=0.50ms clear=0.25ms resolve=0.75ms");
+  std::string end_line = formatPassTimeEnd(120, 2, resolved, &summary);
+  CHECK(end_line == "PASSTIME frame=120 end encoders=21/22 chunks=2 gpu_sum=26.02ms wall=30.60ms busy=14.02ms v_sum=1.10ms f_sum=8.32ms vf_ovlp=0.00ms render=8.42ms compute=16.10ms blit=0.50ms clear=0.25ms resolve=0.75ms");
   CHECK(end_line.size() <= kPassDumpMaxLine);
 
   std::string begin_off = formatPassDumpBegin(120, true, true, true, true, true, true, false);
@@ -288,6 +303,158 @@ testResolveTopAndFormatting() {
   CHECK(cdump.size() <= kPassDumpMaxLine);
 }
 
+void
+testRenderGeomStatsAndFormatting() {
+  RenderGeomStats empty{};
+  std::string s_empty;
+  appendRenderGeomStats(s_empty, empty);
+  CHECK(s_empty.empty());
+
+  RenderGeomStats g{};
+  g.recordDirectDraw(3000, 1);
+  g.recordDirectDraw(1024, 64);
+  g.recordDirectDraw(600, 12);
+  g.recordIndirectDraw();
+  g.recordIndirectDraw();
+  g.recordOtherDraw();
+  g.recordBarrier();
+  g.recordBarrier();
+  g.recordBarrier();
+  CHECK(g.draws == 6);
+  CHECK(g.verts == 3000ull + 65536ull + 7200ull);
+  CHECK(g.inst == 77ull);
+  CHECK(g.max_inst == 64u);
+  CHECK(g.ind == 2u);
+  CHECK(g.maxv == 65536ull);
+  CHECK(g.maxv_vc == 1024ull);
+  CHECK(g.maxv_ic == 64u);
+  CHECK(g.bar == 3u);
+
+  std::string formatted;
+  appendRenderGeomStats(formatted, g);
+  CHECK(formatted == " verts=75736 inst=77 max_inst=64 ind=2 maxv=65536(1024x64) bar=3");
+
+  RenderGeomStats ind_only{};
+  ind_only.recordIndirectDraw();
+  ind_only.recordIndirectDraw();
+  std::string s_ind;
+  appendRenderGeomStats(s_ind, ind_only);
+  CHECK(s_ind == " verts=0 ind=2");
+
+  RenderGeomStats bar_only{};
+  bar_only.recordBarrier();
+  std::string s_bar;
+  appendRenderGeomStats(s_bar, bar_only);
+  CHECK(s_bar == " bar=1");
+
+  PassDumpRenderInfo rinfo{};
+  rinfo.frame = 120;
+  rinfo.index = 42;
+  rinfo.draws = g.draws;
+  rinfo.width = 2560;
+  rinfo.height = 1440;
+  rinfo.geom = g;
+  rinfo.pso_count = 3;
+  std::string rdump = formatPassDumpRender(rinfo);
+  CHECK(rdump.find(" verts=75736 inst=77 max_inst=64 ind=2 maxv=65536(1024x64) bar=3 psos=3") != std::string::npos);
+  CHECK(rdump.size() <= kPassDumpMaxLine);
+
+  PassTimingEncoderMeta m{};
+  m.kind = PassTimingKind::Render;
+  m.index = 42;
+  m.sample_base = 0;
+  m.sample_count = 4;
+  m.ops = g.draws;
+  m.width = 2560;
+  m.height = 1440;
+  m.samples = 1;
+  m.pso_count = 3;
+  m.geom = g;
+  const uint64_t raw[4] = {10'000'000, 21'220'000, 21'220'000, 21'600'000};
+  auto resolved = resolvePassTimingEntries(&m, 1, raw, 4, 1.0);
+  CHECK(resolved.size() == 1);
+  std::string top_line = formatPassTimeEntry(120, resolved[0], true);
+  CHECK(
+      top_line ==
+      "PASSTIME top #42 Render gpu=11.60ms (v=11.22ms f=0.38ms) vt=[0.00..11.22] ft=[11.22..11.60] "
+      "draws=6 dim=2560x1440 s=1 merged=0 verts=75736 inst=77 max_inst=64 ind=2 maxv=65536(1024x64) bar=3 psos=3"
+  );
+  CHECK(top_line.size() <= kPassDumpMaxLine);
+}
+
+void
+testChunkTimelineAndOverlap() {
+  std::vector<PassTimingEncoderMeta> metas;
+  std::vector<uint64_t> raw;
+
+  PassTimingEncoderMeta invalid_first{};
+  invalid_first.kind = PassTimingKind::Render;
+  invalid_first.index = 0;
+  invalid_first.sample_base = 0;
+  invalid_first.sample_count = 4;
+  metas.push_back(invalid_first);
+  raw.insert(raw.end(), {kCounterErrorValue, kCounterErrorValue, kCounterErrorValue, kCounterErrorValue});
+
+  PassTimingEncoderMeta r0{};
+  r0.kind = PassTimingKind::Render;
+  r0.index = 1;
+  r0.sample_base = 4;
+  r0.sample_count = 4;
+  r0.ops = 100;
+  r0.width = 1920;
+  r0.height = 1080;
+  metas.push_back(r0);
+  raw.insert(raw.end(), {5'000'000, 8'000'000, 7'000'000, 10'000'000});
+
+  PassTimingEncoderMeta r1{};
+  r1.kind = PassTimingKind::Render;
+  r1.index = 2;
+  r1.sample_base = 8;
+  r1.sample_count = 4;
+  r1.ops = 200;
+  r1.width = 1920;
+  r1.height = 1080;
+  metas.push_back(r1);
+  raw.insert(raw.end(), {7'500'000, 11'000'000, 9'000'000, 13'000'000});
+
+  PassTimingEncoderMeta c0{};
+  c0.kind = PassTimingKind::Compute;
+  c0.index = 3;
+  c0.sample_base = 12;
+  c0.sample_count = 2;
+  c0.ops = 4;
+  metas.push_back(c0);
+  raw.insert(raw.end(), {15'000'000, 17'000'000});
+
+  auto resolved = resolvePassTimingEntries(metas.data(), metas.size(), raw.data(), raw.size(), 1.0);
+  CHECK(resolved.size() == 4);
+  CHECK(!resolved[0].valid);
+  CHECK(near(resolved[1].v_start_ms, 0.0) && near(resolved[1].v_end_ms, 3.0));
+  CHECK(near(resolved[1].f_start_ms, 2.0) && near(resolved[1].f_end_ms, 5.0));
+  CHECK(near(resolved[1].gpu_ms, 5.0));
+  CHECK(near(resolved[2].v_start_ms, 2.5) && near(resolved[2].v_end_ms, 6.0));
+  CHECK(near(resolved[2].f_start_ms, 4.0) && near(resolved[2].f_end_ms, 8.0));
+  CHECK(near(resolved[2].gpu_ms, 5.5));
+  CHECK(resolved[3].e_valid && near(resolved[3].e_start_ms, 10.0) && near(resolved[3].e_end_ms, 12.0));
+  CHECK(near(resolved[3].gpu_ms, 2.0));
+
+  auto s = summarizePassTimingChunk(resolved);
+  CHECK(s.valid_count == 3 && s.total_count == 4);
+  CHECK(near(s.gpu_sum_ms, 12.5));
+  CHECK(near(s.wall_ms, 12.0));
+  CHECK(near(s.busy_ms, 10.0));
+  CHECK(near(s.v_sum_ms, 6.5));
+  CHECK(near(s.f_sum_ms, 7.0));
+  CHECK(near(s.vf_ovlp_ms, 4.0));
+
+  PassTimingEncoderMeta all_bad_meta = invalid_first;
+  const uint64_t all_bad_raw[4] = {0, 0, kCounterErrorValue, kCounterErrorValue};
+  auto bad_res = resolvePassTimingEntries(&all_bad_meta, 1, all_bad_raw, 4, 1.0);
+  auto bad_sum = summarizePassTimingChunk(bad_res);
+  CHECK(bad_sum.valid_count == 0 && bad_sum.total_count == 1);
+  CHECK(near(bad_sum.wall_ms, 0.0) && near(bad_sum.busy_ms, 0.0) && near(bad_sum.vf_ovlp_ms, 0.0));
+}
+
 } // namespace
 
 int
@@ -303,6 +470,8 @@ main(int argc, char **argv) {
   testCalibration();
   testTimingDeltas();
   testResolveTopAndFormatting();
+  testRenderGeomStatsAndFormatting();
+  testChunkTimelineAndOverlap();
 
   if (failures) {
     std::printf("rp_timing_test (%s): %d failure(s)\n", mode.c_str(), failures);
