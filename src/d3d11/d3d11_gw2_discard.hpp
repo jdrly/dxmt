@@ -14,7 +14,7 @@ namespace dxmt::gw2 {
 template <typename ContextState, typename InvalidateFn, typename EmitFn>
 inline void
 discardView1Impl(
-    ID3D11View *pResourceView, UINT NumRects, bool in_render, bool in_compute, const ContextState &state,
+    ID3D11View *pResourceView, UINT NumRects, bool in_render, bool in_compute, ContextState &state,
     InvalidateFn &&invalidate_pass, EmitFn &&emit_st
 ) {
   if (!pResourceView || NumRects != 0)
