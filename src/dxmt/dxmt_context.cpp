@@ -1173,6 +1173,8 @@ ArgumentEncodingContext::flushCommandsImpl(CommandBuffer &cmdbuf, uint64_t seqId
   }
   if (dedup_resolve_ && encoder_count > 1) // gw2 (sl-on-mac): DXMT_DEDUP_RESOLVE
     gw2DedupResolves(encoders, encoder_count);
+  if (batch_blit_compute_ && encoder_count > 1) // gw2 (sl-on-mac): DXMT_BATCH_BLIT_COMPUTE
+    gw2BatchBlitCompute(encoders, encoder_count);
   if (deps_counting) {
     auto &counters = dependencyCounters();
     counters.relation_ns.fetch_add(
@@ -2197,10 +2199,15 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
 
       return DXMT_ENCODER_LIST_OP_SYNCHRONIZE;
     }
-    if (gw2_enc_.on || elide_dead_store_) // gw2 (#389, sl-on-mac)
+    if (gw2_enc_.on || elide_dead_store_) { // gw2 (#389, sl-on-mac)
       gw2::markDeadColorStoreByRender( // gw2 (#389)
           r0, r1, gw2StoresAttachment, [](WMTLoadAction l) { return l == WMTLoadActionClear; }
       );
+      gw2::markDeadDepthStencilStoreByRender( // gw2 (sl-on-mac)
+          r0, r1, [](WMTStoreAction s) { return s == WMTStoreActionStore; },
+          [](WMTLoadAction l) { return l == WMTLoadActionClear; }
+      );
+    }
   }
 
   if (hasDataDependency(latter, former)) {

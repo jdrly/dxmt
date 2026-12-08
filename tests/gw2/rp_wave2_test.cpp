@@ -1121,8 +1121,8 @@ testPassDumpWave2() {
   CHECK(id_b != 0u);
   CHECK(id_a == shortAllocId(&a));
 
-  std::string begin = formatPassDumpBegin(120, true, true, true, true, true);
-  CHECK(begin == "PASSDUMP frame=120 begin elide=1 discard=1 fold=1 dedup=1 fsdc=1");
+  std::string begin = formatPassDumpBegin(120, true, true, true, true, true, true);
+  CHECK(begin == "PASSDUMP frame=120 begin elide=1 discard=1 fold=1 dedup=1 fsdc=1 batch=1");
   CHECK(begin.size() <= kPassDumpMaxLine);
 
   // Worst-case 8 MRTs with resolves, short alloc IDs, depth, stencil, and d0=...

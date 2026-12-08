@@ -48,6 +48,8 @@ bool dedupResolve();
 void dedupResolveActed();
 bool opaqueFullscreenDontCare();
 void opaqueFullscreenDontCareActed();
+bool batchBlitCompute();
+void batchBlitComputeActed();
 uint32_t passDumpTargetFrame();
 bool passDumpPending();
 void markPassDumpDone();
@@ -77,6 +79,40 @@ elideDeadStoreAction(
     return true;
   }
   return false;
+}
+
+template <typename Render, typename StoresFn, typename ClearsFn>
+inline uint8_t
+markDeadDepthStencilStoreByRender(Render *r0, const Render *r1, StoresFn &&stores, ClearsFn &&clears) {
+  if (!r0 || !r1)
+    return 0;
+  if (r0->render_target_width == 0 || r0->render_target_height == 0)
+    return 0;
+  if (r0->render_target_width != r1->render_target_width ||
+      r0->render_target_height != r1->render_target_height ||
+      r0->render_target_array_length != r1->render_target_array_length)
+    return 0;
+  if (r1->fence_wait_vertex.intersectedWith(r0->fence_update))
+    return 0;
+
+  uint8_t marked = 0;
+  if ((r0->dsv_planar_flags & kDepthPlane) && (r1->dsv_planar_flags & kDepthPlane) &&
+      !(r0->dsv_readonly_flags & kDepthPlane) && !(r1->dsv_readonly_flags & kDepthPlane) &&
+      r0->depth.attachment && r0->depth.attachment == r1->depth.attachment &&
+      r0->depth.depth_plane == r1->depth.depth_plane && r0->depth.level == r1->depth.level &&
+      r0->depth.slice == r1->depth.slice && stores(r0->depth.store_action) && clears(r1->depth.load_action)) {
+    r0->gw2_dead_ds_store |= kDepthPlane;
+    marked |= kDepthPlane;
+  }
+  if ((r0->dsv_planar_flags & kStencilPlane) && (r1->dsv_planar_flags & kStencilPlane) &&
+      !(r0->dsv_readonly_flags & kStencilPlane) && !(r1->dsv_readonly_flags & kStencilPlane) &&
+      r0->stencil.attachment && r0->stencil.attachment == r1->stencil.attachment &&
+      r0->stencil.depth_plane == r1->stencil.depth_plane && r0->stencil.level == r1->stencil.level &&
+      r0->stencil.slice == r1->stencil.slice && stores(r0->stencil.store_action) && clears(r1->stencil.load_action)) {
+    r0->gw2_dead_ds_store |= kStencilPlane;
+    marked |= kStencilPlane;
+  }
+  return marked;
 }
 
 // Mark a standalone Resolve encoder's MSAA src store dead when a later standalone colour Clear
@@ -820,6 +856,140 @@ evaluateOpaqueFullscreenDontCare(const OpaqueFullscreenDrawInput &in, FirstDrawD
   return candidate_slots;
 }
 
+constexpr uint64_t kBatchMaxFenceIdSpan = 255;
+
+enum class BatchEncKind : uint8_t { Null, Blit, Compute, Barrier };
+
+enum class BatchComputeCmdKind : uint8_t { Other, SetPSO, Dispatch, Disallowed };
+
+template <typename CmdNode, typename ClassifyFn>
+inline bool
+isComputeCommandListFusible(const CmdNode *first, ClassifyFn &&classify) {
+  if (!first)
+    return false;
+  bool has_pso = false;
+  bool has_dispatch = false;
+  for (auto *cmd = first; cmd; cmd = static_cast<const CmdNode *>(cmd->next.ptr)) {
+    switch (classify(cmd->type)) {
+    case BatchComputeCmdKind::SetPSO:
+      has_pso = true;
+      break;
+    case BatchComputeCmdKind::Dispatch:
+      if (!has_pso)
+        return false;
+      has_dispatch = true;
+      break;
+    case BatchComputeCmdKind::Disallowed:
+      return false;
+    case BatchComputeCmdKind::Other:
+      break;
+    }
+  }
+  return has_pso && has_dispatch;
+}
+
+template <typename FenceSet> struct BatchScanEncoder {
+  BatchEncKind kind = BatchEncKind::Barrier;
+  uint64_t id = 0;
+  bool is_barrier = false;
+  bool compute_fusible = true;
+  uint64_t argbuf_handle = 0;
+  bool argbuf_resident = false;
+  FenceSet fence_wait{};
+  FenceSet fence_update{};
+};
+
+struct BatchFuseAction {
+  uint32_t src_idx = 0;
+  uint32_t dst_idx = 0;
+  bool is_compute = false;
+};
+
+template <typename FenceSet>
+inline std::vector<BatchFuseAction>
+planBatchBlitCompute(
+    const BatchScanEncoder<FenceSet> *encs, size_t count, uint64_t max_id_distance = kBatchMaxFenceIdSpan
+) {
+  std::vector<BatchFuseAction> actions;
+  if (!encs || count < 2)
+    return actions;
+
+  std::vector<BatchScanEncoder<FenceSet>> work(encs, encs + count);
+
+  auto isRunBarrier = [](const BatchScanEncoder<FenceSet> &e) {
+    if (e.kind == BatchEncKind::Null)
+      return false;
+    return e.kind == BatchEncKind::Barrier || e.is_barrier || e.id == ~0ull;
+  };
+  auto hasDep = [](const BatchScanEncoder<FenceSet> &a, const BatchScanEncoder<FenceSet> &b) {
+    return a.fence_update.intersectedWith(b.fence_wait) || b.fence_update.intersectedWith(a.fence_wait);
+  };
+
+  size_t pos = 0;
+  while (pos < count) {
+    while (pos < count && (work[pos].kind == BatchEncKind::Null || isRunBarrier(work[pos])))
+      pos++;
+    size_t run_begin = pos;
+    while (pos < count && !isRunBarrier(work[pos]))
+      pos++;
+    size_t run_end = pos;
+    if (run_end - run_begin < 2)
+      continue;
+
+    for (size_t j = run_begin; j < run_end; j++) {
+      if (work[j].kind != BatchEncKind::Blit)
+        continue;
+      int best = -1;
+      for (size_t k = j; k-- > run_begin;) {
+        if (work[k].kind == BatchEncKind::Null)
+          continue;
+        if (work[j].id <= work[k].id || (work[j].id - work[k].id) >= max_id_distance)
+          break;
+        if (hasDep(work[j], work[k]))
+          break;
+        if (work[k].kind == BatchEncKind::Blit)
+          best = int(k);
+      }
+      if (best >= 0) {
+        auto &dst = work[size_t(best)];
+        const auto &src = work[j];
+        dst.fence_update.merge(src.fence_update);
+        dst.fence_wait.merge(src.fence_wait);
+        dst.fence_wait.subtract(dst.fence_update);
+        work[j].kind = BatchEncKind::Null;
+        actions.push_back({uint32_t(j), uint32_t(best), false});
+      }
+    }
+
+    for (size_t j = run_begin; j < run_end; j++) {
+      if (work[j].kind != BatchEncKind::Compute || !work[j].compute_fusible)
+        continue;
+      int best = -1;
+      for (size_t k = j; k-- > run_begin;) {
+        if (work[k].kind == BatchEncKind::Null)
+          continue;
+        if (work[j].id <= work[k].id || (work[j].id - work[k].id) >= max_id_distance)
+          break;
+        if (hasDep(work[j], work[k]))
+          break;
+        if (work[k].kind == BatchEncKind::Compute && work[k].compute_fusible &&
+            work[k].argbuf_handle == work[j].argbuf_handle && work[k].argbuf_resident == work[j].argbuf_resident)
+          best = int(k);
+      }
+      if (best >= 0) {
+        auto &dst = work[size_t(best)];
+        const auto &src = work[j];
+        dst.fence_update.merge(src.fence_update);
+        dst.fence_wait.merge(src.fence_wait);
+        dst.fence_wait.subtract(dst.fence_update);
+        work[j].kind = BatchEncKind::Null;
+        actions.push_back({uint32_t(j), uint32_t(best), true});
+      }
+    }
+  }
+  return actions;
+}
+
 // Compact deterministic non-zero 16-bit ID for PASSDUMP allocation correlation (0 for null).
 inline uint16_t
 shortAllocId(const void *alloc) {
@@ -926,10 +1096,10 @@ struct PassDumpRenderInfo {
 };
 
 inline std::string
-formatPassDumpBegin(uint64_t frame, bool elide, bool discard, bool fold, bool dedup, bool fsdc) {
+formatPassDumpBegin(uint64_t frame, bool elide, bool discard, bool fold, bool dedup, bool fsdc, bool batch) {
   return clampPassDumpLine(std::format(
-      "PASSDUMP frame={} begin elide={} discard={} fold={} dedup={} fsdc={}", frame, int(elide), int(discard),
-      int(fold), int(dedup), int(fsdc)
+      "PASSDUMP frame={} begin elide={} discard={} fold={} dedup={} fsdc={} batch={}", frame, int(elide), int(discard),
+      int(fold), int(dedup), int(fsdc), int(batch)
   ));
 }
 

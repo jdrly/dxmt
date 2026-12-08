@@ -230,6 +230,7 @@ struct RenderEncoderData : EncoderData {
   bool use_emulated_so = 0;
   uint8_t gw2_ds_used = 0;          // gw2 (#389): depth (1) / stencil (2) planes used by a draw in this pass
   uint8_t gw2_dead_color_store = 0; // gw2 (#389): colour slots whose store is overwritten by a later clear
+  uint8_t gw2_dead_ds_store = 0;    // gw2 (sl-on-mac): depth (1) / stencil (2) planes overwritten by a later clear
   uint16_t gw2_merged_count = 0;    // gw2 (sl-on-mac): earlier encoders folded/merged into this pass
   gw2::FirstDrawDiag gw2_first_draw{}; // gw2 (sl-on-mac): DXMT_OPAQUE_FULLSCREEN_DONTCARE and PASSDUMP
   TileBarrierPSOKey tile_barrier_pso_key = {};
@@ -246,11 +247,13 @@ struct ComputeEncoderData : EncoderData {
   uint64_t allocated_argbuf_offset;
   void *allocated_argbuf_mapping;
   bool allocated_argbuf_resident = false; // gw2 (#153)
+  uint16_t gw2_merged_count = 0;          // gw2 (sl-on-mac): DXMT_BATCH_BLIT_COMPUTE
 };
 
 struct BlitEncoderData : EncoderData {
   wmtcmd_blit_nop cmd_head;
   wmtcmd_base *cmd_tail;
+  uint16_t gw2_merged_count = 0; // gw2 (sl-on-mac): DXMT_BATCH_BLIT_COMPUTE
 };
 
 struct ClearEncoderData : EncoderData {
@@ -1077,6 +1080,7 @@ private:
   DXMT_ENCODER_LIST_OP gw2CheckResolveRelation(ResolveEncoderData *resolve, EncoderData *latter);
   void gw2FoldClearResolves(EncoderData **encoders, unsigned encoder_count);
   void gw2DedupResolves(EncoderData **encoders, unsigned encoder_count);
+  void gw2BatchBlitCompute(EncoderData **encoders, unsigned encoder_count);
   void gw2ElideDeadRenderStores(EncoderData **encoders, unsigned encoder_count);
   void gw2DumpChunkPasses(EncoderData **encoders, unsigned encoder_count, uint64_t seq_id);
   bool gw2AttachmentsResident(RenderEncoderData *data); // gw2 (#153)
@@ -1183,6 +1187,7 @@ private:
   bool fold_clear_resolve_ = gw2::foldClearResolve();
   bool dedup_resolve_ = gw2::dedupResolve();
   bool opaque_fs_dontcare_ = gw2::opaqueFullscreenDontCare();
+  bool batch_blit_compute_ = gw2::batchBlitCompute() && !gw2::mtl4SerializeParts();
   uint32_t pass_dump_target_ = gw2::passDumpTargetFrame();
   bool pass_dump_started_ = false;
   bool pass_dump_done_ = false;
