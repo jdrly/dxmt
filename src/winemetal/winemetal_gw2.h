@@ -321,4 +321,41 @@ WINEMETAL_API void MTL4CommandBuffer_encodeSpatialScale(
     obj_handle_t residency_set
 );
 
+/* gw2 (sl-on-mac): DXMT_PASS_TIMING Metal 3 per-encoder timestamp sampling, slots 204-206 */
+#define WMT_TIMESTAMP_STAGE_BOUNDARY 0x1u
+
+struct WMTRenderSampleBufferAttachmentInfo {
+  obj_handle_t sample_buffer;
+  uint64_t start_of_vertex_sample_index;
+  uint64_t end_of_vertex_sample_index;
+  uint64_t start_of_fragment_sample_index;
+  uint64_t end_of_fragment_sample_index;
+};
+STATIC_ASSERT(sizeof(struct WMTRenderSampleBufferAttachmentInfo) == 40);
+
+struct WMTTimestampCalibrationSample {
+  uint64_t cpu_timestamp;
+  uint64_t gpu_timestamp;
+  uint64_t host_ns;
+  uint32_t mach_numer;
+  uint32_t mach_denom;
+  uint32_t flags;
+  uint32_t reserved;
+};
+STATIC_ASSERT(sizeof(struct WMTTimestampCalibrationSample) == 40);
+
+WINEMETAL_API obj_handle_t MTLCommandBuffer_renderCommandEncoderWithSampleBuffers(
+    obj_handle_t cmdbuf, const struct WMTRenderPassInfo *info,
+    const struct WMTRenderSampleBufferAttachmentInfo *sample_buffer_attachments,
+    uint64_t num_sample_buffer_attachments
+);
+
+WINEMETAL_API obj_handle_t MTLCommandBuffer_computeCommandEncoderWithSampleBuffers(
+    obj_handle_t cmdbuf, bool concurrent,
+    const struct WMTSampleBufferAttachmentInfo *sample_buffer_attachments,
+    uint64_t num_sample_buffer_attachments
+);
+
+WINEMETAL_API void MTLDevice_sampleTimestamps(obj_handle_t device, struct WMTTimestampCalibrationSample *out);
+
 #endif

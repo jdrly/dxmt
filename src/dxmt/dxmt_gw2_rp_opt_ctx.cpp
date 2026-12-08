@@ -6,7 +6,9 @@
 #include "log/log.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <format>
+#include <memory>
 #include <vector>
 
 namespace dxmt {
@@ -69,6 +71,38 @@ countBlitCommands(const wmtcmd_base *head) {
       cmds++;
   }
   return cmds;
+}
+
+uint32_t
+countDistinctRenderPsos(const wmtcmd_base *head) {
+  std::vector<obj_handle_t> psos;
+  for (auto *cmd = static_cast<const wmtcmd_base *>(head->next.ptr); cmd;
+       cmd = static_cast<const wmtcmd_base *>(cmd->next.ptr)) {
+    if (cmd->type == WMTRenderCommandSetPSO) {
+      auto handle = reinterpret_cast<const wmtcmd_render_setpso *>(cmd)->pso;
+      if (handle)
+        psos.push_back(handle);
+    }
+  }
+  std::sort(psos.begin(), psos.end());
+  psos.erase(std::unique(psos.begin(), psos.end()), psos.end());
+  return uint32_t(psos.size());
+}
+
+uint32_t
+countDistinctComputePsos(const wmtcmd_base *head) {
+  std::vector<obj_handle_t> psos;
+  for (auto *cmd = static_cast<const wmtcmd_base *>(head->next.ptr); cmd;
+       cmd = static_cast<const wmtcmd_base *>(cmd->next.ptr)) {
+    if (cmd->type == WMTComputeCommandSetPSO) {
+      auto handle = reinterpret_cast<const wmtcmd_compute_setpso *>(cmd)->pso;
+      if (handle)
+        psos.push_back(handle);
+    }
+  }
+  std::sort(psos.begin(), psos.end());
+  psos.erase(std::unique(psos.begin(), psos.end()), psos.end());
+  return uint32_t(psos.size());
 }
 
 bool
@@ -177,6 +211,24 @@ ArgumentEncodingContext::gw2ApplyFirstDraw(const gw2::FirstDrawDiag &diag, uint8
   encoder->gw2_first_draw.fsdc_mask = applied;
   if (applied)
     gw2::opaqueFullscreenDontCareActed();
+}
+
+void
+ArgumentEncodingContext::gw2NoteRenderDrawShaders(const gw2::ShaderShortHash &vs, const gw2::ShaderShortHash &ps) {
+  if (pass_dump_done_ || !pass_dump_target_ || frame_id_ != pass_dump_target_)
+    return;
+  if (!encoder_current || encoder_current->type != EncoderType::Render)
+    return;
+  static_cast<RenderEncoderData *>(encoder_current)->gw2_shaders.record(vs, ps);
+}
+
+void
+ArgumentEncodingContext::gw2NoteComputeDispatchShader(const gw2::ShaderShortHash &cs) {
+  if (pass_dump_done_ || !pass_dump_target_ || frame_id_ != pass_dump_target_)
+    return;
+  if (!encoder_current || encoder_current->type != EncoderType::Compute)
+    return;
+  static_cast<ComputeEncoderData *>(encoder_current)->gw2_shaders.record(cs);
 }
 
 void
@@ -529,6 +581,7 @@ ArgumentEncodingContext::gw2BatchBlitCompute(EncoderData **encoders, unsigned en
       dst->fence_wait.merge(src->fence_wait);
       dst->fence_wait.subtract(dst->fence_update);
       dst->gw2_merged_count += uint16_t(1 + src->gw2_merged_count);
+      dst->gw2_shaders.mergeFrom(src->gw2_shaders);
       src->~ComputeEncoderData();
       src->next = nullptr;
       src->type = EncoderType::Null;
@@ -588,30 +641,46 @@ ArgumentEncodingContext::gw2ElideDeadRenderStores(EncoderData **encoders, unsign
   }
 }
 
-void
-ArgumentEncodingContext::gw2DumpChunkPasses(EncoderData **encoders, unsigned encoder_count, uint64_t seq_id) {
+std::unique_ptr<gw2::PassTimingReadback>
+ArgumentEncodingContext::gw2DumpChunkPasses(
+    EncoderData **encoders, unsigned encoder_count, uint64_t seq_id, bool is_metal4
+) {
   if (pass_dump_done_ || !pass_dump_target_ || frame_id_ < pass_dump_target_)
-    return;
+    return nullptr;
   if (frame_id_ > pass_dump_target_) {
     if (pass_dump_started_)
       Logger::info(gw2::formatPassDumpEnd(pass_dump_target_, pass_dump_encoders_, pass_dump_chunks_));
     pass_dump_done_ = true;
     gw2::markPassDumpDone();
-    return;
+    pass_timing_accum_.reset();
+    return nullptr;
   }
+  const bool want_timing = pass_timing_ && !is_metal4;
   if (!pass_dump_started_) {
     pass_dump_started_ = true;
     Logger::info(gw2::formatPassDumpBegin(
         frame_id_, elide_dead_store_, discard_view_, fold_clear_resolve_, dedup_resolve_, opaque_fs_dontcare_,
-        batch_blit_compute_
+        batch_blit_compute_, want_timing
     ));
+    if (pass_timing_ && is_metal4)
+      Logger::info("PASSTIME: requires Metal 3 (DXMT_METAL4=0)");
   }
   uint32_t surviving = 0;
   for (unsigned k = 0; k < encoder_count; k++) {
     if (encoders[k]->type != EncoderType::Null)
       surviving++;
   }
-  Logger::info(gw2::formatPassDumpChunk(frame_id_, pass_dump_chunks_++, seq_id, surviving, encoder_count));
+  uint32_t chunk_idx = pass_dump_chunks_++;
+  Logger::info(gw2::formatPassDumpChunk(frame_id_, chunk_idx, seq_id, surviving, encoder_count));
+
+  std::vector<gw2::PassTimingEncoderMeta> metas;
+  std::vector<int32_t> slot_to_meta;
+  uint32_t next_sample = 0;
+  if (want_timing) {
+    metas.reserve(surviving);
+    slot_to_meta.assign(encoder_count, -1);
+  }
+
   for (unsigned k = 0; k < encoder_count; k++) {
     EncoderData *enc = encoders[k];
     if (enc->type == EncoderType::Null)
@@ -631,6 +700,10 @@ ArgumentEncodingContext::gw2DumpChunkPasses(EncoderData **encoders, unsigned enc
       info.merged = data->gw2_merged_count;
       info.ds_used = data->gw2_ds_used;
       info.dead_store = data->gw2_dead_color_store;
+      info.pso_count = countDistinctRenderPsos(reinterpret_cast<const wmtcmd_base *>(&data->cmd_head));
+      auto dom = data->gw2_shaders.dominant();
+      info.vs_sha1 = dom.vs;
+      info.ps_sha1 = dom.ps;
       for (unsigned i = 0; i < data->colors.size(); i++) {
         const auto &c = data->colors[i];
         if (!c.attachment)
@@ -668,6 +741,24 @@ ArgumentEncodingContext::gw2DumpChunkPasses(EncoderData **encoders, unsigned enc
       }
       info.first_draw = data->gw2_first_draw;
       Logger::info(gw2::formatPassDumpRender(info));
+      if (want_timing) {
+        gw2::PassTimingEncoderMeta m{};
+        m.kind = gw2::PassTimingKind::Render;
+        m.index = idx;
+        m.sample_base = next_sample;
+        m.sample_count = 4;
+        m.ops = info.draws;
+        m.width = info.width;
+        m.height = info.height;
+        m.samples = std::max(info.samples, 1u);
+        m.merged = info.merged;
+        m.pso_count = info.pso_count;
+        m.vs_sha1 = info.vs_sha1;
+        m.ps_sha1 = info.ps_sha1;
+        slot_to_meta[k] = int32_t(metas.size());
+        metas.push_back(m);
+        next_sample += 4;
+      }
       break;
     }
     case EncoderType::Clear: {
@@ -683,6 +774,19 @@ ArgumentEncodingContext::gw2DumpChunkPasses(EncoderData **encoders, unsigned enc
       Logger::info(gw2::formatPassDumpClear(
           frame_id_, idx, data->width, data->height, data->array_length, samples, fmt, data->clear_dsv, alloc_id
       ));
+      if (want_timing) {
+        gw2::PassTimingEncoderMeta m{};
+        m.kind = gw2::PassTimingKind::Clear;
+        m.index = idx;
+        m.sample_base = next_sample;
+        m.sample_count = 4;
+        m.width = data->width;
+        m.height = data->height;
+        m.samples = std::max(samples, 1u);
+        slot_to_meta[k] = int32_t(metas.size());
+        metas.push_back(m);
+        next_sample += 4;
+      }
       break;
     }
     case EncoderType::Resolve: {
@@ -709,14 +813,41 @@ ArgumentEncodingContext::gw2DumpChunkPasses(EncoderData **encoders, unsigned enc
           frame_id_, idx, w, h, samples, sfmt, dfmt, store, data->gw2_dead_src_store || data->gw2_discarded_src,
           src_id, dst_id
       ));
+      if (want_timing) {
+        gw2::PassTimingEncoderMeta m{};
+        m.kind = gw2::PassTimingKind::Resolve;
+        m.index = idx;
+        m.sample_base = next_sample;
+        m.sample_count = 4;
+        m.width = w;
+        m.height = h;
+        m.samples = std::max(samples, 1u);
+        slot_to_meta[k] = int32_t(metas.size());
+        metas.push_back(m);
+        next_sample += 4;
+      }
       break;
     }
     case EncoderType::Compute: {
       auto *data = static_cast<ComputeEncoderData *>(enc);
       uint32_t dispatches = countComputeDispatches(reinterpret_cast<const wmtcmd_base *>(&data->cmd_head));
-      Logger::info(gw2::formatPassDumpSimple(
-          frame_id_, idx, "Compute", std::format("dispatches={} merged={}", dispatches, data->gw2_merged_count)
-      ));
+      uint32_t pso_count = countDistinctComputePsos(reinterpret_cast<const wmtcmd_base *>(&data->cmd_head));
+      auto dom = data->gw2_shaders.dominant();
+      Logger::info(gw2::formatPassDumpCompute(frame_id_, idx, dispatches, data->gw2_merged_count, pso_count, dom.cs));
+      if (want_timing) {
+        gw2::PassTimingEncoderMeta m{};
+        m.kind = gw2::PassTimingKind::Compute;
+        m.index = idx;
+        m.sample_base = next_sample;
+        m.sample_count = 2;
+        m.ops = dispatches;
+        m.merged = data->gw2_merged_count;
+        m.pso_count = pso_count;
+        m.cs_sha1 = dom.cs;
+        slot_to_meta[k] = int32_t(metas.size());
+        metas.push_back(m);
+        next_sample += 2;
+      }
       break;
     }
     case EncoderType::Blit: {
@@ -725,6 +856,18 @@ ArgumentEncodingContext::gw2DumpChunkPasses(EncoderData **encoders, unsigned enc
       Logger::info(gw2::formatPassDumpSimple(
           frame_id_, idx, "Blit", std::format("cmds={} merged={}", cmds, data->gw2_merged_count)
       ));
+      if (want_timing) {
+        gw2::PassTimingEncoderMeta m{};
+        m.kind = gw2::PassTimingKind::Blit;
+        m.index = idx;
+        m.sample_base = next_sample;
+        m.sample_count = 2;
+        m.ops = cmds;
+        m.merged = data->gw2_merged_count;
+        slot_to_meta[k] = int32_t(metas.size());
+        metas.push_back(m);
+        next_sample += 2;
+      }
       break;
     }
     case EncoderType::Present: {
@@ -757,6 +900,30 @@ ArgumentEncodingContext::gw2DumpChunkPasses(EncoderData **encoders, unsigned enc
       break;
     }
   }
+
+  if (!want_timing || next_sample == 0)
+    return nullptr;
+
+  WMTTimestampCalibrationSample cal0 = device_.sampleTimestamps();
+  if (!(cal0.flags & WMT_TIMESTAMP_STAGE_BOUNDARY)) {
+    static std::atomic<bool> s_logged{false};
+    if (!s_logged.exchange(true, std::memory_order_relaxed))
+      Logger::info("PASSTIME: device does not support stage-boundary timestamp sampling");
+    return nullptr;
+  }
+
+  auto sbuf = device_.newCounterSampleBuffer(next_sample, true);
+  if (!sbuf) {
+    Logger::info(std::format("PASSTIME: failed to allocate CounterSampleBuffer (samples={})", next_sample));
+    return nullptr;
+  }
+  if (!pass_timing_accum_)
+    pass_timing_accum_ = std::make_shared<gw2::PassTimingFrameAccumulator>(frame_id_);
+
+  return std::make_unique<gw2::PassTimingReadback>(
+      device_, std::move(sbuf), next_sample, cal0, frame_id_, chunk_idx, seq_id, std::move(metas),
+      std::move(slot_to_meta), pass_timing_accum_
+  );
 }
 
 } // namespace dxmt

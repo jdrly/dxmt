@@ -252,6 +252,12 @@ WMT_CALL(201, MTLResidencySet_allocationCount, _MTLResidencySet_allocationCount)
 WMT_RESERVED(202, "#277: was the call of DXMT_MTL4_PRESENT=done (#242)")
 /* gw2 (#375): DXMT_MTL4_RESIDENCY_AUDIT asks Metal which residency sets hold what a commit names */
 WMT_CALL(203, MTL4Audit_check, _MTL4Audit_check)
+/* gw2 (sl-on-mac): DXMT_PASS_TIMING Metal 3 per-encoder timestamp sample buffers, pass_timing.c */
+WMT_CALL(204, MTLCommandBuffer_renderCommandEncoderWithSampleBuffers,
+         _MTLCommandBuffer_renderCommandEncoderWithSampleBuffers)
+WMT_CALL(205, MTLCommandBuffer_computeCommandEncoderWithSampleBuffers,
+         _MTLCommandBuffer_computeCommandEncoderWithSampleBuffers)
+WMT_CALL(206, MTLDevice_sampleTimestamps, _MTLDevice_sampleTimestamps)
 
 /* clang-format on */
 

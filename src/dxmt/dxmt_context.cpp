@@ -1244,8 +1244,10 @@ ArgumentEncodingContext::flushCommandsImpl(CommandBuffer &cmdbuf, uint64_t seqId
   }
 
   gw2ElideDeadRenderStores(encoders, encoder_count); // gw2 (sl-on-mac): DXMT_ELIDE_DEAD_STORE
-  if (unlikely(pass_dump_target_ != 0 && !pass_dump_done_)) // gw2 (sl-on-mac): DXMT_PASS_DUMP
-    gw2DumpChunkPasses(encoders, encoder_count, seqId);
+  if (unlikely(pass_dump_target_ != 0 && !pass_dump_done_)) // gw2 (sl-on-mac): DXMT_PASS_DUMP / DXMT_PASS_TIMING
+    readbacks.pass_timing = gw2DumpChunkPasses(encoders, encoder_count, seqId, kMetal4);
+  if (lt_on && readbacks.pass_timing && readbacks.pass_timing->sampleBuffer()) // gw2 (sl-on-mac)
+    lt(readbacks.pass_timing->sampleBuffer(), LtKind::CounterSampleBuffer);
 
   if constexpr (kMetal4)
     gw2_present_fences_.begin(encoder_count); // gw2 (#353)
@@ -1350,7 +1352,7 @@ ArgumentEncodingContext::flushCommandsImpl(CommandBuffer &cmdbuf, uint64_t seqId
               render_pass_info, gw2AttachmentsResident(data) ? WMT_MTL4_NO_ATTACHMENT_RESIDENCY : 0
           );
         else
-          return cmdbuf.renderCommandEncoder(render_pass_info);
+          return gw2::timedRenderEncoder(cmdbuf, render_pass_info, readbacks.pass_timing.get(), encoder_count - encoder_index); // gw2 (sl-on-mac): DXMT_PASS_TIMING
       }();
       data->fence_wait.forEach(
           data->fence_wait_vertex, // if a fence is waited pre-raster, no need to wait again at fragment
@@ -1463,7 +1465,7 @@ ArgumentEncodingContext::flushCommandsImpl(CommandBuffer &cmdbuf, uint64_t seqId
         lt(data->allocated_argbuf, LtKind::Buffer);
         gw2::lifetime::useCommands(lt_queue, seqId, (const wmtcmd_base *)&data->cmd_head, LtEncoder::Compute);
       }
-      auto encoder = cmdbuf.computeCommandEncoder(true);
+      auto encoder = gw2::timedComputeEncoder(cmdbuf, true, readbacks.pass_timing.get(), encoder_count - encoder_index); // gw2 (sl-on-mac): DXMT_PASS_TIMING
       data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id]); });
       struct wmtcmd_compute_setbuffer setcmd;
       setcmd.type = WMTComputeCommandSetBuffer;
@@ -1486,7 +1488,7 @@ ArgumentEncodingContext::flushCommandsImpl(CommandBuffer &cmdbuf, uint64_t seqId
       auto data = static_cast<BlitEncoderData *>(current);
       if (lt_on) // gw2 (#31)
         gw2::lifetime::useCommands(lt_queue, seqId, (const wmtcmd_base *)&data->cmd_head, LtEncoder::Blit);
-      auto encoder = cmdbuf.blitCommandEncoder();
+      auto encoder = gw2::timedBlitEncoder(cmdbuf, readbacks.pass_timing.get(), encoder_count - encoder_index); // gw2 (sl-on-mac): DXMT_PASS_TIMING
       data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id]); });
       encoder.encodeCommands(&data->cmd_head);
       data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id]); });
@@ -1754,7 +1756,7 @@ ArgumentEncodingContext::flushCommandsImpl(CommandBuffer &cmdbuf, uint64_t seqId
             gw2_enc_.store_bytes[(unsigned)gw2::Aspect::Color] +=
                 area * gw2PixelBytes(data->attachment.ptr(), gw2::Aspect::Color);
         }
-        auto encoder = cmdbuf.renderCommandEncoder(info);
+        auto encoder = gw2::timedRenderEncoder(cmdbuf, info, readbacks.pass_timing.get(), encoder_count - encoder_index); // gw2 (sl-on-mac): DXMT_PASS_TIMING
         encoder.setLabel(WMT::String::string("ClearPass", WMTUTF8StringEncoding));
         data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id], WMTRenderStageFragment); });
         data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id], WMTRenderStageFragment); });
@@ -1795,7 +1797,7 @@ ArgumentEncodingContext::flushCommandsImpl(CommandBuffer &cmdbuf, uint64_t seqId
           gw2_enc_.countColorAttachment(src_bytes, false, !elide_src, data->gw2_dead_src_store, dst_bytes);
         }
 
-        auto encoder = cmdbuf.renderCommandEncoder(info);
+        auto encoder = gw2::timedRenderEncoder(cmdbuf, info, readbacks.pass_timing.get(), encoder_count - encoder_index); // gw2 (sl-on-mac): DXMT_PASS_TIMING
         encoder.setLabel(WMT::String::string("ResolvePass", WMTUTF8StringEncoding));
         data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id], WMTRenderStageFragment); });
         data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id], WMTRenderStageFragment); });
@@ -2191,6 +2193,8 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
       r1->gw2_ds_used |= r0->gw2_ds_used; // gw2 (#389)
       r1->gw2_merged_count += uint16_t(1 + r0->gw2_merged_count); // gw2 (sl-on-mac)
       r1->gw2_first_draw = r0->gw2_first_draw; // gw2 (sl-on-mac)
+      r0->gw2_shaders.mergeFrom(r1->gw2_shaders); // gw2 (sl-on-mac)
+      r1->gw2_shaders = std::move(r0->gw2_shaders);
 
       currentFrameStatistics().render_pass_optimized++;
       r0->~RenderEncoderData();

@@ -233,6 +233,7 @@ struct RenderEncoderData : EncoderData {
   uint8_t gw2_dead_ds_store = 0;    // gw2 (sl-on-mac): depth (1) / stencil (2) planes overwritten by a later clear
   uint16_t gw2_merged_count = 0;    // gw2 (sl-on-mac): earlier encoders folded/merged into this pass
   gw2::FirstDrawDiag gw2_first_draw{}; // gw2 (sl-on-mac): DXMT_OPAQUE_FULLSCREEN_DONTCARE and PASSDUMP
+  gw2::RenderShaderTracker gw2_shaders{}; // gw2 (sl-on-mac): PASSDUMP/PASSTIME shader hashes
   TileBarrierPSOKey tile_barrier_pso_key = {};
   WMT::RenderPipelineState last_pso = {};
   // gw2 (#30): the pipeline this encoder's command list has bound last through bindDrawPipeline, or
@@ -248,6 +249,7 @@ struct ComputeEncoderData : EncoderData {
   void *allocated_argbuf_mapping;
   bool allocated_argbuf_resident = false; // gw2 (#153)
   uint16_t gw2_merged_count = 0;          // gw2 (sl-on-mac): DXMT_BATCH_BLIT_COMPUTE
+  gw2::ComputeShaderTracker gw2_shaders{}; // gw2 (sl-on-mac): PASSDUMP/PASSTIME shader hashes
 };
 
 struct BlitEncoderData : EncoderData {
@@ -489,6 +491,8 @@ public:
   );
   uint8_t gw2ConsumePendingDiscard(Rc<Texture> const &texture, uint64_t view_id, uint32_t depth_plane, uint8_t planes);
   void gw2ApplyFirstDraw(const gw2::FirstDrawDiag &diag, uint8_t eligible_mask);
+  void gw2NoteRenderDrawShaders(const gw2::ShaderShortHash &vs, const gw2::ShaderShortHash &ps);
+  void gw2NoteComputeDispatchShader(const gw2::ShaderShortHash &cs);
 
   template <PipelineStage stage = PipelineStage::Compute>
   std::pair<BufferAllocation *, uint64_t>
@@ -1082,7 +1086,8 @@ private:
   void gw2DedupResolves(EncoderData **encoders, unsigned encoder_count);
   void gw2BatchBlitCompute(EncoderData **encoders, unsigned encoder_count);
   void gw2ElideDeadRenderStores(EncoderData **encoders, unsigned encoder_count);
-  void gw2DumpChunkPasses(EncoderData **encoders, unsigned encoder_count, uint64_t seq_id);
+  std::unique_ptr<gw2::PassTimingReadback>
+  gw2DumpChunkPasses(EncoderData **encoders, unsigned encoder_count, uint64_t seq_id, bool is_metal4);
   bool gw2AttachmentsResident(RenderEncoderData *data); // gw2 (#153)
   RenderEncoderColorAttachmentData *isClearColorSignatureMatched(ClearEncoderData* former, RenderEncoderData* latter);
   RenderEncoderDepthAttachmentData *isClearDepthSignatureMatched(ClearEncoderData* former, RenderEncoderData* latter);
@@ -1189,10 +1194,12 @@ private:
   bool opaque_fs_dontcare_ = gw2::opaqueFullscreenDontCare();
   bool batch_blit_compute_ = gw2::batchBlitCompute() && !gw2::mtl4SerializeParts();
   uint32_t pass_dump_target_ = gw2::passDumpTargetFrame();
+  bool pass_timing_ = gw2::passTimingEnabled();
   bool pass_dump_started_ = false;
   bool pass_dump_done_ = false;
   uint32_t pass_dump_chunks_ = 0;
   uint32_t pass_dump_encoders_ = 0;
+  std::shared_ptr<gw2::PassTimingFrameAccumulator> pass_timing_accum_;
 
   CommandQueue& queue_;
 };

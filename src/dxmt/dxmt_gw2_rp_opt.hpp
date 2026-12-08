@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <format>
 #include <string>
@@ -53,6 +54,7 @@ void batchBlitComputeActed();
 uint32_t passDumpTargetFrame();
 bool passDumpPending();
 void markPassDumpDone();
+bool passTimingEnabled();
 
 // Maps raw DXMT_PASS_DUMP value: 0 = disabled, 1 = frame 120, N >= 2 = frame N.
 constexpr uint32_t
@@ -1078,6 +1080,138 @@ struct PassDumpPlane {
   uint32_t store = 0;
 };
 
+struct ShaderShortHash {
+  bool valid = false;
+  std::array<uint8_t, 6> bytes{};
+
+  constexpr bool
+  operator==(const ShaderShortHash &other) const = default;
+};
+
+inline ShaderShortHash
+makeShaderShortHash(const uint8_t *sha1_20) {
+  ShaderShortHash h{};
+  if (!sha1_20)
+    return h;
+  h.valid = true;
+  for (size_t i = 0; i < h.bytes.size(); i++)
+    h.bytes[i] = sha1_20[i];
+  return h;
+}
+
+inline std::string
+formatShortSha1(const ShaderShortHash &h) {
+  if (!h.valid)
+    return {};
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out(12, '0');
+  for (size_t i = 0; i < h.bytes.size(); i++) {
+    out[2 * i] = kHex[h.bytes[i] >> 4];
+    out[2 * i + 1] = kHex[h.bytes[i] & 0xf];
+  }
+  return out;
+}
+
+struct ShaderPairCount {
+  ShaderShortHash vs{};
+  ShaderShortHash ps{};
+  uint32_t draws = 0;
+};
+
+struct RenderShaderTracker {
+  static constexpr size_t kMaxTrackedPairs = 64;
+  ShaderShortHash first_vs{};
+  ShaderShortHash first_ps{};
+  std::vector<ShaderPairCount> pairs;
+
+  void
+  record(const ShaderShortHash &vs, const ShaderShortHash &ps, uint32_t count = 1) {
+    if ((!vs.valid && !ps.valid) || count == 0)
+      return;
+    if (!first_vs.valid && !first_ps.valid) {
+      first_vs = vs;
+      first_ps = ps;
+    }
+    for (auto &e : pairs) {
+      if (e.vs == vs && e.ps == ps) {
+        e.draws += count;
+        return;
+      }
+    }
+    if (pairs.size() < kMaxTrackedPairs)
+      pairs.push_back({vs, ps, count});
+  }
+
+  void
+  mergeFrom(const RenderShaderTracker &latter) {
+    if (!first_vs.valid && !first_ps.valid) {
+      first_vs = latter.first_vs;
+      first_ps = latter.first_ps;
+    }
+    for (const auto &e : latter.pairs)
+      record(e.vs, e.ps, e.draws);
+  }
+
+  ShaderPairCount
+  dominant() const {
+    if (pairs.empty())
+      return {first_vs, first_ps, 0};
+    const ShaderPairCount *best = &pairs[0];
+    for (size_t i = 1; i < pairs.size(); i++) {
+      if (pairs[i].draws > best->draws)
+        best = &pairs[i];
+    }
+    return *best;
+  }
+};
+
+struct ComputeShaderCount {
+  ShaderShortHash cs{};
+  uint32_t dispatches = 0;
+};
+
+struct ComputeShaderTracker {
+  static constexpr size_t kMaxTrackedShaders = 64;
+  ShaderShortHash first_cs{};
+  std::vector<ComputeShaderCount> shaders;
+
+  void
+  record(const ShaderShortHash &cs, uint32_t count = 1) {
+    if (!cs.valid || count == 0)
+      return;
+    if (!first_cs.valid)
+      first_cs = cs;
+    for (auto &e : shaders) {
+      if (e.cs == cs) {
+        e.dispatches += count;
+        return;
+      }
+    }
+    if (shaders.size() < kMaxTrackedShaders)
+      shaders.push_back({cs, count});
+  }
+
+  void
+  mergeFrom(const ComputeShaderTracker &latter) {
+    if (!first_cs.valid)
+      first_cs = latter.first_cs;
+    for (const auto &e : latter.shaders)
+      record(e.cs, e.dispatches);
+  }
+
+  ComputeShaderCount
+  dominant() const {
+    if (shaders.empty())
+      return {first_cs, 0};
+    const ComputeShaderCount *best = &shaders[0];
+    for (size_t i = 1; i < shaders.size(); i++) {
+      if (shaders[i].dispatches > best->dispatches)
+        best = &shaders[i];
+    }
+    return *best;
+  }
+};
+
 struct PassDumpRenderInfo {
   uint64_t frame = 0;
   uint32_t index = 0;
@@ -1093,14 +1227,22 @@ struct PassDumpRenderInfo {
   PassDumpPlane depth{};
   PassDumpPlane stencil{};
   FirstDrawDiag first_draw{};
+  uint32_t pso_count = 0;
+  ShaderShortHash vs_sha1{};
+  ShaderShortHash ps_sha1{};
 };
 
 inline std::string
-formatPassDumpBegin(uint64_t frame, bool elide, bool discard, bool fold, bool dedup, bool fsdc, bool batch) {
-  return clampPassDumpLine(std::format(
+formatPassDumpBegin(
+    uint64_t frame, bool elide, bool discard, bool fold, bool dedup, bool fsdc, bool batch, bool timing = false
+) {
+  std::string out = std::format(
       "PASSDUMP frame={} begin elide={} discard={} fold={} dedup={} fsdc={} batch={}", frame, int(elide), int(discard),
       int(fold), int(dedup), int(fsdc), int(batch)
-  ));
+  );
+  if (timing)
+    out += " timing=1";
+  return clampPassDumpLine(std::move(out));
 }
 
 inline std::string
@@ -1150,6 +1292,12 @@ formatPassDumpRender(const PassDumpRenderInfo &r) {
         int(r.first_draw.discard_or_cov), int(r.first_draw.ds_blocks), int(r.first_draw.vp_covers),
         int(r.first_draw.vs_const), r.first_draw.fsdc_mask
     );
+  if (r.pso_count)
+    out += std::format(" psos={}", r.pso_count);
+  if (r.vs_sha1.valid)
+    out += std::format(" vs={}", formatShortSha1(r.vs_sha1));
+  if (r.ps_sha1.valid)
+    out += std::format(" ps={}", formatShortSha1(r.ps_sha1));
   return clampPassDumpLine(std::move(out));
 }
 
@@ -1187,6 +1335,321 @@ formatPassDumpSimple(uint64_t frame, uint32_t index, std::string_view type, std:
   if (detail.empty())
     return clampPassDumpLine(std::format("PASSDUMP f={} #{} {}", frame, index, type));
   return clampPassDumpLine(std::format("PASSDUMP f={} #{} {} {}", frame, index, type, detail));
+}
+
+inline std::string
+formatPassDumpCompute(
+    uint64_t frame, uint32_t index, uint32_t dispatches, uint16_t merged, uint32_t pso_count = 0,
+    const ShaderShortHash &cs_sha1 = {}
+) {
+  std::string out = std::format("PASSDUMP f={} #{} Compute dispatches={} merged={}", frame, index, dispatches, merged);
+  if (pso_count)
+    out += std::format(" psos={}", pso_count);
+  if (cs_sha1.valid)
+    out += std::format(" cs={}", formatShortSha1(cs_sha1));
+  return clampPassDumpLine(std::move(out));
+}
+
+constexpr uint64_t kCounterErrorValue = ~0ull;
+constexpr size_t kPassTimeTopN = 15;
+
+enum class PassTimingKind : uint8_t {
+  None = 0,
+  Render,
+  Clear,
+  Resolve,
+  Compute,
+  Blit,
+};
+
+inline const char *
+passTimingKindName(PassTimingKind kind) {
+  switch (kind) {
+  case PassTimingKind::Render:
+    return "Render";
+  case PassTimingKind::Clear:
+    return "Clear";
+  case PassTimingKind::Resolve:
+    return "Resolve";
+  case PassTimingKind::Compute:
+    return "Compute";
+  case PassTimingKind::Blit:
+    return "Blit";
+  case PassTimingKind::None:
+    return "None";
+  }
+  return "?";
+}
+
+struct TimestampCalibrationPoint {
+  uint64_t cpu_timestamp = 0;
+  uint64_t gpu_timestamp = 0;
+  uint64_t host_ns = 0;
+  uint32_t mach_numer = 0;
+  uint32_t mach_denom = 0;
+};
+
+inline double
+computeGpuNsPerTick(const TimestampCalibrationPoint &start, const TimestampCalibrationPoint &end) {
+  if (end.gpu_timestamp <= start.gpu_timestamp)
+    return 1.0;
+  double d_gpu = double(end.gpu_timestamp - start.gpu_timestamp);
+  bool has_host = end.host_ns > start.host_ns;
+  double d_host = has_host ? double(end.host_ns - start.host_ns) : 0.0;
+  bool has_cpu = end.cpu_timestamp > start.cpu_timestamp;
+  if (has_cpu) {
+    double d_cpu = double(end.cpu_timestamp - start.cpu_timestamp);
+    double d_cpu_mach = (start.mach_numer > 0 && start.mach_denom > 0)
+                            ? d_cpu * double(start.mach_numer) / double(start.mach_denom)
+                            : d_cpu;
+    if (has_host) {
+      double err_raw = std::abs(d_cpu - d_host) / d_host;
+      double err_mach = std::abs(d_cpu_mach - d_host) / d_host;
+      if (err_raw <= err_mach && err_raw <= 0.1)
+        return d_cpu / d_gpu;
+      if (err_mach < err_raw && err_mach <= 0.1)
+        return d_cpu_mach / d_gpu;
+      return d_host / d_gpu;
+    }
+    return d_cpu_mach / d_gpu;
+  }
+  if (has_host)
+    return d_host / d_gpu;
+  return 1.0;
+}
+
+struct PassTimingStageDelta {
+  bool valid = false;
+  bool v_valid = false;
+  bool f_valid = false;
+  uint64_t gpu_ticks = 0;
+  uint64_t v_ticks = 0;
+  uint64_t f_ticks = 0;
+};
+
+constexpr bool
+isValidCounterSample(uint64_t sample) {
+  return sample != 0 && sample != kCounterErrorValue;
+}
+
+constexpr PassTimingStageDelta
+computeRenderTimingDelta(uint64_t v_start, uint64_t v_end, uint64_t f_start, uint64_t f_end) {
+  PassTimingStageDelta out{};
+  out.v_valid = isValidCounterSample(v_start) && isValidCounterSample(v_end) && v_end >= v_start;
+  out.f_valid = isValidCounterSample(f_start) && isValidCounterSample(f_end) && f_end >= f_start;
+  if (out.v_valid)
+    out.v_ticks = v_end - v_start;
+  if (out.f_valid)
+    out.f_ticks = f_end - f_start;
+  if (out.v_valid && out.f_valid) {
+    out.valid = true;
+    if (v_start <= f_end && f_start <= v_end) {
+      uint64_t lo = v_start < f_start ? v_start : f_start;
+      uint64_t hi = v_end > f_end ? v_end : f_end;
+      out.gpu_ticks = hi - lo;
+    } else {
+      out.gpu_ticks = out.v_ticks + out.f_ticks;
+    }
+  } else if (out.v_valid) {
+    out.valid = true;
+    out.gpu_ticks = out.v_ticks;
+  } else if (out.f_valid) {
+    out.valid = true;
+    out.gpu_ticks = out.f_ticks;
+  }
+  return out;
+}
+
+constexpr PassTimingStageDelta
+computeEncoderTimingDelta(uint64_t start, uint64_t end) {
+  PassTimingStageDelta out{};
+  if (isValidCounterSample(start) && isValidCounterSample(end) && end >= start) {
+    out.valid = true;
+    out.gpu_ticks = end - start;
+  }
+  return out;
+}
+
+struct PassTimingEncoderMeta {
+  PassTimingKind kind = PassTimingKind::None;
+  uint32_t index = 0;
+  uint32_t sample_base = 0;
+  uint32_t sample_count = 0;
+  uint32_t ops = 0;
+  uint32_t width = 0;
+  uint32_t height = 0;
+  uint32_t samples = 1;
+  uint16_t merged = 0;
+  uint32_t pso_count = 0;
+  ShaderShortHash vs_sha1{};
+  ShaderShortHash ps_sha1{};
+  ShaderShortHash cs_sha1{};
+};
+
+struct PassTimingResolvedEntry {
+  PassTimingEncoderMeta meta{};
+  bool valid = false;
+  bool v_valid = false;
+  bool f_valid = false;
+  double gpu_ms = 0.0;
+  double v_ms = 0.0;
+  double f_ms = 0.0;
+};
+
+inline std::vector<PassTimingResolvedEntry>
+resolvePassTimingEntries(
+    const PassTimingEncoderMeta *metas, size_t count, const uint64_t *raw_samples, size_t raw_count,
+    double ns_per_tick
+) {
+  std::vector<PassTimingResolvedEntry> out;
+  if (!metas || count == 0)
+    return out;
+  if (!(ns_per_tick > 0.0))
+    ns_per_tick = 1.0;
+  const double ms_per_tick = ns_per_tick * 1e-6;
+  out.reserve(count);
+  for (size_t i = 0; i < count; i++) {
+    const auto &m = metas[i];
+    if (m.kind == PassTimingKind::None || m.sample_count == 0)
+      continue;
+    PassTimingResolvedEntry e{};
+    e.meta = m;
+    if (raw_samples && size_t(m.sample_base) + size_t(m.sample_count) <= raw_count) {
+      PassTimingStageDelta d{};
+      if (m.sample_count == 4) {
+        d = computeRenderTimingDelta(
+            raw_samples[m.sample_base], raw_samples[m.sample_base + 1], raw_samples[m.sample_base + 2],
+            raw_samples[m.sample_base + 3]
+        );
+      } else if (m.sample_count == 2) {
+        d = computeEncoderTimingDelta(raw_samples[m.sample_base], raw_samples[m.sample_base + 1]);
+      }
+      e.valid = d.valid;
+      e.v_valid = d.v_valid;
+      e.f_valid = d.f_valid;
+      e.gpu_ms = double(d.gpu_ticks) * ms_per_tick;
+      e.v_ms = double(d.v_ticks) * ms_per_tick;
+      e.f_ms = double(d.f_ticks) * ms_per_tick;
+    }
+    out.push_back(e);
+  }
+  return out;
+}
+
+inline std::vector<PassTimingResolvedEntry>
+selectTopPassTimings(const std::vector<PassTimingResolvedEntry> &entries, size_t top_n = kPassTimeTopN) {
+  std::vector<PassTimingResolvedEntry> ranked;
+  ranked.reserve(entries.size());
+  for (const auto &e : entries) {
+    if (e.valid)
+      ranked.push_back(e);
+  }
+  std::stable_sort(ranked.begin(), ranked.end(), [](const auto &a, const auto &b) {
+    if (a.gpu_ms != b.gpu_ms)
+      return a.gpu_ms > b.gpu_ms;
+    return a.meta.index < b.meta.index;
+  });
+  if (ranked.size() > top_n)
+    ranked.resize(top_n);
+  return ranked;
+}
+
+inline std::string
+formatPassTimeChunk(
+    uint64_t frame, uint32_t chunk, uint64_t seq, uint32_t valid_count, uint32_t total_count, double gpu_sum_ms,
+    double ns_per_tick
+) {
+  return clampPassDumpLine(std::format(
+      "PASSTIME frame={} chunk={} seq={} encoders={}/{} gpu_sum={:.2f}ms scale={:.4f}ns/t", frame, chunk, seq,
+      valid_count, total_count, gpu_sum_ms, ns_per_tick
+  ));
+}
+
+inline std::string
+formatPassTimeEntry(uint64_t frame, const PassTimingResolvedEntry &e, bool is_top = false) {
+  const auto &m = e.meta;
+  std::string out = is_top ? std::format("PASSTIME top #{} {}", m.index, passTimingKindName(m.kind))
+                           : std::format("PASSTIME f={} #{} {}", frame, m.index, passTimingKindName(m.kind));
+  if (e.valid)
+    out += std::format(" gpu={:.2f}ms", e.gpu_ms);
+  else
+    out += " gpu=n/a";
+  if (m.kind == PassTimingKind::Render || m.kind == PassTimingKind::Clear || m.kind == PassTimingKind::Resolve) {
+    std::string v_str = e.v_valid ? std::format("{:.2f}ms", e.v_ms) : "n/a";
+    std::string f_str = e.f_valid ? std::format("{:.2f}ms", e.f_ms) : "n/a";
+    out += std::format(" (v={} f={})", v_str, f_str);
+  }
+  switch (m.kind) {
+  case PassTimingKind::Render:
+    out += std::format(
+        " draws={} dim={}x{} s={} merged={}", m.ops, m.width, m.height, std::max(m.samples, 1u), m.merged
+    );
+    if (m.pso_count)
+      out += std::format(" psos={}", m.pso_count);
+    if (m.vs_sha1.valid)
+      out += std::format(" vs={}", formatShortSha1(m.vs_sha1));
+    if (m.ps_sha1.valid)
+      out += std::format(" ps={}", formatShortSha1(m.ps_sha1));
+    break;
+  case PassTimingKind::Clear:
+  case PassTimingKind::Resolve:
+    out += std::format(" dim={}x{} s={}", m.width, m.height, std::max(m.samples, 1u));
+    break;
+  case PassTimingKind::Compute:
+    out += std::format(" dispatches={} merged={}", m.ops, m.merged);
+    if (m.pso_count)
+      out += std::format(" psos={}", m.pso_count);
+    if (m.cs_sha1.valid)
+      out += std::format(" cs={}", formatShortSha1(m.cs_sha1));
+    break;
+  case PassTimingKind::Blit:
+    out += std::format(" cmds={} merged={}", m.ops, m.merged);
+    break;
+  case PassTimingKind::None:
+    break;
+  }
+  return clampPassDumpLine(std::move(out));
+}
+
+inline std::string
+formatPassTimeEnd(uint64_t frame, uint32_t chunks, const std::vector<PassTimingResolvedEntry> &entries) {
+  uint32_t valid = 0;
+  double sum_ms = 0.0;
+  double render_ms = 0.0;
+  double compute_ms = 0.0;
+  double blit_ms = 0.0;
+  double clear_ms = 0.0;
+  double resolve_ms = 0.0;
+  for (const auto &e : entries) {
+    if (!e.valid)
+      continue;
+    valid++;
+    sum_ms += e.gpu_ms;
+    switch (e.meta.kind) {
+    case PassTimingKind::Render:
+      render_ms += e.gpu_ms;
+      break;
+    case PassTimingKind::Compute:
+      compute_ms += e.gpu_ms;
+      break;
+    case PassTimingKind::Blit:
+      blit_ms += e.gpu_ms;
+      break;
+    case PassTimingKind::Clear:
+      clear_ms += e.gpu_ms;
+      break;
+    case PassTimingKind::Resolve:
+      resolve_ms += e.gpu_ms;
+      break;
+    case PassTimingKind::None:
+      break;
+    }
+  }
+  return clampPassDumpLine(std::format(
+      "PASSTIME frame={} end encoders={}/{} chunks={} gpu_sum={:.2f}ms render={:.2f}ms compute={:.2f}ms "
+      "blit={:.2f}ms clear={:.2f}ms resolve={:.2f}ms",
+      frame, valid, entries.size(), chunks, sum_ms, render_ms, compute_ms, blit_ms, clear_ms, resolve_ms
+  ));
 }
 
 } // namespace dxmt::gw2

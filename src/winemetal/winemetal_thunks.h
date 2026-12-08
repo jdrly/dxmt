@@ -525,6 +525,28 @@ struct unixcall_mtl4_barrier {
   uint64_t visibility;
 };
 
+/* gw2 (sl-on-mac): DXMT_PASS_TIMING */
+struct unixcall_mtlcommandbuffer_rendercommandencoderwithsamplebuffers {
+  obj_handle_t cmdbuf;
+  struct WMTConstMemoryPointer info;
+  struct WMTConstMemoryPointer attachments;
+  uint64_t num_attachments;
+  obj_handle_t ret;
+};
+
+struct unixcall_mtlcommandbuffer_computecommandencoderwithsamplebuffers {
+  obj_handle_t cmdbuf;
+  uint64_t concurrent;
+  struct WMTConstMemoryPointer attachments;
+  uint64_t num_attachments;
+  obj_handle_t ret;
+};
+
+struct unixcall_mtldevice_sampletimestamps {
+  obj_handle_t device;
+  struct WMTMemoryPointer out;
+};
+
 #pragma pack(pop)
 
 /* gw2 (#56) */

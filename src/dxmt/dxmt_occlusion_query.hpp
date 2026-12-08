@@ -3,6 +3,7 @@
 #include "Metal.hpp"
 #include "dxmt_gw2_commit_record.hpp"
 #include "dxmt_gw2_mtl4_queue.hpp"
+#include "dxmt_gw2_pass_timing.hpp" // gw2 (sl-on-mac)
 #include "dxmt_gw2_present_fences.hpp" // gw2 (#353)
 #include "dxmt_gw2_timestamp.hpp"
 #include "dxmt_gw2_stats.hpp"
@@ -523,6 +524,7 @@ struct QueryReadbacks {
   // gw2 (#224): the record of the chunk's present pass (gw2::presentPassRecord), with DXMT_STATS only
   uint32_t present_commit = gw2::kNoPresentCommit;
   gw2::PresentFenceChunk present_fences; // gw2 (#353): Metal 4: for the line at a device error
+  std::unique_ptr<gw2::PassTimingReadback> pass_timing; // gw2 (sl-on-mac): DXMT_PASS_TIMING
 };
 
 } // namespace dxmt

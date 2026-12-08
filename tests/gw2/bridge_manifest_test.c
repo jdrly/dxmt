@@ -73,8 +73,11 @@ main(void) {
   CHECK(WMTCall_MTLResidencySet_allocationCount == 201); // #153
   CHECK(WMTReserved_202 == 202); // was #242's call, a hole since #277
   CHECK(WMTCall_MTL4Audit_check == 203); // #375
-  CHECK(WMTCall_Count == 204);
-  CHECK(calls == 180 && reserved == 24 && wow64 == 9);
+  CHECK(WMTCall_MTLCommandBuffer_renderCommandEncoderWithSampleBuffers == 204);
+  CHECK(WMTCall_MTLCommandBuffer_computeCommandEncoderWithSampleBuffers == 205);
+  CHECK(WMTCall_MTLDevice_sampleTimestamps == 206);
+  CHECK(WMTCall_Count == 207);
+  CHECK(calls == 183 && reserved == 24 && wow64 == 9);
 
 #ifdef DXMT_NATIVE
   // Through the real table: a handler at every call number, NULL at every reserved one

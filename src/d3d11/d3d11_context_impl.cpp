@@ -4519,6 +4519,34 @@ public:
     );
   }
 
+  // gw2 (sl-on-mac): PASSDUMP/PASSTIME shader hash tracking (zero work once pass dump finishes)
+  void
+  gw2NoteRenderDrawShaders() {
+    gw2::ShaderShortHash vs{};
+    gw2::ShaderShortHash ps{};
+    if (auto &s = state_.ShaderStages[PipelineStage::Vertex].Shader) {
+      if (auto managed = s->GetManagedShader())
+        vs = gw2::makeShaderShortHash(managed->sha1().data);
+    }
+    if (auto &s = state_.ShaderStages[PipelineStage::Pixel].Shader) {
+      if (auto managed = s->GetManagedShader())
+        ps = gw2::makeShaderShortHash(managed->sha1().data);
+    }
+    if (!vs.valid && !ps.valid)
+      return;
+    EmitST([vs, ps](ArgumentEncodingContext &enc) { enc.gw2NoteRenderDrawShaders(vs, ps); });
+  }
+
+  void
+  gw2NoteComputeDispatchShader() {
+    if (auto &s = state_.ShaderStages[PipelineStage::Compute].Shader) {
+      if (auto managed = s->GetManagedShader()) {
+        auto cs = gw2::makeShaderShortHash(managed->sha1().data);
+        EmitST([cs](ArgumentEncodingContext &enc) { enc.gw2NoteComputeDispatchShader(cs); });
+      }
+    }
+  }
+
   struct Gw2SubsampleTarget {
     WMTPixelFormat format;
     uint32_t in_width, in_height, out_width, out_height;
@@ -5591,6 +5619,8 @@ public:
       UploadShaderStageResourceBinding<PipelineStage::Vertex, PipelineKind::Ordinary>();
       UploadShaderStageResourceBinding<PipelineStage::Pixel, PipelineKind::Ordinary>();
     }
+    if (unlikely(gw2_pass_dump_armed_ && gw2::passDumpPending())) // gw2 (sl-on-mac)
+      gw2NoteRenderDrawShaders();
     return status;
   }
 
@@ -5642,6 +5672,8 @@ public:
       return false;
     }
     UploadShaderStageResourceBinding<PipelineStage::Compute, PipelineKind::Ordinary>();
+    if (unlikely(gw2_pass_dump_armed_ && gw2::passDumpPending())) // gw2 (sl-on-mac)
+      gw2NoteComputeDispatchShader();
     return true;
   }
 
