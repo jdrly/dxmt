@@ -1212,6 +1212,65 @@ struct ComputeShaderTracker {
   }
 };
 
+struct RenderGeomStats {
+  uint32_t draws = 0;
+  uint64_t verts = 0;
+  uint64_t inst = 0;
+  uint32_t max_inst = 0;
+  uint32_t ind = 0;
+  uint64_t maxv = 0;
+  uint64_t maxv_vc = 0;
+  uint32_t maxv_ic = 0;
+  uint32_t bar = 0;
+
+  constexpr void
+  recordDirectDraw(uint64_t count, uint32_t instance_count) {
+    draws++;
+    uint64_t total = count * uint64_t(instance_count);
+    verts += total;
+    inst += instance_count;
+    if (instance_count > max_inst)
+      max_inst = instance_count;
+    if (total > maxv) {
+      maxv = total;
+      maxv_vc = count;
+      maxv_ic = instance_count;
+    }
+  }
+
+  constexpr void
+  recordIndirectDraw() {
+    draws++;
+    ind++;
+  }
+
+  constexpr void
+  recordOtherDraw() {
+    draws++;
+  }
+
+  constexpr void
+  recordBarrier() {
+    bar++;
+  }
+};
+
+inline void
+appendRenderGeomStats(std::string &out, const RenderGeomStats &g) {
+  if (g.verts == 0 && g.ind == 0 && g.bar == 0)
+    return;
+  if (g.verts > 0 || g.ind > 0) {
+    out += std::format(" verts={}", g.verts);
+    if (g.inst > 0)
+      out += std::format(" inst={} max_inst={}", g.inst, g.max_inst);
+    out += std::format(" ind={}", g.ind);
+    if (g.maxv > 0)
+      out += std::format(" maxv={}({}x{})", g.maxv, g.maxv_vc, g.maxv_ic);
+  }
+  if (g.bar > 0)
+    out += std::format(" bar={}", g.bar);
+}
+
 struct PassDumpRenderInfo {
   uint64_t frame = 0;
   uint32_t index = 0;
@@ -1227,6 +1286,7 @@ struct PassDumpRenderInfo {
   PassDumpPlane depth{};
   PassDumpPlane stencil{};
   FirstDrawDiag first_draw{};
+  RenderGeomStats geom{};
   uint32_t pso_count = 0;
   ShaderShortHash vs_sha1{};
   ShaderShortHash ps_sha1{};
@@ -1292,6 +1352,7 @@ formatPassDumpRender(const PassDumpRenderInfo &r) {
         int(r.first_draw.discard_or_cov), int(r.first_draw.ds_blocks), int(r.first_draw.vp_covers),
         int(r.first_draw.vs_const), r.first_draw.fsdc_mask
     );
+  appendRenderGeomStats(out, r.geom);
   if (r.pso_count)
     out += std::format(" psos={}", r.pso_count);
   if (r.vs_sha1.valid)
@@ -1481,6 +1542,7 @@ struct PassTimingEncoderMeta {
   uint32_t samples = 1;
   uint16_t merged = 0;
   uint32_t pso_count = 0;
+  RenderGeomStats geom{};
   ShaderShortHash vs_sha1{};
   ShaderShortHash ps_sha1{};
   ShaderShortHash cs_sha1{};
@@ -1491,10 +1553,137 @@ struct PassTimingResolvedEntry {
   bool valid = false;
   bool v_valid = false;
   bool f_valid = false;
+  bool e_valid = false;
   double gpu_ms = 0.0;
   double v_ms = 0.0;
   double f_ms = 0.0;
+  double v_start_ms = 0.0;
+  double v_end_ms = 0.0;
+  double f_start_ms = 0.0;
+  double f_end_ms = 0.0;
+  double e_start_ms = 0.0;
+  double e_end_ms = 0.0;
 };
+
+struct TimingIntervalMs {
+  double start = 0.0;
+  double end = 0.0;
+};
+
+inline std::vector<TimingIntervalMs>
+mergeTimingIntervals(std::vector<TimingIntervalMs> intervals) {
+  std::vector<TimingIntervalMs> merged;
+  if (intervals.empty())
+    return merged;
+  std::sort(intervals.begin(), intervals.end(), [](const TimingIntervalMs &a, const TimingIntervalMs &b) {
+    if (a.start != b.start)
+      return a.start < b.start;
+    return a.end < b.end;
+  });
+  for (const auto &iv : intervals) {
+    if (iv.end < iv.start)
+      continue;
+    if (merged.empty() || iv.start > merged.back().end) {
+      merged.push_back(iv);
+    } else if (iv.end > merged.back().end) {
+      merged.back().end = iv.end;
+    }
+  }
+  return merged;
+}
+
+inline double
+sumTimingIntervals(const std::vector<TimingIntervalMs> &merged) {
+  double total = 0.0;
+  for (const auto &iv : merged)
+    total += iv.end - iv.start;
+  return total;
+}
+
+inline double
+intersectTimingIntervals(const std::vector<TimingIntervalMs> &a, const std::vector<TimingIntervalMs> &b) {
+  double total = 0.0;
+  size_t i = 0;
+  size_t j = 0;
+  while (i < a.size() && j < b.size()) {
+    double lo = a[i].start > b[j].start ? a[i].start : b[j].start;
+    double hi = a[i].end < b[j].end ? a[i].end : b[j].end;
+    if (hi > lo)
+      total += hi - lo;
+    if (a[i].end < b[j].end)
+      i++;
+    else
+      j++;
+  }
+  return total;
+}
+
+struct PassTimingChunkSummary {
+  uint32_t valid_count = 0;
+  uint32_t total_count = 0;
+  double gpu_sum_ms = 0.0;
+  double wall_ms = 0.0;
+  double busy_ms = 0.0;
+  double v_sum_ms = 0.0;
+  double f_sum_ms = 0.0;
+  double vf_ovlp_ms = 0.0;
+};
+
+inline PassTimingChunkSummary
+summarizePassTimingChunk(const std::vector<PassTimingResolvedEntry> &entries) {
+  PassTimingChunkSummary s{};
+  s.total_count = uint32_t(entries.size());
+  std::vector<TimingIntervalMs> v_ivs;
+  std::vector<TimingIntervalMs> f_ivs;
+  std::vector<TimingIntervalMs> all_ivs;
+  v_ivs.reserve(entries.size());
+  f_ivs.reserve(entries.size());
+  all_ivs.reserve(entries.size() * 2);
+  bool has_span = false;
+  double min_start = 0.0;
+  double max_end = 0.0;
+  auto note_span = [&](double lo, double hi) {
+    if (!has_span) {
+      min_start = lo;
+      max_end = hi;
+      has_span = true;
+    } else {
+      if (lo < min_start)
+        min_start = lo;
+      if (hi > max_end)
+        max_end = hi;
+    }
+  };
+  for (const auto &e : entries) {
+    if (!e.valid)
+      continue;
+    s.valid_count++;
+    s.gpu_sum_ms += e.gpu_ms;
+    if (e.v_valid) {
+      s.v_sum_ms += e.v_ms;
+      v_ivs.push_back({e.v_start_ms, e.v_end_ms});
+      all_ivs.push_back({e.v_start_ms, e.v_end_ms});
+      note_span(e.v_start_ms, e.v_end_ms);
+    }
+    if (e.f_valid) {
+      s.f_sum_ms += e.f_ms;
+      f_ivs.push_back({e.f_start_ms, e.f_end_ms});
+      all_ivs.push_back({e.f_start_ms, e.f_end_ms});
+      note_span(e.f_start_ms, e.f_end_ms);
+    }
+    if (e.e_valid) {
+      all_ivs.push_back({e.e_start_ms, e.e_end_ms});
+      note_span(e.e_start_ms, e.e_end_ms);
+    }
+  }
+  auto v_merged = mergeTimingIntervals(std::move(v_ivs));
+  auto f_merged = mergeTimingIntervals(std::move(f_ivs));
+  auto all_merged = mergeTimingIntervals(std::move(all_ivs));
+  s.wall_ms = has_span ? (max_end - min_start) : 0.0;
+  s.busy_ms = sumTimingIntervals(all_merged);
+  s.vf_ovlp_ms = intersectTimingIntervals(v_merged, f_merged);
+  return s;
+}
 
 inline std::vector<PassTimingResolvedEntry>
 resolvePassTimingEntries(
@@ -1508,6 +1697,37 @@ resolvePassTimingEntries(
     ns_per_tick = 1.0;
   const double ms_per_tick = ns_per_tick * 1e-6;
   out.reserve(count);
+
+  bool has_min = false;
+  uint64_t chunk_min_tick = 0;
+  auto note_tick = [&](uint64_t t) {
+    if (!has_min || t < chunk_min_tick) {
+      chunk_min_tick = t;
+      has_min = true;
+    }
+  };
+  for (size_t i = 0; i < count; i++) {
+    const auto &m = metas[i];
+    if (m.kind == PassTimingKind::None || m.sample_count == 0)
+      continue;
+    if (!raw_samples || size_t(m.sample_base) + size_t(m.sample_count) > raw_count)
+      continue;
+    if (m.sample_count == 4) {
+      auto d = computeRenderTimingDelta(
+          raw_samples[m.sample_base], raw_samples[m.sample_base + 1], raw_samples[m.sample_base + 2],
+          raw_samples[m.sample_base + 3]
+      );
+      if (d.v_valid)
+        note_tick(raw_samples[m.sample_base]);
+      if (d.f_valid)
+        note_tick(raw_samples[m.sample_base + 2]);
+    } else if (m.sample_count == 2) {
+      auto d = computeEncoderTimingDelta(raw_samples[m.sample_base], raw_samples[m.sample_base + 1]);
+      if (d.valid)
+        note_tick(raw_samples[m.sample_base]);
+    }
+  }
+
   for (size_t i = 0; i < count; i++) {
     const auto &m = metas[i];
     if (m.kind == PassTimingKind::None || m.sample_count == 0)
@@ -1517,12 +1737,28 @@ resolvePassTimingEntries(
     if (raw_samples && size_t(m.sample_base) + size_t(m.sample_count) <= raw_count) {
       PassTimingStageDelta d{};
       if (m.sample_count == 4) {
-        d = computeRenderTimingDelta(
-            raw_samples[m.sample_base], raw_samples[m.sample_base + 1], raw_samples[m.sample_base + 2],
-            raw_samples[m.sample_base + 3]
-        );
+        uint64_t vs = raw_samples[m.sample_base];
+        uint64_t ve = raw_samples[m.sample_base + 1];
+        uint64_t fs = raw_samples[m.sample_base + 2];
+        uint64_t fe = raw_samples[m.sample_base + 3];
+        d = computeRenderTimingDelta(vs, ve, fs, fe);
+        if (d.v_valid && has_min) {
+          e.v_start_ms = double(vs - chunk_min_tick) * ms_per_tick;
+          e.v_end_ms = double(ve - chunk_min_tick) * ms_per_tick;
+        }
+        if (d.f_valid && has_min) {
+          e.f_start_ms = double(fs - chunk_min_tick) * ms_per_tick;
+          e.f_end_ms = double(fe - chunk_min_tick) * ms_per_tick;
+        }
       } else if (m.sample_count == 2) {
-        d = computeEncoderTimingDelta(raw_samples[m.sample_base], raw_samples[m.sample_base + 1]);
+        uint64_t es = raw_samples[m.sample_base];
+        uint64_t ee = raw_samples[m.sample_base + 1];
+        d = computeEncoderTimingDelta(es, ee);
+        if (d.valid && has_min) {
+          e.e_valid = true;
+          e.e_start_ms = double(es - chunk_min_tick) * ms_per_tick;
+          e.e_end_ms = double(ee - chunk_min_tick) * ms_per_tick;
+        }
       }
       e.valid = d.valid;
       e.v_valid = d.v_valid;
@@ -1556,12 +1792,13 @@ selectTopPassTimings(const std::vector<PassTimingResolvedEntry> &entries, size_t
 
 inline std::string
 formatPassTimeChunk(
-    uint64_t frame, uint32_t chunk, uint64_t seq, uint32_t valid_count, uint32_t total_count, double gpu_sum_ms,
-    double ns_per_tick
+    uint64_t frame, uint32_t chunk, uint64_t seq, const PassTimingChunkSummary &s, double ns_per_tick
 ) {
   return clampPassDumpLine(std::format(
-      "PASSTIME frame={} chunk={} seq={} encoders={}/{} gpu_sum={:.2f}ms scale={:.4f}ns/t", frame, chunk, seq,
-      valid_count, total_count, gpu_sum_ms, ns_per_tick
+      "PASSTIME frame={} chunk={} seq={} encoders={}/{} gpu_sum={:.2f}ms wall={:.2f}ms busy={:.2f}ms "
+      "v_sum={:.2f}ms f_sum={:.2f}ms vf_ovlp={:.2f}ms scale={:.4f}ns/t",
+      frame, chunk, seq, s.valid_count, s.total_count, s.gpu_sum_ms, s.wall_ms, s.busy_ms, s.v_sum_ms, s.f_sum_ms,
+      s.vf_ovlp_ms, ns_per_tick
   ));
 }
 
@@ -1578,12 +1815,19 @@ formatPassTimeEntry(uint64_t frame, const PassTimingResolvedEntry &e, bool is_to
     std::string v_str = e.v_valid ? std::format("{:.2f}ms", e.v_ms) : "n/a";
     std::string f_str = e.f_valid ? std::format("{:.2f}ms", e.f_ms) : "n/a";
     out += std::format(" (v={} f={})", v_str, f_str);
+    if (e.v_valid)
+      out += std::format(" vt=[{:.2f}..{:.2f}]", e.v_start_ms, e.v_end_ms);
+    if (e.f_valid)
+      out += std::format(" ft=[{:.2f}..{:.2f}]", e.f_start_ms, e.f_end_ms);
+  } else if (e.e_valid) {
+    out += std::format(" et=[{:.2f}..{:.2f}]", e.e_start_ms, e.e_end_ms);
   }
   switch (m.kind) {
   case PassTimingKind::Render:
     out += std::format(
         " draws={} dim={}x{} s={} merged={}", m.ops, m.width, m.height, std::max(m.samples, 1u), m.merged
     );
+    appendRenderGeomStats(out, m.geom);
     if (m.pso_count)
       out += std::format(" psos={}", m.pso_count);
     if (m.vs_sha1.valid)
@@ -1612,7 +1856,12 @@ formatPassTimeEntry(uint64_t frame, const PassTimingResolvedEntry &e, bool is_to
 }
 
 inline std::string
-formatPassTimeEnd(uint64_t frame, uint32_t chunks, const std::vector<PassTimingResolvedEntry> &entries) {
+formatPassTimeEnd(
+    uint64_t frame, uint32_t chunks, const std::vector<PassTimingResolvedEntry> &entries,
+    const PassTimingChunkSummary *totals = nullptr
+) {
+  PassTimingChunkSummary computed{};
+  const PassTimingChunkSummary &s = totals ? *totals : (computed = summarizePassTimingChunk(entries));
   uint32_t valid = 0;
   double sum_ms = 0.0;
   double render_ms = 0.0;
@@ -1646,9 +1895,11 @@ formatPassTimeEnd(uint64_t frame, uint32_t chunks, const std::vector<PassTimingR
     }
   }
   return clampPassDumpLine(std::format(
-      "PASSTIME frame={} end encoders={}/{} chunks={} gpu_sum={:.2f}ms render={:.2f}ms compute={:.2f}ms "
+      "PASSTIME frame={} end encoders={}/{} chunks={} gpu_sum={:.2f}ms wall={:.2f}ms busy={:.2f}ms "
+      "v_sum={:.2f}ms f_sum={:.2f}ms vf_ovlp={:.2f}ms render={:.2f}ms compute={:.2f}ms "
       "blit={:.2f}ms clear={:.2f}ms resolve={:.2f}ms",
-      frame, valid, entries.size(), chunks, sum_ms, render_ms, compute_ms, blit_ms, clear_ms, resolve_ms
+      frame, valid, entries.size(), chunks, sum_ms, s.wall_ms, s.busy_ms, s.v_sum_ms, s.f_sum_ms, s.vf_ovlp_ms,
+      render_ms, compute_ms, blit_ms, clear_ms, resolve_ms
   ));
 }
 
