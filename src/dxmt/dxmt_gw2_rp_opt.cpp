@@ -14,6 +14,7 @@ sw::Switch<bool> kFoldClearResolve{"DXMT_FOLD_CLEAR_RESOLVE", true, sw::legacy::
 sw::Switch<bool> kDedupResolve{"DXMT_DEDUP_RESOLVE", true, sw::legacy::notZero};
 sw::Switch<bool> kOpaqueFullscreenDontCare{"DXMT_OPAQUE_FULLSCREEN_DONTCARE", true, sw::legacy::notZero};
 sw::Switch<uint32_t> kPassDump{"DXMT_PASS_DUMP", 0, sw::legacy::strtoul32};
+std::atomic<bool> g_pass_dump_done{false};
 
 } // namespace
 
@@ -131,6 +132,16 @@ passDumpTargetFrame() {
     return v;
   }();
   return target;
+}
+
+bool
+passDumpPending() {
+  return passDumpTargetFrame() != 0 && !g_pass_dump_done.load(std::memory_order_relaxed);
+}
+
+void
+markPassDumpDone() {
+  g_pass_dump_done.store(true, std::memory_order_relaxed);
 }
 
 } // namespace dxmt::gw2

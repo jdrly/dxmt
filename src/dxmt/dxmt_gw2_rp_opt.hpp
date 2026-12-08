@@ -49,6 +49,8 @@ void dedupResolveActed();
 bool opaqueFullscreenDontCare();
 void opaqueFullscreenDontCareActed();
 uint32_t passDumpTargetFrame();
+bool passDumpPending();
+void markPassDumpDone();
 
 // Maps raw DXMT_PASS_DUMP value: 0 = disabled, 1 = frame 120, N >= 2 = frame N.
 constexpr uint32_t
@@ -334,6 +336,57 @@ foldClearFencesIntoRender(
   render_wait.subtract(render_update_vertex);
 }
 
+// Lightweight per-encoder view for pure Clear(src) -> Render(src) fold target scanning
+// after Resolve(src -> dst) has been converted to Clear(dst).
+enum class ClearFoldNodeKind : uint8_t { Null, Sync, Render, Other };
+
+struct ClearFoldScanNode {
+  ClearFoldNodeKind kind = ClearFoldNodeKind::Other;
+  uint64_t id = 0;
+  bool depends_on_clear = false;
+  bool vertex_waits_on_clear = false;
+  uint32_t rt_array_length = 0;
+  int matched_slot = -1; // colour slot matching clear->attachment, or -1
+  bool other_slot_uses_src = false;
+  uint64_t matched_bind_prev_writer_id = 0;
+  uint64_t matched_bind_prev_reader_id = 0;
+};
+
+struct ClearFoldScanInput {
+  uint64_t clear_id = 0;
+  uint64_t resolve_id = 0;
+  uint32_t clear_array_length = 0;
+  uint64_t max_id_distance = 64; // matches kLane
+  bool blocked_before_resolve = false;
+  bool resolve_sole_reader = false;
+};
+
+// Scans `nodes` (encoders strictly after the converted Resolve) and returns the index of the
+// Render pass that can fold Clear(src), or -1 if Clear(src) must remain in place.
+inline int
+findClearFoldRenderTarget(const ClearFoldScanInput &in, const ClearFoldScanNode *nodes, size_t count) {
+  if (in.blocked_before_resolve || !in.resolve_sole_reader || !nodes || count == 0)
+    return -1;
+  for (size_t k = 0; k < count; k++) {
+    const auto &node = nodes[k];
+    if (node.kind == ClearFoldNodeKind::Null)
+      continue;
+    if (node.kind == ClearFoldNodeKind::Sync)
+      return -1;
+    if (node.kind == ClearFoldNodeKind::Render) {
+      if (node.rt_array_length == in.clear_array_length && node.id > in.clear_id &&
+          (node.id - in.clear_id) < in.max_id_distance && !node.vertex_waits_on_clear && node.matched_slot >= 0 &&
+          !node.other_slot_uses_src && node.matched_bind_prev_writer_id == in.clear_id &&
+          node.matched_bind_prev_reader_id == in.resolve_id) {
+        return int(k);
+      }
+    }
+    if (node.depends_on_clear)
+      return -1;
+  }
+  return -1;
+}
+
 // --- Wave 2: Redundant standalone Resolve elimination (DXMT_DEDUP_RESOLVE)
 
 struct ResolveDedupEntry {
@@ -445,6 +498,130 @@ mergeEliminatedResolveIntoNext(
     next_wait.subtract(*next_update_vertex);
 }
 
+// Lightweight per-encoder view for pure chunk-order redundant Resolve planning.
+enum class DedupEncKind : uint8_t { Null, Render, Clear, Resolve, WaitForEvent, SafeHost, Barrier };
+
+constexpr bool
+isDedupSafeHostKind(DedupEncKind k) {
+  return k == DedupEncKind::Render || k == DedupEncKind::Clear || k == DedupEncKind::Resolve ||
+         k == DedupEncKind::SafeHost;
+}
+
+struct DedupScanRenderResolve {
+  const void *src_alloc = nullptr;
+  uint64_t src_key = 0;
+  const void *dst_alloc = nullptr;
+  uint64_t dst_key = 0;
+  uint64_t src_write_epoch = 0;
+  uint64_t dst_write_epoch = 0;
+};
+
+struct DedupScanEncoder {
+  DedupEncKind kind = DedupEncKind::Barrier;
+  // Render writes (up to 8 colour + 8 resolve + depth + stencil = 18) and resolved slots.
+  std::array<const void *, 18> written_allocs{};
+  uint8_t written_count = 0;
+  std::array<DedupScanRenderResolve, 8> render_resolves{};
+  uint8_t render_resolve_count = 0;
+  // Clear target.
+  const void *clear_alloc = nullptr;
+  // Standalone Resolve operands and write epochs.
+  const void *src_alloc = nullptr;
+  uint64_t src_key = 0;
+  const void *dst_alloc = nullptr;
+  uint64_t dst_key = 0;
+  uint64_t src_write_epoch = 0;
+  uint64_t dst_write_epoch_before = 0;
+  uint64_t dst_write_epoch_after = 0;
+};
+
+struct DedupResolveAction {
+  uint32_t resolve_idx = 0;
+  uint32_t host_idx = 0;
+  bool host_is_prev = true;
+};
+
+// Scans a chunk's encoders in order and returns the list of redundant standalone Resolve passes
+// to eliminate along with the adjacent surviving fenced host encoder that inherits their fences.
+inline std::vector<DedupResolveAction>
+planDedupResolves(const DedupScanEncoder *encs, size_t count) {
+  std::vector<DedupResolveAction> actions;
+  if (!encs || count < 2)
+    return actions;
+  ResolveDedupTracker tracker;
+  std::vector<bool> eliminated(count, false);
+
+  for (size_t k = 0; k < count; k++) {
+    const auto &enc = encs[k];
+    switch (enc.kind) {
+    case DedupEncKind::Null:
+      break;
+    case DedupEncKind::WaitForEvent:
+      tracker.clear();
+      break;
+    case DedupEncKind::Render: {
+      for (uint8_t i = 0; i < enc.written_count; i++)
+        tracker.invalidate(enc.written_allocs[i]);
+      for (uint8_t i = 0; i < enc.render_resolve_count; i++) {
+        const auto &r = enc.render_resolves[i];
+        if (r.src_alloc && r.dst_alloc && r.dst_write_epoch != 0)
+          tracker.record(r.src_alloc, r.src_key, r.dst_alloc, r.dst_key, r.src_write_epoch, r.dst_write_epoch);
+      }
+      break;
+    }
+    case DedupEncKind::Clear:
+      tracker.invalidate(enc.clear_alloc);
+      break;
+    case DedupEncKind::Resolve: {
+      if (!enc.src_alloc || !enc.dst_alloc)
+        break;
+      if (tracker.isClean(
+              enc.src_alloc, enc.src_key, enc.dst_alloc, enc.dst_key, enc.src_write_epoch, enc.dst_write_epoch_before
+          )) {
+        int prev_host = -1;
+        for (size_t m = k; m-- > 0;) {
+          if (encs[m].kind == DedupEncKind::Null || eliminated[m])
+            continue;
+          if (isDedupSafeHostKind(encs[m].kind))
+            prev_host = int(m);
+          break;
+        }
+        int next_host = -1;
+        if (prev_host < 0) {
+          for (size_t n = k + 1; n < count; n++) {
+            if (encs[n].kind == DedupEncKind::Null || eliminated[n])
+              continue;
+            if (isDedupSafeHostKind(encs[n].kind))
+              next_host = int(n);
+            break;
+          }
+        }
+        if (prev_host >= 0) {
+          actions.push_back({uint32_t(k), uint32_t(prev_host), true});
+          eliminated[k] = true;
+          tracker.advanceDstEpoch(enc.src_alloc, enc.src_key, enc.dst_alloc, enc.dst_key, enc.dst_write_epoch_after);
+          break;
+        }
+        if (next_host >= 0) {
+          actions.push_back({uint32_t(k), uint32_t(next_host), false});
+          eliminated[k] = true;
+          tracker.advanceDstEpoch(enc.src_alloc, enc.src_key, enc.dst_alloc, enc.dst_key, enc.dst_write_epoch_after);
+          break;
+        }
+      }
+      tracker.record(
+          enc.src_alloc, enc.src_key, enc.dst_alloc, enc.dst_key, enc.src_write_epoch, enc.dst_write_epoch_after
+      );
+      break;
+    }
+    case DedupEncKind::SafeHost:
+    case DedupEncKind::Barrier:
+      break;
+    }
+  }
+  return actions;
+}
+
 // --- Wave 2: Opaque procedural fullscreen LoadActionDontCare (DXMT_OPAQUE_FULLSCREEN_DONTCARE)
 
 // Required D3D11_COLOR_WRITE_ENABLE bitmask (R=1, G=2, B=4, A=8) to overwrite every channel of
@@ -507,6 +684,7 @@ struct FirstDrawDiag {
   bool discard_or_cov = false;
   bool ds_blocks = false;
   bool vp_covers = false;
+  bool vs_const = false; // non-indexed, start_vertex==0, resource-free VS (SV_VertexID only)
   uint8_t fsdc_mask = 0; // colour slots actually upgraded from Load -> DontCare
 };
 
@@ -522,9 +700,18 @@ struct OpaqueFullscreenDrawInput {
   bool ordinary_pipeline = false;
   bool has_input_layout = false;
   bool has_predicate = false;
+  bool is_indexed = false;
+  uint32_t start_vertex = 0;
   uint32_t topology = 0; // D3D11_PRIMITIVE_TOPOLOGY (4=TRIANGLELIST, 5=TRIANGLESTRIP)
   uint32_t vertex_count = 0;
   uint32_t instance_count = 0;
+
+  bool has_vertex_shader = false;
+  uint16_t vs_cbuf_mask = 0;
+  uint16_t vs_sampler_mask = 0;
+  uint64_t vs_srv_lo = 0;
+  uint64_t vs_srv_hi = 0;
+  uint64_t vs_uav_mask = 0;
 
   bool has_pixel_shader = false;
   bool ps_has_discard = false;
@@ -581,7 +768,11 @@ evaluateOpaqueFullscreenDontCare(const OpaqueFullscreenDrawInput &in, FirstDrawD
   diag.no_input_layout = !in.has_input_layout;
   diag.cull_mode = uint8_t(in.cull_mode);
 
-  bool geom_ok = !in.has_input_layout && in.instance_count == 1 &&
+  bool vs_resource_free = in.has_vertex_shader && in.vs_cbuf_mask == 0 && in.vs_sampler_mask == 0 &&
+                          in.vs_srv_lo == 0 && in.vs_srv_hi == 0 && in.vs_uav_mask == 0;
+  diag.vs_const = !in.is_indexed && in.start_vertex == 0 && vs_resource_free;
+
+  bool geom_ok = !in.has_input_layout && diag.vs_const && in.instance_count == 1 &&
                  ((in.topology == kTriangleList && (in.vertex_count == 3 || in.vertex_count == 6)) ||
                   (in.topology == kTriangleStrip && in.vertex_count == 4));
 
@@ -735,13 +926,6 @@ struct PassDumpRenderInfo {
 };
 
 inline std::string
-formatPassDumpBegin(uint64_t frame, bool elide, bool discard) {
-  return clampPassDumpLine(
-      std::format("PASSDUMP frame={} begin elide={} discard={}", frame, int(elide), int(discard))
-  );
-}
-
-inline std::string
 formatPassDumpBegin(uint64_t frame, bool elide, bool discard, bool fold, bool dedup, bool fsdc) {
   return clampPassDumpLine(std::format(
       "PASSDUMP frame={} begin elide={} discard={} fold={} dedup={} fsdc={}", frame, int(elide), int(discard),
@@ -791,10 +975,10 @@ formatPassDumpRender(const PassDumpRenderInfo &r) {
     );
   if (r.first_draw.seen)
     out += std::format(
-        " d0=vc:{},noil:{},cull:{},blend:{},disc:{},ds:{},vp:{},fsdc:0x{:x}", r.first_draw.vertex_count,
+        " d0=vc:{},noil:{},cull:{},blend:{},disc:{},ds:{},vp:{},vsconst:{},fsdc:0x{:x}", r.first_draw.vertex_count,
         int(r.first_draw.no_input_layout), r.first_draw.cull_mode, int(r.first_draw.blend_blocks),
         int(r.first_draw.discard_or_cov), int(r.first_draw.ds_blocks), int(r.first_draw.vp_covers),
-        r.first_draw.fsdc_mask
+        int(r.first_draw.vs_const), r.first_draw.fsdc_mask
     );
   return clampPassDumpLine(std::move(out));
 }

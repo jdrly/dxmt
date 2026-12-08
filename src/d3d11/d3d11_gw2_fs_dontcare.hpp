@@ -18,12 +18,12 @@ template <typename ContextState, typename EmitFn>
 inline void
 onFirstRenderPassDraw(
     ContextState &state, IMTLD3D11BlendState *default_blend_state, IMTLD3D11DepthStencilState *default_dss,
-    IMTLD3D11RasterizerState *default_rs, bool is_ordinary_draw, uint32_t vertex_count, uint32_t instance_count,
-    bool enable_opt, bool pass_dump_armed, EmitFn &&emit_st
+    IMTLD3D11RasterizerState *default_rs, bool is_ordinary_draw, bool is_indexed, uint32_t start_vertex,
+    uint32_t vertex_count, uint32_t instance_count, bool enable_opt, bool pass_dump_pending, EmitFn &&emit_st
 ) {
-  if (!enable_opt && !pass_dump_armed)
+  if (!enable_opt && !pass_dump_pending)
     return;
-  if (!pass_dump_armed && state.OutputMerger.NumRTVs == 0)
+  if (!pass_dump_pending && state.OutputMerger.NumRTVs == 0)
     return;
 
   OpaqueFullscreenDrawInput in{};
@@ -34,9 +34,29 @@ onFirstRenderPassDraw(
   in.ordinary_pipeline = is_ordinary_draw && !has_gs && !has_hs && !has_ds && !has_so;
   in.has_input_layout = bool(state.InputAssembler.InputLayout);
   in.has_predicate = bool(state.predicate);
+  in.is_indexed = is_indexed;
+  in.start_vertex = start_vertex;
   in.topology = uint32_t(state.InputAssembler.Topology);
   in.vertex_count = vertex_count;
   in.instance_count = instance_count;
+
+  auto &vs_stage = state.ShaderStages[PipelineStage::Vertex];
+  const MTL_SHADER_REFLECTION *vs_refl = nullptr;
+  if (vs_stage.Shader) {
+    vs_refl = vs_stage.ShaderReflection;
+    if (!vs_refl) {
+      if (auto managed = vs_stage.Shader->GetManagedShader())
+        vs_refl = &managed->reflection();
+    }
+  }
+  if (vs_refl) {
+    in.has_vertex_shader = true;
+    in.vs_cbuf_mask = vs_refl->ConstantBufferSlotMask;
+    in.vs_sampler_mask = vs_refl->SamplerSlotMask;
+    in.vs_srv_lo = vs_refl->SRVSlotMaskLo;
+    in.vs_srv_hi = vs_refl->SRVSlotMaskHi;
+    in.vs_uav_mask = vs_refl->UAVSlotMask;
+  }
 
   auto &ps_stage = state.ShaderStages[PipelineStage::Pixel];
   const MTL_SHADER_REFLECTION *ps_refl = nullptr;
@@ -117,7 +137,7 @@ onFirstRenderPassDraw(
   FirstDrawDiag diag{};
   uint8_t eligible = evaluateOpaqueFullscreenDontCare(in, diag);
   uint8_t apply_mask = enable_opt ? eligible : 0u;
-  if (!apply_mask && !pass_dump_armed)
+  if (!apply_mask && !pass_dump_pending)
     return;
   emit_st([diag, apply_mask](ArgumentEncodingContext &enc) { enc.gw2ApplyFirstDraw(diag, apply_mask); });
 }

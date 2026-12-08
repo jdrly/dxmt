@@ -1351,7 +1351,7 @@ public:
     if (status == DrawCallStatus::Invalid)
       return;
     if (unlikely(!gw2_pass_has_draw_)) // gw2 (sl-on-mac): DXMT_OPAQUE_FULLSCREEN_DONTCARE
-      gw2OnFirstDraw(status, VertexCount, 1);
+      gw2OnFirstDraw(status, false, StartVertexLocation, VertexCount, 1);
     if (status == DrawCallStatus::Geometry) {
       return GeometryDraw(VertexCount, 1, StartVertexLocation, 0);
     }
@@ -1390,7 +1390,7 @@ public:
     if (status == DrawCallStatus::Invalid)
       return;
     if (unlikely(!gw2_pass_has_draw_)) // gw2 (sl-on-mac): DXMT_OPAQUE_FULLSCREEN_DONTCARE
-      gw2OnFirstDraw(status, IndexCount, 1);
+      gw2OnFirstDraw(status, true, 0, IndexCount, 1);
     if (status == DrawCallStatus::Geometry) {
       return GeometryDrawIndexed(IndexCount, StartIndexLocation, BaseVertexLocation, 1, 0);
     }
@@ -1440,7 +1440,7 @@ public:
     if (status == DrawCallStatus::Invalid)
       return;
     if (unlikely(!gw2_pass_has_draw_)) // gw2 (sl-on-mac): DXMT_OPAQUE_FULLSCREEN_DONTCARE
-      gw2OnFirstDraw(status, VertexCountPerInstance, InstanceCount);
+      gw2OnFirstDraw(status, false, StartVertexLocation, VertexCountPerInstance, InstanceCount);
     if (status == DrawCallStatus::Geometry) {
       return GeometryDraw(VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation);
     }
@@ -1485,7 +1485,7 @@ public:
     if (status == DrawCallStatus::Invalid)
       return;
     if (unlikely(!gw2_pass_has_draw_)) // gw2 (sl-on-mac): DXMT_OPAQUE_FULLSCREEN_DONTCARE
-      gw2OnFirstDraw(status, IndexCountPerInstance, InstanceCount);
+      gw2OnFirstDraw(status, true, 0, IndexCountPerInstance, InstanceCount);
     if (status == DrawCallStatus::Geometry) {
       return GeometryDrawIndexed(
           IndexCountPerInstance, StartIndexLocation, BaseVertexLocation, InstanceCount, StartInstanceLocation
@@ -1689,7 +1689,7 @@ public:
     if (status == DrawCallStatus::Invalid)
       return;
     if (unlikely(!gw2_pass_has_draw_)) // gw2 (sl-on-mac): DXMT_OPAQUE_FULLSCREEN_DONTCARE
-      gw2OnFirstDraw(status, 0, 0);
+      gw2OnFirstDraw(status, true, 0, 0, 0);
     if (status == DrawCallStatus::Geometry) {
       return GeometryDrawIndexedIndirect(pBufferForArgs, AlignedByteOffsetForArgs);
     }
@@ -1735,7 +1735,7 @@ public:
     if (status == DrawCallStatus::Invalid)
       return;
     if (unlikely(!gw2_pass_has_draw_)) // gw2 (sl-on-mac): DXMT_OPAQUE_FULLSCREEN_DONTCARE
-      gw2OnFirstDraw(status, 0, 0);
+      gw2OnFirstDraw(status, false, 0, 0, 0);
     if (status == DrawCallStatus::Geometry) {
       return GeometryDrawIndirect(pBufferForArgs, AlignedByteOffsetForArgs);
     }
@@ -4507,12 +4507,15 @@ public:
   bool gw2_pass_has_draw_ = false; // gw2 (sl-on-mac): tracks first draw of active render pass
 
   void
-  gw2OnFirstDraw(DrawCallStatus status, uint32_t vertex_count, uint32_t instance_count) {
+  gw2OnFirstDraw(
+      DrawCallStatus status, bool is_indexed, uint32_t start_vertex, uint32_t vertex_count, uint32_t instance_count
+  ) {
     gw2_pass_has_draw_ = true;
+    bool pass_dump_pending = gw2_pass_dump_armed_ && gw2::passDumpPending();
     gw2::onFirstRenderPassDraw(
         state_, default_blend_state, default_depth_stencil_state, default_rasterizer_state,
-        status == DrawCallStatus::Ordinary, vertex_count, instance_count, gw2_opaque_fs_dontcare_, gw2_pass_dump_armed_,
-        [&](auto &&fn) { EmitST(std::forward<decltype(fn)>(fn)); }
+        status == DrawCallStatus::Ordinary, is_indexed, start_vertex, vertex_count, instance_count,
+        gw2_opaque_fs_dontcare_, pass_dump_pending, [&](auto &&fn) { EmitST(std::forward<decltype(fn)>(fn)); }
     );
   }
 

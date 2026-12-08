@@ -96,8 +96,8 @@ struct MTL_POST_TESSELLATOR_REFLECTION {
 
 struct MTL_PIXEL_SHADER_REFLECTION {
   uint32_t ValidRenderTargets;
-  uint32_t HasCoverageOutput;
   uint32_t HasDiscard; // gw2 (sl-on-mac)
+  uint32_t HasCoverageOutput;
 };
 
 struct MTL_SHADER_REFLECTION {

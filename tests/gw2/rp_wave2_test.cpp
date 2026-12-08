@@ -1,7 +1,7 @@
 // gw2-test: pure
 // gw2-build: clang++ -std=c++20 -Wall -Wextra -DGW2_TEST_REAL_ENV -Itests/gw2/shim -Isrc/dxmt -Isrc/util tests/gw2/rp_wave2_test.cpp src/dxmt/dxmt_gw2_rp_opt.cpp src/dxmt/dxmt_gw2_switches.cpp src/dxmt/dxmt_gw2_cmds.cpp src/dxmt/dxmt_deptrack.cpp -o $OUT
 // gw2-run: "$OUT" on
-// gw2-run: DXMT_FOLD_CLEAR_RESOLVE=0 DXMT_DEDUP_RESOLVE=0 DXMT_OPAQUE_FULLSCREEN_DONTCARE=0 "$OUT" off
+// gw2-run: DXMT_PASS_DUMP=1 DXMT_FOLD_CLEAR_RESOLVE=0 DXMT_DEDUP_RESOLVE=0 DXMT_OPAQUE_FULLSCREEN_DONTCARE=0 "$OUT" off
 //
 // Pure C++20 unit tests for Wave 2 TBDR render-pass optimizations (src/dxmt/dxmt_gw2_rp_opt.hpp):
 // - DXMT_FOLD_CLEAR_RESOLVE: Clear(msaa) -> Resolve(msaa -> dst) conversion to Clear(dst),
@@ -296,6 +296,102 @@ testFoldClearResolve(bool switch_on) {
       CHECK(color_load_bytes == 2 * msaa_bytes);
     }
   }
+
+  // Pure Clear(src) -> Render(src) fold target scan tests (findClearFoldRenderTarget)
+  {
+    ClearFoldScanInput in{};
+    in.clear_id = 300;
+    in.resolve_id = 301;
+    in.clear_array_length = 0;
+    in.max_id_distance = kLane;
+    in.blocked_before_resolve = false;
+    in.resolve_sole_reader = true;
+
+    ClearFoldScanNode match_render{};
+    match_render.kind = ClearFoldNodeKind::Render;
+    match_render.id = 305;
+    match_render.rt_array_length = 0;
+    match_render.matched_slot = 0;
+    match_render.other_slot_uses_src = false;
+    match_render.matched_bind_prev_writer_id = 300;
+    match_render.matched_bind_prev_reader_id = 301;
+
+    // Positive: skips Null and independent Other encoder to reach matching Render
+    {
+      std::vector<ClearFoldScanNode> nodes = {
+          {ClearFoldNodeKind::Null},
+          {ClearFoldNodeKind::Other, 302, /*depends_on_clear=*/false},
+          match_render,
+      };
+      CHECK(findClearFoldRenderTarget(in, nodes.data(), nodes.size()) == 2);
+    }
+    // Positive: exact kLane - 1 distance allowed
+    {
+      auto r = match_render;
+      r.id = in.clear_id + kLane - 1;
+      CHECK(findClearFoldRenderTarget(in, &r, 1) == 0);
+    }
+    // Negative: distance >= kLane rejected
+    {
+      auto r = match_render;
+      r.id = in.clear_id + kLane;
+      CHECK(findClearFoldRenderTarget(in, &r, 1) == -1);
+    }
+    // Negative: bind_prev_writer_id mismatch (intervening write to src)
+    {
+      auto r = match_render;
+      r.matched_bind_prev_writer_id = 302;
+      CHECK(findClearFoldRenderTarget(in, &r, 1) == -1);
+    }
+    // Negative: bind_prev_reader_id mismatch (intervening reader of src after resolve)
+    {
+      auto r = match_render;
+      r.matched_bind_prev_reader_id = 302;
+      CHECK(findClearFoldRenderTarget(in, &r, 1) == -1);
+    }
+    // Negative: other_slot_uses_src
+    {
+      auto r = match_render;
+      r.other_slot_uses_src = true;
+      CHECK(findClearFoldRenderTarget(in, &r, 1) == -1);
+    }
+    // Negative: vertex stage waits on clear
+    {
+      auto r = match_render;
+      r.vertex_waits_on_clear = true;
+      CHECK(findClearFoldRenderTarget(in, &r, 1) == -1);
+    }
+    // Negative: array length mismatch
+    {
+      auto r = match_render;
+      r.rt_array_length = 2;
+      CHECK(findClearFoldRenderTarget(in, &r, 1) == -1);
+    }
+    // Negative: blocked_before_resolve or !resolve_sole_reader
+    {
+      auto blocked = in;
+      blocked.blocked_before_resolve = true;
+      CHECK(findClearFoldRenderTarget(blocked, &match_render, 1) == -1);
+      auto multi_read = in;
+      multi_read.resolve_sole_reader = false;
+      CHECK(findClearFoldRenderTarget(multi_read, &match_render, 1) == -1);
+    }
+    // Negative: Sync or clear-dependent encoder blocks scan before Render
+    {
+      std::vector<ClearFoldScanNode> nodes = {
+          {ClearFoldNodeKind::Sync},
+          match_render,
+      };
+      CHECK(findClearFoldRenderTarget(in, nodes.data(), nodes.size()) == -1);
+    }
+    {
+      std::vector<ClearFoldScanNode> nodes = {
+          {ClearFoldNodeKind::Other, 302, /*depends_on_clear=*/true},
+          match_render,
+      };
+      CHECK(findClearFoldRenderTarget(in, nodes.data(), nodes.size()) == -1);
+    }
+  }
 }
 
 // ============================================================================
@@ -427,6 +523,127 @@ testDedupResolve(bool switch_on) {
     CHECK(reached(reach3, 281));
     CHECK(reached(reach3, 283));
   }
+
+  // Pure chunk-order planner tests (planDedupResolves)
+  {
+    auto make_render_resolve = [&](const void *s, uint64_t sk, const void *d, uint64_t dk, uint64_t se, uint64_t de) {
+      DedupScanEncoder e{};
+      e.kind = DedupEncKind::Render;
+      e.written_allocs[0] = s;
+      e.written_allocs[1] = d;
+      e.written_count = 2;
+      e.render_resolves[0] = {s, sk, d, dk, se, de};
+      e.render_resolve_count = 1;
+      return e;
+    };
+    auto make_resolve = [&](const void *s, uint64_t sk, const void *d, uint64_t dk, uint64_t se, uint64_t db,
+                            uint64_t da) {
+      DedupScanEncoder e{};
+      e.kind = DedupEncKind::Resolve;
+      e.src_alloc = s;
+      e.src_key = sk;
+      e.dst_alloc = d;
+      e.dst_key = dk;
+      e.src_write_epoch = se;
+      e.dst_write_epoch_before = db;
+      e.dst_write_epoch_after = da;
+      return e;
+    };
+
+    // Case 1: Render+Resolve -> Resolve(dup1) -> Resolve(dup2): both eliminated, both merge into Render[0]
+    {
+      std::vector<DedupScanEncoder> scan = {
+          make_render_resolve(&srcA, kSrcKey, &dstA, kDstKey, 5, 10),
+          make_resolve(&srcA, kSrcKey, &dstA, kDstKey, 5, 10, 11),
+          make_resolve(&srcA, kSrcKey, &dstA, kDstKey, 5, 11, 12),
+      };
+      auto acts = planDedupResolves(scan.data(), scan.size());
+      CHECK(acts.size() == 2);
+      CHECK(acts[0].resolve_idx == 1 && acts[0].host_idx == 0 && acts[0].host_is_prev);
+      CHECK(acts[1].resolve_idx == 2 && acts[1].host_idx == 0 && acts[1].host_is_prev);
+    }
+
+    // Case 2: Render+Resolve -> Barrier(Present) -> Resolve(dup) -> Render(next): selects next host (host_is_prev=false)
+    {
+      DedupScanEncoder barrier{};
+      barrier.kind = DedupEncKind::Barrier;
+      DedupScanEncoder next_render{};
+      next_render.kind = DedupEncKind::Render;
+      std::vector<DedupScanEncoder> scan = {
+          make_render_resolve(&srcA, kSrcKey, &dstA, kDstKey, 5, 10),
+          barrier,
+          make_resolve(&srcA, kSrcKey, &dstA, kDstKey, 5, 10, 11),
+          next_render,
+      };
+      auto acts = planDedupResolves(scan.data(), scan.size());
+      CHECK(acts.size() == 1);
+      CHECK(acts[0].resolve_idx == 2 && acts[0].host_idx == 3 && !acts[0].host_is_prev);
+    }
+
+    // Case 3: Render+Resolve -> Barrier -> Resolve(dup) -> Barrier: no safe adjacent host, conservatively preserved
+    {
+      DedupScanEncoder barrier{};
+      barrier.kind = DedupEncKind::Barrier;
+      std::vector<DedupScanEncoder> scan = {
+          make_render_resolve(&srcA, kSrcKey, &dstA, kDstKey, 5, 10),
+          barrier,
+          make_resolve(&srcA, kSrcKey, &dstA, kDstKey, 5, 10, 11),
+          barrier,
+      };
+      auto acts = planDedupResolves(scan.data(), scan.size());
+      CHECK(acts.empty());
+    }
+
+    // Case 4: WaitForEvent resets tracker -> Resolve after WaitForEvent preserved
+    {
+      DedupScanEncoder wait_ev{};
+      wait_ev.kind = DedupEncKind::WaitForEvent;
+      std::vector<DedupScanEncoder> scan = {
+          make_render_resolve(&srcA, kSrcKey, &dstA, kDstKey, 5, 10),
+          wait_ev,
+          make_resolve(&srcA, kSrcKey, &dstA, kDstKey, 5, 10, 11),
+      };
+      auto acts = planDedupResolves(scan.data(), scan.size());
+      CHECK(acts.empty());
+    }
+
+    // Case 5: Clear(dstA) or SafeHost (Compute/Blit) bumping epoch invalidates dup
+    {
+      DedupScanEncoder clear_dst{};
+      clear_dst.kind = DedupEncKind::Clear;
+      clear_dst.clear_alloc = &dstA;
+      std::vector<DedupScanEncoder> scan = {
+          make_render_resolve(&srcA, kSrcKey, &dstA, kDstKey, 5, 10),
+          clear_dst,
+          make_resolve(&srcA, kSrcKey, &dstA, kDstKey, 5, 10, 11),
+      };
+      CHECK(planDedupResolves(scan.data(), scan.size()).empty());
+    }
+    {
+      DedupScanEncoder compute{};
+      compute.kind = DedupEncKind::SafeHost;
+      // Compute wrote srcA -> epoch bumped 5 -> 6
+      std::vector<DedupScanEncoder> scan = {
+          make_render_resolve(&srcA, kSrcKey, &dstA, kDstKey, 5, 10),
+          compute,
+          make_resolve(&srcA, kSrcKey, &dstA, kDstKey, 6, 10, 11),
+      };
+      CHECK(planDedupResolves(scan.data(), scan.size()).empty());
+    }
+    // SafeHost (Compute) reading dstA (no write -> epochs unchanged) -> dup merges into Compute[1]
+    {
+      DedupScanEncoder compute{};
+      compute.kind = DedupEncKind::SafeHost;
+      std::vector<DedupScanEncoder> scan = {
+          make_render_resolve(&srcA, kSrcKey, &dstA, kDstKey, 5, 10),
+          compute,
+          make_resolve(&srcA, kSrcKey, &dstA, kDstKey, 5, 10, 11),
+      };
+      auto acts = planDedupResolves(scan.data(), scan.size());
+      CHECK(acts.size() == 1);
+      CHECK(acts[0].resolve_idx == 2 && acts[0].host_idx == 1 && acts[0].host_is_prev);
+    }
+  }
 }
 
 // ============================================================================
@@ -439,9 +656,18 @@ makeValidFullscreenInput() {
   in.ordinary_pipeline = true;
   in.has_input_layout = false;
   in.has_predicate = false;
+  in.is_indexed = false;
+  in.start_vertex = 0;
   in.topology = 4; // D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST
   in.vertex_count = 3;
   in.instance_count = 1;
+
+  in.has_vertex_shader = true;
+  in.vs_cbuf_mask = 0;
+  in.vs_sampler_mask = 0;
+  in.vs_srv_lo = 0;
+  in.vs_srv_hi = 0;
+  in.vs_uav_mask = 0;
 
   in.has_pixel_shader = true;
   in.ps_has_discard = false;
@@ -504,7 +730,7 @@ testOpaqueFullscreenDontCare(bool switch_on) {
   // 3-vert triangle list
   CHECK(evaluateOpaqueFullscreenDontCare(base, diag) == 0x1u);
   CHECK(diag.seen && diag.vertex_count == 3 && diag.no_input_layout && diag.cull_mode == 1);
-  CHECK(!diag.blend_blocks && !diag.discard_or_cov && !diag.ds_blocks && diag.vp_covers);
+  CHECK(!diag.blend_blocks && !diag.discard_or_cov && !diag.ds_blocks && diag.vp_covers && diag.vs_const);
 
   // 4-vert triangle strip
   {
@@ -779,6 +1005,55 @@ testOpaqueFullscreenDontCare(bool switch_on) {
     in.rt_array_length = 2;
     CHECK(evaluateOpaqueFullscreenDontCare(in, diag) == 0u);
   }
+  // 19. Indexed draw, non-zero StartVertexLocation, missing VS, and non-empty VS resource masks
+  {
+    auto in = base;
+    in.is_indexed = true;
+    CHECK(evaluateOpaqueFullscreenDontCare(in, diag) == 0u);
+    CHECK(!diag.vs_const);
+  }
+  {
+    auto in = base;
+    in.start_vertex = 3;
+    CHECK(evaluateOpaqueFullscreenDontCare(in, diag) == 0u);
+    CHECK(!diag.vs_const);
+  }
+  {
+    auto in = base;
+    in.has_vertex_shader = false;
+    CHECK(evaluateOpaqueFullscreenDontCare(in, diag) == 0u);
+    CHECK(!diag.vs_const);
+  }
+  {
+    auto in = base;
+    in.vs_cbuf_mask = 0x1;
+    CHECK(evaluateOpaqueFullscreenDontCare(in, diag) == 0u);
+    CHECK(!diag.vs_const);
+  }
+  {
+    auto in = base;
+    in.vs_sampler_mask = 0x1;
+    CHECK(evaluateOpaqueFullscreenDontCare(in, diag) == 0u);
+    CHECK(!diag.vs_const);
+  }
+  {
+    auto in = base;
+    in.vs_srv_lo = 0x1;
+    CHECK(evaluateOpaqueFullscreenDontCare(in, diag) == 0u);
+    CHECK(!diag.vs_const);
+  }
+  {
+    auto in = base;
+    in.vs_srv_hi = 0x1;
+    CHECK(evaluateOpaqueFullscreenDontCare(in, diag) == 0u);
+    CHECK(!diag.vs_const);
+  }
+  {
+    auto in = base;
+    in.vs_uav_mask = 0x1;
+    CHECK(evaluateOpaqueFullscreenDontCare(in, diag) == 0u);
+    CHECK(!diag.vs_const);
+  }
 
   // Simulate encode-side application:
   // - LoadActionClear stays Clear
@@ -867,12 +1142,23 @@ testPassDumpWave2() {
   }
   r.depth = {true, 260, 2, 0};
   r.stencil = {true, 260, 0, 0};
-  r.first_draw = {true, 3, true, 1, false, false, false, true, 0x1};
+  r.first_draw = {true, 3, true, 1, false, false, false, true, true, 0x1};
 
   std::string rline = formatPassDumpRender(r);
   CHECK(rline.size() <= kPassDumpMaxLine);
   CHECK(rline.find("rt0=fmt115:DC/R+r70:id=0x1000>0x2000") != std::string::npos);
-  CHECK(rline.find("d0=vc:3,noil:1,cull:1,blend:0,disc:0,ds:0,vp:1,fsdc:0x1") != std::string::npos);
+  CHECK(rline.find("d0=vc:3,noil:1,cull:1,blend:0,disc:0,ds:0,vp:1,vsconst:1,fsdc:0x1") != std::string::npos);
+
+  // passDumpPending(): false when DXMT_PASS_DUMP unset; true -> false across markPassDumpDone() when armed
+  if (passDumpTargetFrame() != 0) {
+    CHECK(passDumpPending());
+    markPassDumpDone();
+    CHECK(!passDumpPending());
+  } else {
+    CHECK(!passDumpPending());
+    markPassDumpDone();
+    CHECK(!passDumpPending());
+  }
 
   std::string cline = formatPassDumpClear(120, 15, 1920, 1080, 1, 4, 115, 0, 0x1a2b);
   CHECK(cline == "PASSDUMP f=120 #15 Clear dim=1920x1080x1 s=4 aspect=color fmt=115 id=0x1a2b");
