@@ -553,11 +553,18 @@ ArgumentEncodingContext::resolveTexture(
   encoder_info->fence_update = {encoder_info->id};
   encoder_current = encoder_info;
 
-  // gw2 (sl-on-mac): record whether Resolve is the sole reader since the last write to src
+  // gw2 (sl-on-mac): snapshot reader/writer ids and write epochs before Resolve accesses src/dst
   auto *src_alloc = src->current();
+  auto *dst_alloc = dst->current();
   encoder_info->gw2_sole_reader = src_alloc->gw2LastReaderId <= src_alloc->gw2LastWriterId;
+  encoder_info->gw2_src_last_writer_id = src_alloc->gw2LastWriterId;
+  encoder_info->gw2_dst_prev_reader_id = dst_alloc->gw2LastReaderId;
+  encoder_info->gw2_dst_prev_writer_id = dst_alloc->gw2LastWriterId;
+  encoder_info->gw2_src_write_epoch = src_alloc->gw2WriteEpoch;
+  encoder_info->gw2_dst_write_epoch_before = dst_alloc->gw2WriteEpoch;
   encoder_info->src = access(src, src_view, ResourceAccess::Read);
   encoder_info->dst = access(dst, dst_view, ResourceAccess::Write);
+  encoder_info->gw2_dst_write_epoch_after = dst_alloc->gw2WriteEpoch; // gw2 (sl-on-mac)
 
   endPass();
 };
@@ -1142,6 +1149,8 @@ ArgumentEncodingContext::flushCommandsImpl(CommandBuffer &cmdbuf, uint64_t seqId
     assert(encoder_index == encoder_count);
   }
 
+  if (fold_clear_resolve_ && encoder_count > 1) // gw2 (sl-on-mac): DXMT_FOLD_CLEAR_RESOLVE
+    gw2FoldClearResolves(encoders, encoder_count);
   // gw2 (#132): DEPS times the relation scan and counts the fences the encoders emit after it
   const bool deps_counting = fence_locality_.counting();
   const auto deps_t0 = deps_counting ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -1162,6 +1171,8 @@ ArgumentEncodingContext::flushCommandsImpl(CommandBuffer &cmdbuf, uint64_t seqId
       }
     }
   }
+  if (dedup_resolve_ && encoder_count > 1) // gw2 (sl-on-mac): DXMT_DEDUP_RESOLVE
+    gw2DedupResolves(encoders, encoder_count);
   if (deps_counting) {
     auto &counters = dependencyCounters();
     counters.relation_ns.fetch_add(
@@ -2093,6 +2104,8 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
                                        ? WMTStoreActionMultisampleResolve
                                        : WMTStoreActionStoreAndMultisampleResolve;
         result.src->resolve_attachment = result.dst;
+        result.src->gw2_resolve_src_write_epoch = resolve->gw2_src_write_epoch; // gw2 (sl-on-mac)
+        result.src->gw2_resolve_dst_write_epoch = resolve->gw2_dst_write_epoch_after;
         render->fence_update.merge(resolve->fence_update);
         render->fence_wait.merge(resolve->fence_wait);
         render->gw2_checkpoint |= resolve->gw2_checkpoint; // gw2 (#132)
@@ -2175,6 +2188,7 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
       r1->gw2_shown_wait |= r0->gw2_shown_wait; // gw2 (#271)
       r1->gw2_ds_used |= r0->gw2_ds_used; // gw2 (#389)
       r1->gw2_merged_count += uint16_t(1 + r0->gw2_merged_count); // gw2 (sl-on-mac)
+      r1->gw2_first_draw = r0->gw2_first_draw; // gw2 (sl-on-mac)
 
       currentFrameStatistics().render_pass_optimized++;
       r0->~RenderEncoderData();

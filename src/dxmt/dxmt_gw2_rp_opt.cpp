@@ -10,7 +10,11 @@ namespace {
 
 sw::Switch<bool> kElideDeadStore{"DXMT_ELIDE_DEAD_STORE", true, sw::legacy::notZero};
 sw::Switch<bool> kDiscardView{"DXMT_DISCARD_VIEW", true, sw::legacy::notZero};
+sw::Switch<bool> kFoldClearResolve{"DXMT_FOLD_CLEAR_RESOLVE", true, sw::legacy::notZero};
+sw::Switch<bool> kDedupResolve{"DXMT_DEDUP_RESOLVE", true, sw::legacy::notZero};
+sw::Switch<bool> kOpaqueFullscreenDontCare{"DXMT_OPAQUE_FULLSCREEN_DONTCARE", true, sw::legacy::notZero};
 sw::Switch<uint32_t> kPassDump{"DXMT_PASS_DUMP", 0, sw::legacy::strtoul32};
+std::atomic<bool> g_pass_dump_done{false};
 
 } // namespace
 
@@ -56,6 +60,69 @@ discardViewActed() {
   Logger::info("Render passes: applied the first DiscardView load/store elision");
 }
 
+bool
+foldClearResolve() {
+  static const bool on = [] {
+    bool v = kFoldClearResolve();
+    Logger::info(
+        v ? "Render passes: Clear+Resolve folding on (DXMT_FOLD_CLEAR_RESOLVE)"
+          : "Render passes: Clear+Resolve folding off (DXMT_FOLD_CLEAR_RESOLVE=0)"
+    );
+    return v;
+  }();
+  return on;
+}
+
+void
+foldClearResolveActed() {
+  static std::atomic<bool> logged{false};
+  if (logged.load(std::memory_order_relaxed) || logged.exchange(true, std::memory_order_relaxed))
+    return;
+  Logger::info("Render passes: converted the first Clear+Resolve pair into a direct Clear of the resolve target");
+}
+
+bool
+dedupResolve() {
+  static const bool on = [] {
+    bool v = kDedupResolve();
+    Logger::info(
+        v ? "Render passes: redundant Resolve elimination on (DXMT_DEDUP_RESOLVE)"
+          : "Render passes: redundant Resolve elimination off (DXMT_DEDUP_RESOLVE=0)"
+    );
+    return v;
+  }();
+  return on;
+}
+
+void
+dedupResolveActed() {
+  static std::atomic<bool> logged{false};
+  if (logged.load(std::memory_order_relaxed) || logged.exchange(true, std::memory_order_relaxed))
+    return;
+  Logger::info("Render passes: eliminated the first redundant Resolve pass");
+}
+
+bool
+opaqueFullscreenDontCare() {
+  static const bool on = [] {
+    bool v = kOpaqueFullscreenDontCare();
+    Logger::info(
+        v ? "Render passes: opaque fullscreen LoadActionDontCare on (DXMT_OPAQUE_FULLSCREEN_DONTCARE)"
+          : "Render passes: opaque fullscreen LoadActionDontCare off (DXMT_OPAQUE_FULLSCREEN_DONTCARE=0)"
+    );
+    return v;
+  }();
+  return on;
+}
+
+void
+opaqueFullscreenDontCareActed() {
+  static std::atomic<bool> logged{false};
+  if (logged.load(std::memory_order_relaxed) || logged.exchange(true, std::memory_order_relaxed))
+    return;
+  Logger::info("Render passes: upgraded the first opaque fullscreen colour load to LoadActionDontCare");
+}
+
 uint32_t
 passDumpTargetFrame() {
   static const uint32_t target = [] {
@@ -65,6 +132,16 @@ passDumpTargetFrame() {
     return v;
   }();
   return target;
+}
+
+bool
+passDumpPending() {
+  return passDumpTargetFrame() != 0 && !g_pass_dump_done.load(std::memory_order_relaxed);
+}
+
+void
+markPassDumpDone() {
+  g_pass_dump_done.store(true, std::memory_order_relaxed);
 }
 
 } // namespace dxmt::gw2

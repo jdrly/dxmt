@@ -120,6 +120,7 @@ public:
   // gw2 (sl-on-mac): encode-thread-only access tracking and pending DiscardView state (dxmt_gw2_rp_opt.hpp)
   uint64_t gw2LastReaderId = 0;
   uint64_t gw2LastWriterId = 0;
+  uint64_t gw2WriteEpoch = 0;
   gw2::PendingDiscard gw2PendingDiscard{};
 
 private:

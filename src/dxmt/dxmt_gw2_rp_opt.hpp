@@ -6,9 +6,16 @@
 // - DXMT_DISCARD_VIEW: implement full-view DiscardView/DiscardView1 for RTVs and DSVs, turning
 //   discarded writes into StoreActionDontCare (or MultisampleResolve) and discarded next-pass
 //   loads into LoadActionDontCare until any intervening access invalidates the pending discard.
+// - DXMT_FOLD_CLEAR_RESOLVE: convert a standalone Resolve of a freshly cleared MSAA target into a
+//   direct Clear of the resolve destination, letting the source Clear fold into a later Render pass.
+// - DXMT_DEDUP_RESOLVE: eliminate redundant standalone Resolve passes whose (src, dst) pair is
+//   already up to date with no intervening write to either allocation, preserving all fences.
+// - DXMT_OPAQUE_FULLSCREEN_DONTCARE: upgrade LoadActionLoad to LoadActionDontCare on colour slots
+//   overwritten by a Render pass's first procedural opaque fullscreen draw.
 // - DXMT_PASS_DUMP: one-shot per-frame encoder dump in bounded <=900-byte log lines.
 //
-// Pure C++20 (no Windows or Metal headers): tests/gw2/rp_opt_test.cpp builds it natively.
+// Pure C++20 (no Windows or Metal headers): tests/gw2/rp_opt_test.cpp and rp_wave2_test.cpp
+// build it natively.
 
 #include "dxmt_gw2_cmds.hpp"
 
@@ -18,6 +25,8 @@
 #include <format>
 #include <string>
 #include <string_view>
+#include <type_traits>
+#include <vector>
 
 namespace dxmt::gw2 {
 
@@ -33,7 +42,15 @@ bool elideDeadStore();
 void deadStoreElided();
 bool discardViewEnabled();
 void discardViewActed();
+bool foldClearResolve();
+void foldClearResolveActed();
+bool dedupResolve();
+void dedupResolveActed();
+bool opaqueFullscreenDontCare();
+void opaqueFullscreenDontCareActed();
 uint32_t passDumpTargetFrame();
+bool passDumpPending();
+void markPassDumpDone();
 
 // Maps raw DXMT_PASS_DUMP value: 0 = disabled, 1 = frame 120, N >= 2 = frame N.
 constexpr uint32_t
@@ -233,6 +250,589 @@ tryElideDiscardOnResolve(
   return true;
 }
 
+// --- Wave 2: Clear+Resolve folding (DXMT_FOLD_CLEAR_RESOLVE)
+
+struct ClearResolveCandidate {
+  const void *clear_alloc = nullptr;
+  uint32_t clear_dsv = 0;
+  uint32_t clear_mip_start = 0;
+  uint32_t clear_mip_end = 0;
+  uint32_t clear_array_start = 0;
+  uint32_t clear_array_end = 0;
+  uint32_t clear_width = 0;
+  uint32_t clear_height = 0;
+  uint32_t clear_format = 0;
+  uint64_t clear_id = 0;
+
+  const void *src_alloc = nullptr;
+  uint32_t src_mip_start = 0;
+  uint32_t src_mip_end = 0;
+  uint32_t src_array_start = 0;
+  uint32_t src_array_end = 0;
+  uint32_t src_width = 0;
+  uint32_t src_height = 0;
+  uint32_t src_format = 0;
+  uint32_t src_samples = 1;
+  uint64_t src_last_writer_id = 0;
+
+  const void *dst_alloc = nullptr;
+  uint32_t dst_width = 0;
+  uint32_t dst_height = 0;
+  uint32_t dst_format = 0;
+  bool dst_render_target_usage = false;
+};
+
+// Returns true iff a standalone Resolve(src -> dst) after a full-target colour Clear(src)
+// with no intervening write to src can be converted into a direct Clear(dst) with the same colour.
+constexpr bool
+canConvertClearResolve(const ClearResolveCandidate &c) {
+  if (c.clear_dsv != 0)
+    return false;
+  if (!c.clear_alloc || !c.src_alloc || !c.dst_alloc)
+    return false;
+  if (c.clear_alloc != c.src_alloc || c.dst_alloc == c.src_alloc)
+    return false;
+  if (c.src_samples <= 1)
+    return false;
+  if (c.src_last_writer_id != c.clear_id)
+    return false;
+  if (c.clear_mip_start > c.src_mip_start || c.clear_mip_end < c.src_mip_end)
+    return false;
+  if (c.clear_array_start > c.src_array_start || c.clear_array_end < c.src_array_end)
+    return false;
+  if (c.src_width == 0 || c.src_height == 0 || c.src_width != c.dst_width || c.src_height != c.dst_height)
+    return false;
+  if (c.clear_width < c.src_width || c.clear_height < c.src_height)
+    return false;
+  if (c.clear_format == 0 || c.clear_format != c.src_format || c.src_format != c.dst_format)
+    return false;
+  return c.dst_render_target_usage;
+}
+
+// Detach a converted Clear(dst) from Clear(src) while preserving all transitive waits that
+// Clear(src) carried (so later encoders depending on Clear(dst)'s id still wait on everything
+// before Clear(src)).
+template <typename FenceSet>
+inline void
+detachClearFromConvertedResolveFences(
+    FenceSet &dst_clear_wait, const FenceSet &dst_clear_update, const FenceSet &src_clear_wait,
+    const FenceSet &src_clear_update
+) {
+  dst_clear_wait.subtract(src_clear_update);
+  dst_clear_wait.merge(src_clear_wait);
+  dst_clear_wait.subtract(dst_clear_update);
+}
+
+// Fold Clear(src)'s fences into a subsequent Render(src) pass without leaving self-waits.
+template <typename FenceSet>
+inline void
+foldClearFencesIntoRender(
+    FenceSet &render_wait, FenceSet &render_update, const FenceSet &render_update_vertex, const FenceSet &clear_wait,
+    const FenceSet &clear_update
+) {
+  render_update.merge(clear_update);
+  render_wait.merge(clear_wait);
+  render_wait.subtract(render_update);
+  render_wait.subtract(render_update_vertex);
+}
+
+// Lightweight per-encoder view for pure Clear(src) -> Render(src) fold target scanning
+// after Resolve(src -> dst) has been converted to Clear(dst).
+enum class ClearFoldNodeKind : uint8_t { Null, Sync, Render, Other };
+
+struct ClearFoldScanNode {
+  ClearFoldNodeKind kind = ClearFoldNodeKind::Other;
+  uint64_t id = 0;
+  bool depends_on_clear = false;
+  bool vertex_waits_on_clear = false;
+  uint32_t rt_array_length = 0;
+  int matched_slot = -1; // colour slot matching clear->attachment, or -1
+  bool other_slot_uses_src = false;
+  uint64_t matched_bind_prev_writer_id = 0;
+  uint64_t matched_bind_prev_reader_id = 0;
+};
+
+struct ClearFoldScanInput {
+  uint64_t clear_id = 0;
+  uint64_t resolve_id = 0;
+  uint32_t clear_array_length = 0;
+  uint64_t max_id_distance = 64; // matches kLane
+  bool blocked_before_resolve = false;
+  bool resolve_sole_reader = false;
+};
+
+// Scans `nodes` (encoders strictly after the converted Resolve) and returns the index of the
+// Render pass that can fold Clear(src), or -1 if Clear(src) must remain in place.
+inline int
+findClearFoldRenderTarget(const ClearFoldScanInput &in, const ClearFoldScanNode *nodes, size_t count) {
+  if (in.blocked_before_resolve || !in.resolve_sole_reader || !nodes || count == 0)
+    return -1;
+  for (size_t k = 0; k < count; k++) {
+    const auto &node = nodes[k];
+    if (node.kind == ClearFoldNodeKind::Null)
+      continue;
+    if (node.kind == ClearFoldNodeKind::Sync)
+      return -1;
+    if (node.kind == ClearFoldNodeKind::Render) {
+      if (node.rt_array_length == in.clear_array_length && node.id > in.clear_id &&
+          (node.id - in.clear_id) < in.max_id_distance && !node.vertex_waits_on_clear && node.matched_slot >= 0 &&
+          !node.other_slot_uses_src && node.matched_bind_prev_writer_id == in.clear_id &&
+          node.matched_bind_prev_reader_id == in.resolve_id) {
+        return int(k);
+      }
+    }
+    if (node.depends_on_clear)
+      return -1;
+  }
+  return -1;
+}
+
+// --- Wave 2: Redundant standalone Resolve elimination (DXMT_DEDUP_RESOLVE)
+
+struct ResolveDedupEntry {
+  const void *src_alloc = nullptr;
+  uint64_t src_key = 0;
+  const void *dst_alloc = nullptr;
+  uint64_t dst_key = 0;
+  uint64_t src_write_epoch = 0;
+  uint64_t dst_write_epoch = 0;
+};
+
+class ResolveDedupTracker {
+public:
+  void
+  clear() {
+    entries_.clear();
+  }
+
+  void
+  invalidate(const void *alloc) {
+    if (!alloc)
+      return;
+    std::erase_if(entries_, [alloc](const ResolveDedupEntry &e) {
+      return e.src_alloc == alloc || e.dst_alloc == alloc;
+    });
+  }
+
+  void
+  record(
+      const void *src_alloc, uint64_t src_key, const void *dst_alloc, uint64_t dst_key, uint64_t src_write_epoch,
+      uint64_t dst_write_epoch
+  ) {
+    if (!src_alloc || !dst_alloc || src_alloc == dst_alloc)
+      return;
+    invalidate(dst_alloc);
+    entries_.push_back({src_alloc, src_key, dst_alloc, dst_key, src_write_epoch, dst_write_epoch});
+  }
+
+  bool
+  isClean(
+      const void *src_alloc, uint64_t src_key, const void *dst_alloc, uint64_t dst_key, uint64_t src_write_epoch,
+      uint64_t dst_write_epoch_before
+  ) const {
+    if (!src_alloc || !dst_alloc || src_alloc == dst_alloc)
+      return false;
+    for (const auto &e : entries_) {
+      if (e.src_alloc == src_alloc && e.src_key == src_key && e.dst_alloc == dst_alloc && e.dst_key == dst_key &&
+          e.src_write_epoch == src_write_epoch && e.dst_write_epoch == dst_write_epoch_before)
+        return true;
+    }
+    return false;
+  }
+
+  // Advance dst_write_epoch after eliminating a redundant Resolve whose recording bumped
+  // dst's write epoch, so a third identical Resolve in the same chunk also matches.
+  void
+  advanceDstEpoch(
+      const void *src_alloc, uint64_t src_key, const void *dst_alloc, uint64_t dst_key, uint64_t new_dst_write_epoch
+  ) {
+    for (auto &e : entries_) {
+      if (e.src_alloc == src_alloc && e.src_key == src_key && e.dst_alloc == dst_alloc && e.dst_key == dst_key)
+        e.dst_write_epoch = new_dst_write_epoch;
+    }
+  }
+
+  size_t
+  size() const {
+    return entries_.size();
+  }
+
+private:
+  std::vector<ResolveDedupEntry> entries_;
+};
+
+// Transfer an eliminated duplicate Resolve's waits and updates to the immediately preceding
+// surviving fenced encoder. Every fence in dup_wait is updated at or before that encoder, so
+// merging preserves all transitive ordering without cycles or self-waits.
+template <typename FenceSet>
+inline void
+mergeEliminatedResolveIntoPrevious(
+    FenceSet &prev_wait, FenceSet &prev_update, std::type_identity_t<const FenceSet *> prev_update_vertex,
+    const FenceSet &dup_wait, const FenceSet &dup_update
+) {
+  prev_update.merge(dup_update);
+  prev_wait.merge(dup_wait);
+  prev_wait.subtract(prev_update);
+  if (prev_update_vertex)
+    prev_wait.subtract(*prev_update_vertex);
+}
+
+// Transfer an eliminated duplicate Resolve's waits and updates to the immediately following
+// surviving fenced encoder (used only when no preceding fenced encoder is adjacent).
+template <typename FenceSet>
+inline void
+mergeEliminatedResolveIntoNext(
+    FenceSet &next_wait, FenceSet &next_update, std::type_identity_t<FenceSet *> next_wait_vertex,
+    std::type_identity_t<const FenceSet *> next_update_vertex, const FenceSet &dup_wait, const FenceSet &dup_update
+) {
+  if (next_wait_vertex && next_wait_vertex->intersectedWith(dup_update)) {
+    next_wait_vertex->merge(dup_wait);
+    next_wait_vertex->subtract(dup_update);
+    if (next_update_vertex)
+      next_wait_vertex->subtract(*next_update_vertex);
+  }
+  next_update.merge(dup_update);
+  next_wait.merge(dup_wait);
+  next_wait.subtract(next_update);
+  if (next_update_vertex)
+    next_wait.subtract(*next_update_vertex);
+}
+
+// Lightweight per-encoder view for pure chunk-order redundant Resolve planning.
+enum class DedupEncKind : uint8_t { Null, Render, Clear, Resolve, WaitForEvent, SafeHost, Barrier };
+
+constexpr bool
+isDedupSafeHostKind(DedupEncKind k) {
+  return k == DedupEncKind::Render || k == DedupEncKind::Clear || k == DedupEncKind::Resolve ||
+         k == DedupEncKind::SafeHost;
+}
+
+struct DedupScanRenderResolve {
+  const void *src_alloc = nullptr;
+  uint64_t src_key = 0;
+  const void *dst_alloc = nullptr;
+  uint64_t dst_key = 0;
+  uint64_t src_write_epoch = 0;
+  uint64_t dst_write_epoch = 0;
+};
+
+struct DedupScanEncoder {
+  DedupEncKind kind = DedupEncKind::Barrier;
+  // Render writes (up to 8 colour + 8 resolve + depth + stencil = 18) and resolved slots.
+  std::array<const void *, 18> written_allocs{};
+  uint8_t written_count = 0;
+  std::array<DedupScanRenderResolve, 8> render_resolves{};
+  uint8_t render_resolve_count = 0;
+  // Clear target.
+  const void *clear_alloc = nullptr;
+  // Standalone Resolve operands and write epochs.
+  const void *src_alloc = nullptr;
+  uint64_t src_key = 0;
+  const void *dst_alloc = nullptr;
+  uint64_t dst_key = 0;
+  uint64_t src_write_epoch = 0;
+  uint64_t dst_write_epoch_before = 0;
+  uint64_t dst_write_epoch_after = 0;
+};
+
+struct DedupResolveAction {
+  uint32_t resolve_idx = 0;
+  uint32_t host_idx = 0;
+  bool host_is_prev = true;
+};
+
+// Scans a chunk's encoders in order and returns the list of redundant standalone Resolve passes
+// to eliminate along with the adjacent surviving fenced host encoder that inherits their fences.
+inline std::vector<DedupResolveAction>
+planDedupResolves(const DedupScanEncoder *encs, size_t count) {
+  std::vector<DedupResolveAction> actions;
+  if (!encs || count < 2)
+    return actions;
+  ResolveDedupTracker tracker;
+  std::vector<bool> eliminated(count, false);
+
+  for (size_t k = 0; k < count; k++) {
+    const auto &enc = encs[k];
+    switch (enc.kind) {
+    case DedupEncKind::Null:
+      break;
+    case DedupEncKind::WaitForEvent:
+      tracker.clear();
+      break;
+    case DedupEncKind::Render: {
+      for (uint8_t i = 0; i < enc.written_count; i++)
+        tracker.invalidate(enc.written_allocs[i]);
+      for (uint8_t i = 0; i < enc.render_resolve_count; i++) {
+        const auto &r = enc.render_resolves[i];
+        if (r.src_alloc && r.dst_alloc && r.dst_write_epoch != 0)
+          tracker.record(r.src_alloc, r.src_key, r.dst_alloc, r.dst_key, r.src_write_epoch, r.dst_write_epoch);
+      }
+      break;
+    }
+    case DedupEncKind::Clear:
+      tracker.invalidate(enc.clear_alloc);
+      break;
+    case DedupEncKind::Resolve: {
+      if (!enc.src_alloc || !enc.dst_alloc)
+        break;
+      if (tracker.isClean(
+              enc.src_alloc, enc.src_key, enc.dst_alloc, enc.dst_key, enc.src_write_epoch, enc.dst_write_epoch_before
+          )) {
+        int prev_host = -1;
+        for (size_t m = k; m-- > 0;) {
+          if (encs[m].kind == DedupEncKind::Null || eliminated[m])
+            continue;
+          if (isDedupSafeHostKind(encs[m].kind))
+            prev_host = int(m);
+          break;
+        }
+        int next_host = -1;
+        if (prev_host < 0) {
+          for (size_t n = k + 1; n < count; n++) {
+            if (encs[n].kind == DedupEncKind::Null || eliminated[n])
+              continue;
+            if (isDedupSafeHostKind(encs[n].kind))
+              next_host = int(n);
+            break;
+          }
+        }
+        if (prev_host >= 0) {
+          actions.push_back({uint32_t(k), uint32_t(prev_host), true});
+          eliminated[k] = true;
+          tracker.advanceDstEpoch(enc.src_alloc, enc.src_key, enc.dst_alloc, enc.dst_key, enc.dst_write_epoch_after);
+          break;
+        }
+        if (next_host >= 0) {
+          actions.push_back({uint32_t(k), uint32_t(next_host), false});
+          eliminated[k] = true;
+          tracker.advanceDstEpoch(enc.src_alloc, enc.src_key, enc.dst_alloc, enc.dst_key, enc.dst_write_epoch_after);
+          break;
+        }
+      }
+      tracker.record(
+          enc.src_alloc, enc.src_key, enc.dst_alloc, enc.dst_key, enc.src_write_epoch, enc.dst_write_epoch_after
+      );
+      break;
+    }
+    case DedupEncKind::SafeHost:
+    case DedupEncKind::Barrier:
+      break;
+    }
+  }
+  return actions;
+}
+
+// --- Wave 2: Opaque procedural fullscreen LoadActionDontCare (DXMT_OPAQUE_FULLSCREEN_DONTCARE)
+
+// Required D3D11_COLOR_WRITE_ENABLE bitmask (R=1, G=2, B=4, A=8) to overwrite every channel of
+// a WMTPixelFormat. Returns 0xFF for invalid/unknown-invalid format 0.
+constexpr uint8_t
+colorFormatRequiredWriteMask(uint32_t wmt_pixel_format) {
+  constexpr uint32_t kCustomSwizzleMask = 0xFFFu << 12;
+  uint32_t base = wmt_pixel_format & ~kCustomSwizzleMask;
+  switch (base) {
+  case 0: // WMTPixelFormatInvalid
+    return 0xFFu;
+  case 1: // WMTPixelFormatA8Unorm
+    return 0x8u;
+  case 10: // R8Unorm
+  case 11: // R8Unorm_sRGB
+  case 12: // R8Snorm
+  case 13: // R8Uint
+  case 14: // R8Sint
+  case 20: // R16Unorm
+  case 22: // R16Snorm
+  case 23: // R16Uint
+  case 24: // R16Sint
+  case 25: // R16Float
+  case 53: // R32Uint
+  case 54: // R32Sint
+  case 55: // R32Float
+    return 0x1u;
+  case 30:  // RG8Unorm
+  case 31:  // RG8Unorm_sRGB
+  case 32:  // RG8Snorm
+  case 33:  // RG8Uint
+  case 34:  // RG8Sint
+  case 60:  // RG16Unorm
+  case 62:  // RG16Snorm
+  case 63:  // RG16Uint
+  case 64:  // RG16Sint
+  case 65:  // RG16Float
+  case 103: // RG32Uint
+  case 104: // RG32Sint
+  case 105: // RG32Float
+    return 0x3u;
+  case 40:  // B5G6R5Unorm
+  case 92:  // RG11B10Float
+  case 93:  // RGB9E5Float
+  case 554: // BGR10_XR
+  case 555: // BGR10_XR_sRGB
+    return 0x7u;
+  default:
+    return 0xFu;
+  }
+}
+
+// First-draw diagnostic summary stored on RenderEncoderData for PASSDUMP.
+struct FirstDrawDiag {
+  bool seen = false;
+  uint32_t vertex_count = 0;
+  bool no_input_layout = false;
+  uint8_t cull_mode = 0; // D3D11_CULL_MODE: 1=NONE, 2=FRONT, 3=BACK
+  bool blend_blocks = false;
+  bool discard_or_cov = false;
+  bool ds_blocks = false;
+  bool vp_covers = false;
+  bool vs_const = false; // non-indexed, start_vertex==0, resource-free VS (SV_VertexID only)
+  uint8_t fsdc_mask = 0; // colour slots actually upgraded from Load -> DontCare
+};
+
+struct OpaqueFullscreenSlotInput {
+  bool active = false;
+  uint32_t pixel_format = 0;
+  bool blend_enable = false;
+  bool logic_op_enable = false;
+  uint8_t write_mask = 0;
+};
+
+struct OpaqueFullscreenDrawInput {
+  bool ordinary_pipeline = false;
+  bool has_input_layout = false;
+  bool has_predicate = false;
+  bool is_indexed = false;
+  uint32_t start_vertex = 0;
+  uint32_t topology = 0; // D3D11_PRIMITIVE_TOPOLOGY (4=TRIANGLELIST, 5=TRIANGLESTRIP)
+  uint32_t vertex_count = 0;
+  uint32_t instance_count = 0;
+
+  bool has_vertex_shader = false;
+  uint16_t vs_cbuf_mask = 0;
+  uint16_t vs_sampler_mask = 0;
+  uint64_t vs_srv_lo = 0;
+  uint64_t vs_srv_hi = 0;
+  uint64_t vs_uav_mask = 0;
+
+  bool has_pixel_shader = false;
+  bool ps_has_discard = false;
+  bool ps_has_coverage_output = false;
+  uint32_t ps_valid_render_targets = 0;
+
+  bool alpha_to_coverage = false;
+  uint32_t sample_mask = 0xffffffffu;
+  uint32_t sample_count = 1;
+
+  uint8_t dsv_planar_flags = 0; // kDepthPlane (1), kStencilPlane (2)
+  bool depth_enable = false;
+  uint32_t depth_func = 0; // D3D11_COMPARISON_ALWAYS == 8
+  bool stencil_enable = false;
+
+  uint32_t fill_mode = 0; // D3D11_FILL_SOLID == 3
+  uint32_t cull_mode = 0; // D3D11_CULL_NONE == 1, FRONT == 2, BACK == 3
+  bool scissor_enable = false;
+
+  uint32_t rt_width = 0;
+  uint32_t rt_height = 0;
+  uint32_t rt_array_length = 0;
+
+  uint32_t num_viewports = 0;
+  float vp_x = 0.0f;
+  float vp_y = 0.0f;
+  float vp_w = 0.0f;
+  float vp_h = 0.0f;
+
+  uint32_t num_scissors = 0;
+  int32_t sc_left = 0;
+  int32_t sc_top = 0;
+  int32_t sc_right = 0;
+  int32_t sc_bottom = 0;
+
+  uint32_t num_rtvs = 0;
+  std::array<OpaqueFullscreenSlotInput, 8> slots{};
+};
+
+// Evaluates all safety preconditions for upgrading colour attachments from LoadActionLoad to
+// LoadActionDontCare on a Render pass's first draw. Populates `diag` for PASSDUMP and returns the
+// bitmask of colour slots eligible for DontCare.
+constexpr uint8_t
+evaluateOpaqueFullscreenDontCare(const OpaqueFullscreenDrawInput &in, FirstDrawDiag &diag) {
+  constexpr uint32_t kTriangleList = 4;
+  constexpr uint32_t kTriangleStrip = 5;
+  constexpr uint32_t kComparisonAlways = 8;
+  constexpr uint32_t kFillSolid = 3;
+  constexpr uint32_t kCullNone = 1;
+
+  diag = {};
+  diag.seen = true;
+  diag.vertex_count = in.vertex_count;
+  diag.no_input_layout = !in.has_input_layout;
+  diag.cull_mode = uint8_t(in.cull_mode);
+
+  bool vs_resource_free = in.has_vertex_shader && in.vs_cbuf_mask == 0 && in.vs_sampler_mask == 0 &&
+                          in.vs_srv_lo == 0 && in.vs_srv_hi == 0 && in.vs_uav_mask == 0;
+  diag.vs_const = !in.is_indexed && in.start_vertex == 0 && vs_resource_free;
+
+  bool geom_ok = !in.has_input_layout && diag.vs_const && in.instance_count == 1 &&
+                 ((in.topology == kTriangleList && (in.vertex_count == 3 || in.vertex_count == 6)) ||
+                  (in.topology == kTriangleStrip && in.vertex_count == 4));
+
+  bool ps_ok = in.has_pixel_shader && !in.ps_has_discard && !in.ps_has_coverage_output;
+  diag.discard_or_cov = !ps_ok;
+
+  bool depth_rejects = (in.dsv_planar_flags & kDepthPlane) != 0 && in.depth_enable && in.depth_func != kComparisonAlways;
+  bool stencil_rejects = (in.dsv_planar_flags & kStencilPlane) != 0 && in.stencil_enable;
+  diag.ds_blocks = depth_rejects || stencil_rejects;
+
+  bool rs_ok = (in.fill_mode == kFillSolid) && (in.cull_mode == kCullNone);
+
+  bool vp_ok = in.rt_width > 0 && in.rt_height > 0 && in.num_viewports >= 1 && in.vp_x <= 0.0f && in.vp_y <= 0.0f &&
+               (in.vp_x + in.vp_w) >= float(in.rt_width) && (in.vp_y + in.vp_h) >= float(in.rt_height);
+  bool sc_ok = !in.scissor_enable ||
+               (in.num_scissors >= 1 && in.sc_left <= 0 && in.sc_top <= 0 &&
+                in.sc_right >= int32_t(in.rt_width) && in.sc_bottom >= int32_t(in.rt_height));
+  diag.vp_covers = vp_ok && sc_ok;
+
+  uint32_t sample_count = in.sample_count > 1u ? in.sample_count : 1u;
+  uint32_t req_samples = sample_count >= 32u ? 0xffffffffu : ((1u << sample_count) - 1u);
+  bool global_blend_ok = !in.alpha_to_coverage && ((in.sample_mask & req_samples) == req_samples);
+
+  uint8_t candidate_slots = 0;
+  bool any_slot_blocked = false;
+  uint32_t count = in.num_rtvs < in.slots.size() ? in.num_rtvs : uint32_t(in.slots.size());
+  for (uint32_t i = 0; i < count; i++) {
+    const auto &s = in.slots[i];
+    if (!s.active)
+      continue;
+    uint8_t req_channels = colorFormatRequiredWriteMask(s.pixel_format);
+    bool ps_writes = (in.ps_valid_render_targets & (1u << i)) != 0;
+    bool slot_ok = global_blend_ok && ps_writes && !s.blend_enable && !s.logic_op_enable && req_channels != 0xFFu &&
+                   ((s.write_mask & req_channels) == req_channels);
+    if (slot_ok)
+      candidate_slots |= uint8_t(1u << i);
+    else
+      any_slot_blocked = true;
+  }
+  diag.blend_blocks = !global_blend_ok || any_slot_blocked;
+
+  bool pass_ok = in.ordinary_pipeline && !in.has_predicate && in.rt_array_length <= 1;
+  if (!pass_ok || !geom_ok || !ps_ok || diag.ds_blocks || !rs_ok || !diag.vp_covers)
+    return 0;
+  return candidate_slots;
+}
+
+// Compact deterministic non-zero 16-bit ID for PASSDUMP allocation correlation (0 for null).
+inline uint16_t
+shortAllocId(const void *alloc) {
+  if (!alloc)
+    return 0;
+  uint64_t v = reinterpret_cast<uintptr_t>(alloc);
+  v ^= v >> 16;
+  v *= 0x45d9f3bu;
+  v ^= v >> 16;
+  uint16_t id = uint16_t(v);
+  return id ? id : 1u;
+}
+
 // --- PASSDUMP formatting (pure C++, bounded <= kPassDumpMaxLine bytes)
 
 inline std::string
@@ -297,6 +897,8 @@ struct PassDumpColorSlot {
   uint32_t store = 0;
   bool has_resolve = false;
   uint32_t resolve_format = 0;
+  uint16_t alloc_id = 0;
+  uint16_t resolve_alloc_id = 0;
 };
 
 struct PassDumpPlane {
@@ -320,13 +922,15 @@ struct PassDumpRenderInfo {
   std::array<PassDumpColorSlot, 8> colors{};
   PassDumpPlane depth{};
   PassDumpPlane stencil{};
+  FirstDrawDiag first_draw{};
 };
 
 inline std::string
-formatPassDumpBegin(uint64_t frame, bool elide, bool discard) {
-  return clampPassDumpLine(
-      std::format("PASSDUMP frame={} begin elide={} discard={}", frame, int(elide), int(discard))
-  );
+formatPassDumpBegin(uint64_t frame, bool elide, bool discard, bool fold, bool dedup, bool fsdc) {
+  return clampPassDumpLine(std::format(
+      "PASSDUMP frame={} begin elide={} discard={} fold={} dedup={} fsdc={}", frame, int(elide), int(discard),
+      int(fold), int(dedup), int(fsdc)
+  ));
 }
 
 inline std::string
@@ -355,6 +959,11 @@ formatPassDumpRender(const PassDumpRenderInfo &r) {
     out += std::format(" rt{}=fmt{}:{}/{}", i, c.format, passDumpLoadTag(c.load), passDumpStoreTag(c.store));
     if (c.has_resolve)
       out += std::format("+r{}", c.resolve_format);
+    if (c.alloc_id) {
+      out += std::format(":id=0x{:04x}", c.alloc_id);
+      if (c.has_resolve && c.resolve_alloc_id)
+        out += std::format(">0x{:04x}", c.resolve_alloc_id);
+    }
   }
   if (r.depth.active)
     out += std::format(
@@ -364,30 +973,43 @@ formatPassDumpRender(const PassDumpRenderInfo &r) {
     out += std::format(
         " st=fmt{}:{}/{}", r.stencil.format, passDumpLoadTag(r.stencil.load), passDumpStoreTag(r.stencil.store)
     );
+  if (r.first_draw.seen)
+    out += std::format(
+        " d0=vc:{},noil:{},cull:{},blend:{},disc:{},ds:{},vp:{},vsconst:{},fsdc:0x{:x}", r.first_draw.vertex_count,
+        int(r.first_draw.no_input_layout), r.first_draw.cull_mode, int(r.first_draw.blend_blocks),
+        int(r.first_draw.discard_or_cov), int(r.first_draw.ds_blocks), int(r.first_draw.vp_covers),
+        int(r.first_draw.vs_const), r.first_draw.fsdc_mask
+    );
   return clampPassDumpLine(std::move(out));
 }
 
 inline std::string
 formatPassDumpClear(
     uint64_t frame, uint32_t index, uint32_t width, uint32_t height, uint32_t layers, uint32_t samples,
-    uint32_t format, uint32_t clear_dsv
+    uint32_t format, uint32_t clear_dsv, uint16_t alloc_id = 0
 ) {
   const char *aspect = clear_dsv == 0 ? "color" : clear_dsv == 1 ? "depth" : clear_dsv == 2 ? "stencil" : "ds";
-  return clampPassDumpLine(std::format(
+  std::string out = std::format(
       "PASSDUMP f={} #{} Clear dim={}x{}x{} s={} aspect={} fmt={}", frame, index, width, height,
       std::max(layers, 1u), std::max(samples, 1u), aspect, format
-  ));
+  );
+  if (alloc_id)
+    out += std::format(" id=0x{:04x}", alloc_id);
+  return clampPassDumpLine(std::move(out));
 }
 
 inline std::string
 formatPassDumpResolve(
     uint64_t frame, uint32_t index, uint32_t width, uint32_t height, uint32_t samples, uint32_t src_format,
-    uint32_t dst_format, uint32_t store_action, bool dead_src
+    uint32_t dst_format, uint32_t store_action, bool dead_src, uint16_t src_alloc_id = 0, uint16_t dst_alloc_id = 0
 ) {
-  return clampPassDumpLine(std::format(
+  std::string out = std::format(
       "PASSDUMP f={} #{} Resolve dim={}x{} s={} fmt={}>{} store={} dead={}", frame, index, width, height,
       std::max(samples, 1u), src_format, dst_format, passDumpStoreTag(store_action), int(dead_src)
-  ));
+  );
+  if (src_alloc_id || dst_alloc_id)
+    out += std::format(" id=0x{:04x}>0x{:04x}", src_alloc_id, dst_alloc_id);
+  return clampPassDumpLine(std::move(out));
 }
 
 inline std::string

@@ -176,6 +176,10 @@ struct RenderEncoderColorAttachmentData {
   uint32_t resolve_depth_plane;
   uint64_t gw2_clear_prev_reader_id = 0; // gw2 (sl-on-mac): Resolve dead-MSAA check across folded clears
   uint64_t gw2_clear_prev_writer_id = 0;
+  uint64_t gw2_bind_prev_reader_id = 0; // gw2 (sl-on-mac): DXMT_FOLD_CLEAR_RESOLVE
+  uint64_t gw2_bind_prev_writer_id = 0;
+  uint64_t gw2_resolve_src_write_epoch = 0; // gw2 (sl-on-mac): DXMT_DEDUP_RESOLVE
+  uint64_t gw2_resolve_dst_write_epoch = 0;
 };
 
 struct RenderEncoderDepthAttachmentData {
@@ -227,6 +231,7 @@ struct RenderEncoderData : EncoderData {
   uint8_t gw2_ds_used = 0;          // gw2 (#389): depth (1) / stencil (2) planes used by a draw in this pass
   uint8_t gw2_dead_color_store = 0; // gw2 (#389): colour slots whose store is overwritten by a later clear
   uint16_t gw2_merged_count = 0;    // gw2 (sl-on-mac): earlier encoders folded/merged into this pass
+  gw2::FirstDrawDiag gw2_first_draw{}; // gw2 (sl-on-mac): DXMT_OPAQUE_FULLSCREEN_DONTCARE and PASSDUMP
   TileBarrierPSOKey tile_barrier_pso_key = {};
   WMT::RenderPipelineState last_pso = {};
   // gw2 (#30): the pipeline this encoder's command list has bound last through bindDrawPipeline, or
@@ -270,6 +275,12 @@ struct ResolveEncoderData : EncoderData {
   bool gw2_sole_reader = false;    // gw2 (sl-on-mac): no prior reader since last write to src
   bool gw2_dead_src_store = false; // gw2 (sl-on-mac): src overwritten by later clear
   bool gw2_discarded_src = false;  // gw2 (sl-on-mac): src discarded by DiscardView
+  uint64_t gw2_src_last_writer_id = 0;     // gw2 (sl-on-mac): DXMT_FOLD_CLEAR_RESOLVE
+  uint64_t gw2_dst_prev_reader_id = 0;
+  uint64_t gw2_dst_prev_writer_id = 0;
+  uint64_t gw2_src_write_epoch = 0;        // gw2 (sl-on-mac): DXMT_DEDUP_RESOLVE
+  uint64_t gw2_dst_write_epoch_before = 0;
+  uint64_t gw2_dst_write_epoch_after = 0;
 };
 
 class Presenter;
@@ -457,6 +468,8 @@ public:
   gw2NoteTextureAccess(TextureAllocation *allocation, int flags) {
     if (unlikely(allocation->gw2PendingDiscard.active()))
       allocation->gw2PendingDiscard.clear();
+    if (flags & ResourceAccess::Write)
+      allocation->gw2WriteEpoch++;
     if (encoder_current && encoder_current->id != ~0ull) {
       uint64_t enc_id = encoder_current->id;
       if (flags & ResourceAccess::Read)
@@ -472,6 +485,7 @@ public:
       uint32_t array_length, uint8_t planes
   );
   uint8_t gw2ConsumePendingDiscard(Rc<Texture> const &texture, uint64_t view_id, uint32_t depth_plane, uint8_t planes);
+  void gw2ApplyFirstDraw(const gw2::FirstDrawDiag &diag, uint8_t eligible_mask);
 
   template <PipelineStage stage = PipelineStage::Compute>
   std::pair<BufferAllocation *, uint64_t>
@@ -1061,6 +1075,8 @@ private:
   void gw2CountAttachments(RenderEncoderData *data);
   // gw2 (sl-on-mac): defined in dxmt_gw2_rp_opt_ctx.cpp
   DXMT_ENCODER_LIST_OP gw2CheckResolveRelation(ResolveEncoderData *resolve, EncoderData *latter);
+  void gw2FoldClearResolves(EncoderData **encoders, unsigned encoder_count);
+  void gw2DedupResolves(EncoderData **encoders, unsigned encoder_count);
   void gw2ElideDeadRenderStores(EncoderData **encoders, unsigned encoder_count);
   void gw2DumpChunkPasses(EncoderData **encoders, unsigned encoder_count, uint64_t seq_id);
   bool gw2AttachmentsResident(RenderEncoderData *data); // gw2 (#153)
@@ -1161,9 +1177,12 @@ private:
   gw2::RebindCounters gw2_rebind_; // gw2 (#30): the encode thread's REBIND counters
   bool skip_rebind_ = gw2::skipRebind(); // gw2 (#30): DXMT_SKIP_REBIND
   bool rebind_logged_ = false;           // gw2 (#30): the first skip is logged
-  // gw2 (sl-on-mac): DXMT_ELIDE_DEAD_STORE, DXMT_DISCARD_VIEW, DXMT_PASS_DUMP (dxmt_gw2_rp_opt.hpp)
+  // gw2 (sl-on-mac): render-pass bandwidth switches and pass dump state (dxmt_gw2_rp_opt.hpp)
   bool elide_dead_store_ = gw2::elideDeadStore();
   bool discard_view_ = gw2::discardViewEnabled();
+  bool fold_clear_resolve_ = gw2::foldClearResolve();
+  bool dedup_resolve_ = gw2::dedupResolve();
+  bool opaque_fs_dontcare_ = gw2::opaqueFullscreenDontCare();
   uint32_t pass_dump_target_ = gw2::passDumpTargetFrame();
   bool pass_dump_started_ = false;
   bool pass_dump_done_ = false;
