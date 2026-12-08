@@ -70,6 +70,17 @@ countBlitCommands(const wmtcmd_base *head) {
   return cmds;
 }
 
+bool
+isSafeFenceMergeHost(EncoderType type) {
+  return type == EncoderType::Render || type == EncoderType::Compute || type == EncoderType::Blit ||
+         type == EncoderType::Clear || type == EncoderType::Resolve;
+}
+
+bool
+isSyncEncoder(EncoderType type) {
+  return type == EncoderType::SignalEvent || type == EncoderType::WaitForEvent || type == EncoderType::SampleTimestamp;
+}
+
 } // namespace
 
 void
@@ -103,6 +114,7 @@ ArgumentEncodingContext::gw2DiscardView(
       }
     }
   }
+  alloc->gw2WriteEpoch++;
   alloc->gw2PendingDiscard.set(view_id, depth_plane, planes);
 }
 
@@ -116,6 +128,324 @@ ArgumentEncodingContext::gw2ConsumePendingDiscard(
   if (matched)
     gw2::discardViewActed();
   return matched;
+}
+
+void
+ArgumentEncodingContext::gw2ApplyFirstDraw(const gw2::FirstDrawDiag &diag, uint8_t eligible_mask) {
+  if (!encoder_current || encoder_current->type != EncoderType::Render)
+    return;
+  auto *encoder = static_cast<RenderEncoderData *>(encoder_current);
+  if (encoder->gw2_first_draw.seen)
+    return;
+  encoder->gw2_first_draw = diag;
+  encoder->gw2_first_draw.seen = true;
+  encoder->gw2_first_draw.fsdc_mask = 0;
+  if (!opaque_fs_dontcare_ || !eligible_mask)
+    return;
+  if (encoder->use_geometry || encoder->use_tessellation || encoder->use_emulated_so ||
+      encoder->render_target_array_length > 1)
+    return;
+  if (countRenderDraws(reinterpret_cast<const wmtcmd_base *>(&encoder->cmd_head)) != 0)
+    return;
+  uint8_t applied = 0;
+  unsigned count = std::min<unsigned>(encoder->render_target_count, unsigned(encoder->colors.size()));
+  for (unsigned i = 0; i < count; i++) {
+    if (!(eligible_mask & (1u << i)))
+      continue;
+    auto &color = encoder->colors[i];
+    if (color.attachment && color.load_action == WMTLoadActionLoad) {
+      color.load_action = WMTLoadActionDontCare;
+      applied |= uint8_t(1u << i);
+    }
+  }
+  encoder->gw2_first_draw.fsdc_mask = applied;
+  if (applied)
+    gw2::opaqueFullscreenDontCareActed();
+}
+
+void
+ArgumentEncodingContext::gw2FoldClearResolves(EncoderData **encoders, unsigned encoder_count) {
+  for (unsigned j = 0; j + 1 < encoder_count; j++) {
+    if (encoders[j]->type != EncoderType::Clear)
+      continue;
+    auto *clear = static_cast<ClearEncoderData *>(encoders[j]);
+    if (clear->clear_dsv != 0 || !clear->attachment)
+      continue;
+    auto *src_alloc = clear->attachment->allocation;
+    auto *src_desc = src_alloc->descriptor;
+    if (src_desc->sampleCount() <= 1)
+      continue;
+    TextureViewKey c_key = clear->attachment->key;
+    uint32_t clear_fmt = uint32_t(src_desc->pixelFormat(c_key));
+
+    bool blocked_before_resolve = false;
+    for (unsigned i = j + 1; i < encoder_count; i++) {
+      EncoderData *enc = encoders[i];
+      if (enc->type == EncoderType::Null)
+        continue;
+      if (isSyncEncoder(enc->type))
+        break;
+      if (enc->type == EncoderType::Resolve) {
+        auto *resolve = static_cast<ResolveEncoderData *>(enc);
+        if (resolve->src && resolve->dst && resolve->src->allocation == src_alloc) {
+          auto *dst_alloc = resolve->dst->allocation;
+          auto *dst_desc = dst_alloc->descriptor;
+          TextureViewKey s_key = resolve->src->key;
+          TextureViewKey d_key = resolve->dst->key;
+          uint32_t src_w = src_desc->width(s_key);
+          uint32_t src_h = src_desc->height(s_key);
+          uint32_t dst_w = dst_desc->width(d_key);
+          uint32_t dst_h = dst_desc->height(d_key);
+          gw2::ClearResolveCandidate cand{};
+          cand.clear_alloc = src_alloc;
+          cand.clear_dsv = clear->clear_dsv;
+          cand.clear_mip_start = c_key.mip_start;
+          cand.clear_mip_end = c_key.mip_end;
+          cand.clear_array_start = c_key.array_start;
+          cand.clear_array_end = c_key.array_end;
+          cand.clear_width = clear->width;
+          cand.clear_height = clear->height;
+          cand.clear_format = clear_fmt;
+          cand.clear_id = clear->id;
+          cand.src_alloc = resolve->src->allocation;
+          cand.src_mip_start = s_key.mip_start;
+          cand.src_mip_end = s_key.mip_end;
+          cand.src_array_start = s_key.array_start;
+          cand.src_array_end = s_key.array_end;
+          cand.src_width = src_w;
+          cand.src_height = src_h;
+          cand.src_format = uint32_t(src_desc->pixelFormat(s_key));
+          cand.src_samples = src_desc->sampleCount();
+          cand.src_last_writer_id = resolve->gw2_src_last_writer_id;
+          cand.dst_alloc = dst_alloc;
+          cand.dst_width = dst_w;
+          cand.dst_height = dst_h;
+          cand.dst_format = uint32_t(dst_desc->pixelFormat(d_key));
+          cand.dst_render_target_usage = (dst_desc->usage() & WMTTextureUsageRenderTarget) != 0;
+
+          if (gw2::canConvertClearResolve(cand)) {
+            bool resolve_sole_reader = resolve->gw2_sole_reader;
+            uint64_t resolve_id = resolve->id;
+            auto *dst_clear = allocate<ClearEncoderData>();
+            dst_clear->type = EncoderType::Clear;
+            dst_clear->next = nullptr;
+            dst_clear->id = resolve->id;
+            dst_clear->fence_wait = resolve->fence_wait;
+            dst_clear->fence_update = resolve->fence_update;
+            dst_clear->barrier_state = {};
+            dst_clear->gw2_checkpoint = resolve->gw2_checkpoint;
+            dst_clear->gw2_shown_wait = resolve->gw2_shown_wait;
+            dst_clear->clear_dsv = 0;
+            dst_clear->color = clear->color;
+            dst_clear->attachment = resolve->dst;
+            dst_clear->width = dst_w;
+            dst_clear->height = dst_h;
+            dst_clear->array_length = d_key.array ? dst_desc->arrayLength(d_key) : 0u;
+            dst_clear->gw2_prev_reader_id = resolve->gw2_dst_prev_reader_id;
+            dst_clear->gw2_prev_writer_id = resolve->gw2_dst_prev_writer_id;
+
+            resolve->~ResolveEncoderData();
+            encoders[i] = dst_clear;
+            currentFrameStatistics().resolve_pass_optimized++;
+            gw2::foldClearResolveActed();
+
+            // If Clear(src) had no other reader and a matching Render(src) follows with no
+            // intervening access to src, detach Clear(dst) from Clear(src) (preserving Clear(src)'s
+            // prior waits) and fold Clear(src) directly into Render(src) as LoadActionClear.
+            if (!blocked_before_resolve && resolve_sole_reader) {
+              for (unsigned k = i + 1; k < encoder_count; k++) {
+                EncoderData *cand_enc = encoders[k];
+                if (cand_enc->type == EncoderType::Null)
+                  continue;
+                if (isSyncEncoder(cand_enc->type))
+                  break;
+                if (cand_enc->type == EncoderType::Render) {
+                  auto *render = static_cast<RenderEncoderData *>(cand_enc);
+                  if (render->render_target_array_length == clear->array_length &&
+                      render->id > clear->id && (render->id - clear->id) < kLane &&
+                      !render->fence_wait_vertex.intersectedWith(clear->fence_update)) {
+                    if (auto *att = isClearColorSignatureMatched(clear, render)) {
+                      bool other_slot_uses_src = false;
+                      unsigned rt_count =
+                          std::min<unsigned>(render->render_target_count, unsigned(render->colors.size()));
+                      for (unsigned s = 0; s < rt_count; s++) {
+                        if (&render->colors[s] != att && render->colors[s].attachment &&
+                            render->colors[s].attachment->allocation == src_alloc) {
+                          other_slot_uses_src = true;
+                          break;
+                        }
+                      }
+                      if (!other_slot_uses_src && att->gw2_bind_prev_writer_id == clear->id &&
+                          att->gw2_bind_prev_reader_id == resolve_id) {
+                        gw2::detachClearFromConvertedResolveFences(
+                            dst_clear->fence_wait, dst_clear->fence_update, clear->fence_wait, clear->fence_update
+                        );
+                        if (att->load_action == WMTLoadActionLoad) {
+                          att->load_action = WMTLoadActionClear;
+                          att->clear_color = clear->color;
+                          att->gw2_clear_prev_reader_id = clear->gw2_prev_reader_id;
+                          att->gw2_clear_prev_writer_id = clear->gw2_prev_writer_id;
+                        }
+                        gw2::foldClearFencesIntoRender(
+                            render->fence_wait, render->fence_update, render->fence_update_vertex, clear->fence_wait,
+                            clear->fence_update
+                        );
+                        render->gw2_checkpoint |= clear->gw2_checkpoint;
+                        render->gw2_shown_wait |= clear->gw2_shown_wait;
+                        render->gw2_merged_count++;
+                        currentFrameStatistics().clear_pass_optimized++;
+                        clear->~ClearEncoderData();
+                        clear->next = nullptr;
+                        clear->type = EncoderType::Null;
+                        break;
+                      }
+                    }
+                  }
+                }
+                if (hasDataDependency(cand_enc, clear))
+                  break;
+              }
+            }
+            if (clear->type == EncoderType::Null)
+              break;
+            blocked_before_resolve = true;
+            continue;
+          }
+        }
+      }
+      if (hasDataDependency(enc, clear))
+        blocked_before_resolve = true;
+    }
+  }
+}
+
+void
+ArgumentEncodingContext::gw2DedupResolves(EncoderData **encoders, unsigned encoder_count) {
+  gw2::ResolveDedupTracker tracker;
+  for (unsigned k = 0; k < encoder_count; k++) {
+    EncoderData *enc = encoders[k];
+    switch (enc->type) {
+    case EncoderType::Null:
+      break;
+    case EncoderType::WaitForEvent:
+      tracker.clear();
+      break;
+    case EncoderType::Render: {
+      auto *render = static_cast<RenderEncoderData *>(enc);
+      unsigned count = std::min<unsigned>(render->render_target_count, unsigned(render->colors.size()));
+      for (unsigned i = 0; i < count; i++) {
+        if (render->colors[i].attachment)
+          tracker.invalidate(render->colors[i].attachment->allocation);
+        if (render->colors[i].resolve_attachment)
+          tracker.invalidate(render->colors[i].resolve_attachment->allocation);
+      }
+      if (render->depth.attachment && !(render->dsv_readonly_flags & gw2::kDepthPlane))
+        tracker.invalidate(render->depth.attachment->allocation);
+      if (render->stencil.attachment && !(render->dsv_readonly_flags & gw2::kStencilPlane))
+        tracker.invalidate(render->stencil.attachment->allocation);
+      for (unsigned i = 0; i < count; i++) {
+        const auto &c = render->colors[i];
+        if (!c.attachment || !c.resolve_attachment || c.gw2_resolve_dst_write_epoch == 0)
+          continue;
+        if (c.store_action == WMTStoreActionStoreAndMultisampleResolve ||
+            c.store_action == WMTStoreActionMultisampleResolve) {
+          tracker.record(
+              c.attachment->allocation, uint64_t(c.attachment->key), c.resolve_attachment->allocation,
+              uint64_t(c.resolve_attachment->key), c.gw2_resolve_src_write_epoch, c.gw2_resolve_dst_write_epoch
+          );
+        }
+      }
+      break;
+    }
+    case EncoderType::Clear: {
+      auto *clear = static_cast<ClearEncoderData *>(enc);
+      if (clear->attachment)
+        tracker.invalidate(clear->attachment->allocation);
+      break;
+    }
+    case EncoderType::Resolve: {
+      auto *resolve = static_cast<ResolveEncoderData *>(enc);
+      if (!resolve->src || !resolve->dst)
+        break;
+      auto *src_alloc = resolve->src->allocation;
+      auto *dst_alloc = resolve->dst->allocation;
+      uint64_t src_key = uint64_t(resolve->src->key);
+      uint64_t dst_key = uint64_t(resolve->dst->key);
+      if (tracker.isClean(
+              src_alloc, src_key, dst_alloc, dst_key, resolve->gw2_src_write_epoch, resolve->gw2_dst_write_epoch_before
+          )) {
+        EncoderData *prev_host = nullptr;
+        for (unsigned m = k; m-- > 0;) {
+          if (encoders[m]->type == EncoderType::Null)
+            continue;
+          if (isSafeFenceMergeHost(encoders[m]->type))
+            prev_host = encoders[m];
+          break;
+        }
+        EncoderData *next_host = nullptr;
+        if (!prev_host) {
+          for (unsigned n = k + 1; n < encoder_count; n++) {
+            if (encoders[n]->type == EncoderType::Null)
+              continue;
+            if (isSafeFenceMergeHost(encoders[n]->type))
+              next_host = encoders[n];
+            break;
+          }
+        }
+        if (prev_host) {
+          if (prev_host->type == EncoderType::Render) {
+            auto *r = static_cast<RenderEncoderData *>(prev_host);
+            gw2::mergeEliminatedResolveIntoPrevious(
+                r->fence_wait, r->fence_update, &r->fence_update_vertex, resolve->fence_wait, resolve->fence_update
+            );
+          } else {
+            gw2::mergeEliminatedResolveIntoPrevious(
+                prev_host->fence_wait, prev_host->fence_update, nullptr, resolve->fence_wait, resolve->fence_update
+            );
+          }
+          prev_host->gw2_checkpoint |= resolve->gw2_checkpoint;
+          prev_host->gw2_shown_wait |= resolve->gw2_shown_wait;
+          tracker.advanceDstEpoch(src_alloc, src_key, dst_alloc, dst_key, resolve->gw2_dst_write_epoch_after);
+          resolve->~ResolveEncoderData();
+          resolve->next = nullptr;
+          resolve->type = EncoderType::Null;
+          currentFrameStatistics().resolve_pass_optimized++;
+          gw2::dedupResolveActed();
+          break;
+        }
+        if (next_host) {
+          if (next_host->type == EncoderType::Render) {
+            auto *r = static_cast<RenderEncoderData *>(next_host);
+            gw2::mergeEliminatedResolveIntoNext(
+                r->fence_wait, r->fence_update, &r->fence_wait_vertex, &r->fence_update_vertex, resolve->fence_wait,
+                resolve->fence_update
+            );
+          } else {
+            gw2::mergeEliminatedResolveIntoNext(
+                next_host->fence_wait, next_host->fence_update, nullptr, nullptr, resolve->fence_wait,
+                resolve->fence_update
+            );
+          }
+          next_host->gw2_checkpoint |= resolve->gw2_checkpoint;
+          next_host->gw2_shown_wait |= resolve->gw2_shown_wait;
+          tracker.advanceDstEpoch(src_alloc, src_key, dst_alloc, dst_key, resolve->gw2_dst_write_epoch_after);
+          resolve->~ResolveEncoderData();
+          resolve->next = nullptr;
+          resolve->type = EncoderType::Null;
+          currentFrameStatistics().resolve_pass_optimized++;
+          gw2::dedupResolveActed();
+          break;
+        }
+      }
+      tracker.record(
+          src_alloc, src_key, dst_alloc, dst_key, resolve->gw2_src_write_epoch, resolve->gw2_dst_write_epoch_after
+      );
+      break;
+    }
+    default:
+      break;
+    }
+  }
 }
 
 DXMT_ENCODER_LIST_OP
@@ -173,7 +503,9 @@ ArgumentEncodingContext::gw2DumpChunkPasses(EncoderData **encoders, unsigned enc
   }
   if (!pass_dump_started_) {
     pass_dump_started_ = true;
-    Logger::info(gw2::formatPassDumpBegin(frame_id_, elide_dead_store_, discard_view_));
+    Logger::info(gw2::formatPassDumpBegin(
+        frame_id_, elide_dead_store_, discard_view_, fold_clear_resolve_, dedup_resolve_, opaque_fs_dontcare_
+    ));
   }
   uint32_t surviving = 0;
   for (unsigned k = 0; k < encoder_count; k++) {
@@ -211,10 +543,12 @@ ArgumentEncodingContext::gw2DumpChunkPasses(EncoderData **encoders, unsigned enc
         slot.format = uint32_t(tex->pixelFormat(c.attachment->key));
         slot.load = uint32_t(c.load_action);
         slot.store = uint32_t(c.store_action);
+        slot.alloc_id = gw2::shortAllocId(c.attachment->allocation);
         if (c.resolve_attachment) {
           slot.has_resolve = true;
           auto *rtex = c.resolve_attachment->allocation->descriptor;
           slot.resolve_format = uint32_t(rtex->pixelFormat(c.resolve_attachment->key));
+          slot.resolve_alloc_id = gw2::shortAllocId(c.resolve_attachment->allocation);
         }
       }
       if (data->depth.attachment) {
@@ -233,41 +567,48 @@ ArgumentEncodingContext::gw2DumpChunkPasses(EncoderData **encoders, unsigned enc
         info.stencil.load = uint32_t(data->stencil.load_action);
         info.stencil.store = uint32_t(data->stencil.store_action);
       }
+      info.first_draw = data->gw2_first_draw;
       Logger::info(gw2::formatPassDumpRender(info));
       break;
     }
     case EncoderType::Clear: {
       auto *data = static_cast<ClearEncoderData *>(enc);
       uint32_t samples = 1, fmt = 0;
+      uint16_t alloc_id = 0;
       if (data->attachment) {
         auto *tex = data->attachment->allocation->descriptor;
         samples = tex->sampleCount();
         fmt = uint32_t(tex->pixelFormat(data->attachment->key));
+        alloc_id = gw2::shortAllocId(data->attachment->allocation);
       }
-      Logger::info(
-          gw2::formatPassDumpClear(frame_id_, idx, data->width, data->height, data->array_length, samples, fmt, data->clear_dsv)
-      );
+      Logger::info(gw2::formatPassDumpClear(
+          frame_id_, idx, data->width, data->height, data->array_length, samples, fmt, data->clear_dsv, alloc_id
+      ));
       break;
     }
     case EncoderType::Resolve: {
       auto *data = static_cast<ResolveEncoderData *>(enc);
       uint32_t w = 0, h = 0, samples = 1, sfmt = 0, dfmt = 0;
+      uint16_t src_id = 0, dst_id = 0;
       if (data->src) {
         auto *tex = data->src->allocation->descriptor;
         w = tex->width(data->src->key);
         h = tex->height(data->src->key);
         samples = tex->sampleCount();
         sfmt = uint32_t(tex->pixelFormat(data->src->key));
+        src_id = gw2::shortAllocId(data->src->allocation);
       }
       if (data->dst) {
         auto *tex = data->dst->allocation->descriptor;
         dfmt = uint32_t(tex->pixelFormat(data->dst->key));
+        dst_id = gw2::shortAllocId(data->dst->allocation);
       }
       bool elide_src = (elide_dead_store_ && data->gw2_dead_src_store) || (discard_view_ && data->gw2_discarded_src);
       uint32_t store =
           uint32_t(elide_src ? WMTStoreActionMultisampleResolve : WMTStoreActionStoreAndMultisampleResolve);
       Logger::info(gw2::formatPassDumpResolve(
-          frame_id_, idx, w, h, samples, sfmt, dfmt, store, data->gw2_dead_src_store || data->gw2_discarded_src
+          frame_id_, idx, w, h, samples, sfmt, dfmt, store, data->gw2_dead_src_store || data->gw2_discarded_src,
+          src_id, dst_id
       ));
       break;
     }
