@@ -135,11 +135,19 @@ testTimingDeltas() {
   auto both_bad = computeRenderTimingDelta(kCounterErrorValue, 100, 500, 400);
   CHECK(!both_bad.valid && !both_bad.v_valid && !both_bad.f_valid && both_bad.gpu_ticks == 0);
 
+  auto zero_vert = computeRenderTimingDelta(0, 0, 4000, 6500);
+  CHECK(zero_vert.valid && !zero_vert.v_valid && zero_vert.f_valid && zero_vert.gpu_ticks == 2500);
+  auto zero_start = computeRenderTimingDelta(0, 5000, 0, 0);
+  CHECK(!zero_start.valid && !zero_start.v_valid && !zero_start.f_valid);
+
   auto enc_ok = computeEncoderTimingDelta(100, 450);
   CHECK(enc_ok.valid && enc_ok.gpu_ticks == 350);
 
   auto enc_zero = computeEncoderTimingDelta(100, 100);
   CHECK(enc_zero.valid && enc_zero.gpu_ticks == 0);
+
+  auto enc_zero_sample = computeEncoderTimingDelta(0, 100);
+  CHECK(!enc_zero_sample.valid);
 
   auto enc_err = computeEncoderTimingDelta(kCounterErrorValue, 100);
   CHECK(!enc_err.valid);

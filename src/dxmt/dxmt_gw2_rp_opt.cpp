@@ -171,8 +171,11 @@ bool
 passTimingEnabled() {
   static const bool on = [] {
     bool v = kPassTiming();
-    if (v)
+    if (v) {
       Logger::info("Render passes: per-encoder GPU timestamp profiling on for DXMT_PASS_DUMP frame (DXMT_PASS_TIMING)");
+      if (passDumpTargetFrame() == 0)
+        Logger::info("PASSTIME: DXMT_PASS_TIMING=1 requires DXMT_PASS_DUMP=<frame>");
+    }
     return v;
   }();
   return on;

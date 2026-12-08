@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -111,5 +112,60 @@ private:
   std::vector<int32_t> slot_to_meta_;
   std::shared_ptr<PassTimingFrameAccumulator> accum_;
 };
+
+template <typename CommandBuffer>
+inline auto
+timedRenderEncoder(
+    CommandBuffer &cmdbuf, WMTRenderPassInfo &info, const PassTimingReadback *timing, unsigned enc_pos
+) {
+  if constexpr (std::is_same_v<CommandBuffer, WMT::CommandBuffer>) {
+    if (timing) {
+      if (auto *tm = timing->slotMeta(enc_pos)) {
+        WMTRenderSampleBufferAttachmentInfo att{};
+        att.sample_buffer = timing->sampleBuffer();
+        att.start_of_vertex_sample_index = tm->sample_base;
+        att.end_of_vertex_sample_index = tm->sample_base + 1;
+        att.start_of_fragment_sample_index = tm->sample_base + 2;
+        att.end_of_fragment_sample_index = tm->sample_base + 3;
+        return cmdbuf.renderCommandEncoderWithSampleBuffers(info, &att, 1);
+      }
+    }
+  }
+  return cmdbuf.renderCommandEncoder(info);
+}
+
+template <typename CommandBuffer>
+inline auto
+timedComputeEncoder(CommandBuffer &cmdbuf, bool concurrent, const PassTimingReadback *timing, unsigned enc_pos) {
+  if constexpr (std::is_same_v<CommandBuffer, WMT::CommandBuffer>) {
+    if (timing) {
+      if (auto *tm = timing->slotMeta(enc_pos)) {
+        WMTSampleBufferAttachmentInfo att{};
+        att.sample_buffer = timing->sampleBuffer();
+        att.start_of_encoder_sample_index = tm->sample_base;
+        att.end_of_encoder_sample_index = tm->sample_base + 1;
+        return cmdbuf.computeCommandEncoderWithSampleBuffers(concurrent, &att, 1);
+      }
+    }
+  }
+  return cmdbuf.computeCommandEncoder(concurrent);
+}
+
+template <typename CommandBuffer>
+inline auto
+timedBlitEncoder(CommandBuffer &cmdbuf, const PassTimingReadback *timing, unsigned enc_pos) {
+  if constexpr (std::is_same_v<CommandBuffer, WMT::CommandBuffer>) {
+    if (timing) {
+      if (auto *tm = timing->slotMeta(enc_pos)) {
+        WMTSampleBufferAttachmentInfo att{};
+        att.sample_buffer = timing->sampleBuffer();
+        att.start_of_encoder_sample_index = tm->sample_base;
+        att.end_of_encoder_sample_index = tm->sample_base + 1;
+        return cmdbuf.blitCommandEncoderWithSampleBuffers(&att, 1);
+      }
+    }
+  }
+  return cmdbuf.blitCommandEncoder();
+}
 
 } // namespace dxmt::gw2

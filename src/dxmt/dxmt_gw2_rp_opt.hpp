@@ -1427,11 +1427,16 @@ struct PassTimingStageDelta {
   uint64_t f_ticks = 0;
 };
 
+constexpr bool
+isValidCounterSample(uint64_t sample) {
+  return sample != 0 && sample != kCounterErrorValue;
+}
+
 constexpr PassTimingStageDelta
 computeRenderTimingDelta(uint64_t v_start, uint64_t v_end, uint64_t f_start, uint64_t f_end) {
   PassTimingStageDelta out{};
-  out.v_valid = v_start != kCounterErrorValue && v_end != kCounterErrorValue && v_end >= v_start;
-  out.f_valid = f_start != kCounterErrorValue && f_end != kCounterErrorValue && f_end >= f_start;
+  out.v_valid = isValidCounterSample(v_start) && isValidCounterSample(v_end) && v_end >= v_start;
+  out.f_valid = isValidCounterSample(f_start) && isValidCounterSample(f_end) && f_end >= f_start;
   if (out.v_valid)
     out.v_ticks = v_end - v_start;
   if (out.f_valid)
@@ -1458,7 +1463,7 @@ computeRenderTimingDelta(uint64_t v_start, uint64_t v_end, uint64_t f_start, uin
 constexpr PassTimingStageDelta
 computeEncoderTimingDelta(uint64_t start, uint64_t end) {
   PassTimingStageDelta out{};
-  if (start != kCounterErrorValue && end != kCounterErrorValue && end >= start) {
+  if (isValidCounterSample(start) && isValidCounterSample(end) && end >= start) {
     out.valid = true;
     out.gpu_ticks = end - start;
   }
