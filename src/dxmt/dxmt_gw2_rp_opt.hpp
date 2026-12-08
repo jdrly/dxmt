@@ -1,8 +1,8 @@
 #pragma once
 
-// Render-pass load/store optimization, Blit/Compute batching, and one-shot per-frame pass dump:
-// - DXMT_ELIDE_DEAD_STORE: drop colour, MSAA, and depth/stencil stores proven overwritten by a
-//   later full-target clear or LoadActionClear with no intervening read in the same chunk.
+// Render-pass load/store optimization and one-shot per-frame pass dump:
+// - DXMT_ELIDE_DEAD_STORE: drop colour and MSAA stores proven overwritten by a later full-target
+//   clear or LoadActionClear with no intervening read in the same chunk.
 // - DXMT_DISCARD_VIEW: implement full-view DiscardView/DiscardView1 for RTVs and DSVs, turning
 //   discarded writes into StoreActionDontCare (or MultisampleResolve) and discarded next-pass
 //   loads into LoadActionDontCare until any intervening access invalidates the pending discard.
@@ -12,12 +12,10 @@
 //   already up to date with no intervening write to either allocation, preserving all fences.
 // - DXMT_OPAQUE_FULLSCREEN_DONTCARE: upgrade LoadActionLoad to LoadActionDontCare on colour slots
 //   overwritten by a Render pass's first procedural opaque fullscreen draw.
-// - DXMT_BATCH_BLIT_COMPUTE: hoist and fuse independent Blit encoders and independent Compute
-//   encoders across contiguous Blit/Compute runs, preserving all fence dependencies and barriers.
 // - DXMT_PASS_DUMP: one-shot per-frame encoder dump in bounded <=900-byte log lines.
 //
-// Pure C++20 (no Windows or Metal headers): tests/gw2/rp_opt_test.cpp, rp_wave2_test.cpp, and
-// rp_wave3_test.cpp build it natively.
+// Pure C++20 (no Windows or Metal headers): tests/gw2/rp_opt_test.cpp and rp_wave2_test.cpp
+// build it natively.
 
 #include "dxmt_gw2_cmds.hpp"
 
@@ -83,11 +81,6 @@ elideDeadStoreAction(
   return false;
 }
 
-// Mark depth and/or stencil planes of `r0` whose store is proven overwritten by a clear folded
-// into `r1`'s load action (WMTLoadActionClear) with no intervening read in the same chunk.
-// Requires exact view, subresource, depth-plane, array-length, and dimension match, writable DSV
-// on both passes, and no vertex-stage wait in `r1` on `r0`'s updates (defense-in-depth against
-// pre-clear SRV reads). Returns the bitmask of newly matched planes (kDepthPlane / kStencilPlane).
 template <typename Render, typename StoresFn, typename ClearsFn>
 inline uint8_t
 markDeadDepthStencilStoreByRender(Render *r0, const Render *r1, StoresFn &&stores, ClearsFn &&clears) {
@@ -863,23 +856,42 @@ evaluateOpaqueFullscreenDontCare(const OpaqueFullscreenDrawInput &in, FirstDrawD
   return candidate_slots;
 }
 
-// --- Wave 3: Independent Blit/Compute encoder batching (DXMT_BATCH_BLIT_COMPUTE)
-
-// Maximum allowed encoder-ID span between two fused encoders (strictly < kParityLane - 1 = 255)
-// so modulo-256 FenceSet lanes can never alias across fused encoders.
 constexpr uint64_t kBatchMaxFenceIdSpan = 255;
 
 enum class BatchEncKind : uint8_t { Null, Blit, Compute, Barrier };
 
+enum class BatchComputeCmdKind : uint8_t { Other, SetPSO, Dispatch, Disallowed };
+
+template <typename CmdNode, typename ClassifyFn>
+inline bool
+isComputeCommandListFusible(const CmdNode *first, ClassifyFn &&classify) {
+  if (!first)
+    return false;
+  bool has_pso = false;
+  bool has_dispatch = false;
+  for (auto *cmd = first; cmd; cmd = static_cast<const CmdNode *>(cmd->next.ptr)) {
+    switch (classify(cmd->type)) {
+    case BatchComputeCmdKind::SetPSO:
+      has_pso = true;
+      break;
+    case BatchComputeCmdKind::Dispatch:
+      if (!has_pso)
+        return false;
+      has_dispatch = true;
+      break;
+    case BatchComputeCmdKind::Disallowed:
+      return false;
+    case BatchComputeCmdKind::Other:
+      break;
+    }
+  }
+  return has_pso && has_dispatch;
+}
+
 template <typename FenceSet> struct BatchScanEncoder {
   BatchEncKind kind = BatchEncKind::Barrier;
   uint64_t id = 0;
-  // True for checkpoint or deferred shown-wait encoders: ends any Blit/Compute batching run so
-  // neither hoisting nor fusion ever crosses the barrier.
   bool is_barrier = false;
-  // For Compute encoders: true only when every dispatch is preceded by SetPSO and the command list
-  // uses no direct buffer/bytes/texture slot bindings that could clobber the shared argument-buffer
-  // bindings (slots 0/1) expected by subsequent D3D11 compute passes.
   bool compute_fusible = true;
   uint64_t argbuf_handle = 0;
   bool argbuf_resident = false;
@@ -888,19 +900,11 @@ template <typename FenceSet> struct BatchScanEncoder {
 };
 
 struct BatchFuseAction {
-  uint32_t src_idx = 0; // later encoder spliced onto dst_idx and marked Null
-  uint32_t dst_idx = 0; // earlier surviving host encoder of the same kind
+  uint32_t src_idx = 0;
+  uint32_t dst_idx = 0;
   bool is_compute = false;
 };
 
-// Plans Blit and Compute encoder batching across contiguous non-barrier runs of Blit/Compute
-// encoders (skipping Null encoders inside a run):
-// - Pass A hoists and fuses each independent Blit encoder into the earliest surviving Blit in the
-//   run before any dependency or fence-ID span >= max_id_distance.
-// - Pass B fuses each eligible independent Compute encoder into the earliest surviving Compute in
-//   the run with matching argument buffer and residency before any dependency or span limit.
-// Each fusion immediately updates the host's fence_update and fence_wait (subtracting its own
-// updates) so all subsequent dependency checks see transitive dependencies through fused hosts.
 template <typename FenceSet>
 inline std::vector<BatchFuseAction>
 planBatchBlitCompute(
@@ -932,7 +936,6 @@ planBatchBlitCompute(
     if (run_end - run_begin < 2)
       continue;
 
-    // Pass A: hoist & fuse independent Blit encoders into the earliest surviving Blit before any dep.
     for (size_t j = run_begin; j < run_end; j++) {
       if (work[j].kind != BatchEncKind::Blit)
         continue;
@@ -958,7 +961,6 @@ planBatchBlitCompute(
       }
     }
 
-    // Pass B: fuse eligible independent Compute encoders sharing the same argument buffer.
     for (size_t j = run_begin; j < run_end; j++) {
       if (work[j].kind != BatchEncKind::Compute || !work[j].compute_fusible)
         continue;

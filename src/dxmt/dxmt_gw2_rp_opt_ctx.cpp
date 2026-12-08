@@ -76,37 +76,25 @@ isSyncEncoder(EncoderType type) {
   return type == EncoderType::SignalEvent || type == EncoderType::WaitForEvent || type == EncoderType::SampleTimestamp;
 }
 
-// Verifies that a ComputeEncoderData's command list is self-contained for D3D11 argument-buffer
-// batching: every dispatch is preceded by SetPSO (setting both PSO and threadgroup_size), and no
-// direct SetBuffer/SetBytes/SetTexture command overwrites Metal compute buffer slots 0/1 (which
-// carry allocated_argbuf for D3D11 SetBufferOffset commands).
-bool
-isComputeCommandListFusible(const wmtcmd_base *head) {
-  bool has_pso = false;
-  for (auto *cmd = static_cast<const wmtcmd_base *>(head->next.ptr); cmd;
-       cmd = static_cast<const wmtcmd_base *>(cmd->next.ptr)) {
-    switch (cmd->type) {
-    case WMTComputeCommandSetPSO:
-      has_pso = true;
-      break;
-    case WMTComputeCommandDispatch:
-    case WMTComputeCommandDispatchIndirect:
-    case WMTComputeCommandDispatchThreads:
-      if (!has_pso)
-        return false;
-      break;
-    case WMTComputeCommandSetBuffer:
-    case WMTComputeCommandSetBytes:
-    case WMTComputeCommandSetTexture:
-    case WMTComputeCommandUpdateFence:
-    case WMTComputeCommandWaitForFence:
-    case WMTComputeCommandExecuteCommandsInBuffer:
-      return false;
-    default:
-      break;
-    }
+gw2::BatchComputeCmdKind
+classifyComputeCmd(uint16_t type) {
+  switch (type) {
+  case WMTComputeCommandSetPSO:
+    return gw2::BatchComputeCmdKind::SetPSO;
+  case WMTComputeCommandDispatch:
+  case WMTComputeCommandDispatchIndirect:
+  case WMTComputeCommandDispatchThreads:
+    return gw2::BatchComputeCmdKind::Dispatch;
+  case WMTComputeCommandSetBuffer:
+  case WMTComputeCommandSetBytes:
+  case WMTComputeCommandSetTexture:
+  case WMTComputeCommandUpdateFence:
+  case WMTComputeCommandWaitForFence:
+  case WMTComputeCommandExecuteCommandsInBuffer:
+    return gw2::BatchComputeCmdKind::Disallowed;
+  default:
+    return gw2::BatchComputeCmdKind::Other;
   }
-  return true;
 }
 
 } // namespace
@@ -496,7 +484,9 @@ ArgumentEncodingContext::gw2BatchBlitCompute(EncoderData **encoders, unsigned en
     case EncoderType::Compute: {
       auto *comp = static_cast<ComputeEncoderData *>(enc);
       node.kind = gw2::BatchEncKind::Compute;
-      node.compute_fusible = isComputeCommandListFusible(reinterpret_cast<const wmtcmd_base *>(&comp->cmd_head));
+      node.compute_fusible = gw2::isComputeCommandListFusible(
+          static_cast<const wmtcmd_base *>(comp->cmd_head.next.ptr), classifyComputeCmd
+      );
       node.argbuf_handle = comp->allocated_argbuf.handle;
       node.argbuf_resident = comp->allocated_argbuf_resident;
       break;

@@ -1187,7 +1187,7 @@ private:
   bool fold_clear_resolve_ = gw2::foldClearResolve();
   bool dedup_resolve_ = gw2::dedupResolve();
   bool opaque_fs_dontcare_ = gw2::opaqueFullscreenDontCare();
-  bool batch_blit_compute_ = gw2::batchBlitCompute();
+  bool batch_blit_compute_ = gw2::batchBlitCompute() && !gw2::mtl4SerializeParts();
   uint32_t pass_dump_target_ = gw2::passDumpTargetFrame();
   bool pass_dump_started_ = false;
   bool pass_dump_done_ = false;
