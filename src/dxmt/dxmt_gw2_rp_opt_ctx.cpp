@@ -76,6 +76,39 @@ isSyncEncoder(EncoderType type) {
   return type == EncoderType::SignalEvent || type == EncoderType::WaitForEvent || type == EncoderType::SampleTimestamp;
 }
 
+// Verifies that a ComputeEncoderData's command list is self-contained for D3D11 argument-buffer
+// batching: every dispatch is preceded by SetPSO (setting both PSO and threadgroup_size), and no
+// direct SetBuffer/SetBytes/SetTexture command overwrites Metal compute buffer slots 0/1 (which
+// carry allocated_argbuf for D3D11 SetBufferOffset commands).
+bool
+isComputeCommandListFusible(const wmtcmd_base *head) {
+  bool has_pso = false;
+  for (auto *cmd = static_cast<const wmtcmd_base *>(head->next.ptr); cmd;
+       cmd = static_cast<const wmtcmd_base *>(cmd->next.ptr)) {
+    switch (cmd->type) {
+    case WMTComputeCommandSetPSO:
+      has_pso = true;
+      break;
+    case WMTComputeCommandDispatch:
+    case WMTComputeCommandDispatchIndirect:
+    case WMTComputeCommandDispatchThreads:
+      if (!has_pso)
+        return false;
+      break;
+    case WMTComputeCommandSetBuffer:
+    case WMTComputeCommandSetBytes:
+    case WMTComputeCommandSetTexture:
+    case WMTComputeCommandUpdateFence:
+    case WMTComputeCommandWaitForFence:
+    case WMTComputeCommandExecuteCommandsInBuffer:
+      return false;
+    default:
+      break;
+    }
+  }
+  return true;
+}
+
 } // namespace
 
 void
@@ -443,6 +476,77 @@ ArgumentEncodingContext::gw2DedupResolves(EncoderData **encoders, unsigned encod
   }
 }
 
+void
+ArgumentEncodingContext::gw2BatchBlitCompute(EncoderData **encoders, unsigned encoder_count) {
+  std::vector<gw2::BatchScanEncoder<FenceSet>> scan(encoder_count);
+  for (unsigned k = 0; k < encoder_count; k++) {
+    EncoderData *enc = encoders[k];
+    auto &node = scan[k];
+    node.id = enc->id;
+    node.is_barrier = enc->gw2_checkpoint || enc->gw2_shown_wait;
+    node.fence_wait = enc->fence_wait;
+    node.fence_update = enc->fence_update;
+    switch (enc->type) {
+    case EncoderType::Null:
+      node.kind = gw2::BatchEncKind::Null;
+      break;
+    case EncoderType::Blit:
+      node.kind = gw2::BatchEncKind::Blit;
+      break;
+    case EncoderType::Compute: {
+      auto *comp = static_cast<ComputeEncoderData *>(enc);
+      node.kind = gw2::BatchEncKind::Compute;
+      node.compute_fusible = isComputeCommandListFusible(reinterpret_cast<const wmtcmd_base *>(&comp->cmd_head));
+      node.argbuf_handle = comp->allocated_argbuf.handle;
+      node.argbuf_resident = comp->allocated_argbuf_resident;
+      break;
+    }
+    default:
+      node.kind = gw2::BatchEncKind::Barrier;
+      node.is_barrier = true;
+      break;
+    }
+  }
+
+  auto actions = gw2::planBatchBlitCompute(scan.data(), scan.size(), kParityLane - 1);
+  for (const auto &act : actions) {
+    if (!act.is_compute) {
+      auto *dst = static_cast<BlitEncoderData *>(encoders[act.dst_idx]);
+      auto *src = static_cast<BlitEncoderData *>(encoders[act.src_idx]);
+      if ((void *)src->cmd_tail != &src->cmd_head) {
+        dst->cmd_tail->next.set(src->cmd_head.next.get());
+        dst->cmd_tail = src->cmd_tail;
+        src->cmd_head.next.set(nullptr);
+        src->cmd_tail = (wmtcmd_base *)&src->cmd_head;
+      }
+      dst->fence_update.merge(src->fence_update);
+      dst->fence_wait.merge(src->fence_wait);
+      dst->fence_wait.subtract(dst->fence_update);
+      dst->gw2_merged_count += uint16_t(1 + src->gw2_merged_count);
+      src->~BlitEncoderData();
+      src->next = nullptr;
+      src->type = EncoderType::Null;
+    } else {
+      auto *dst = static_cast<ComputeEncoderData *>(encoders[act.dst_idx]);
+      auto *src = static_cast<ComputeEncoderData *>(encoders[act.src_idx]);
+      if ((void *)src->cmd_tail != &src->cmd_head) {
+        dst->cmd_tail->next.set(src->cmd_head.next.get());
+        dst->cmd_tail = src->cmd_tail;
+        src->cmd_head.next.set(nullptr);
+        src->cmd_tail = (wmtcmd_base *)&src->cmd_head;
+      }
+      dst->fence_update.merge(src->fence_update);
+      dst->fence_wait.merge(src->fence_wait);
+      dst->fence_wait.subtract(dst->fence_update);
+      dst->gw2_merged_count += uint16_t(1 + src->gw2_merged_count);
+      src->~ComputeEncoderData();
+      src->next = nullptr;
+      src->type = EncoderType::Null;
+    }
+    gw2::batchBlitComputeActed();
+  }
+}
+
 DXMT_ENCODER_LIST_OP
 ArgumentEncodingContext::gw2CheckResolveRelation(ResolveEncoderData *resolve, EncoderData *latter) {
   if (latter->type == EncoderType::SignalEvent || latter->type == EncoderType::WaitForEvent ||
@@ -473,15 +577,23 @@ ArgumentEncodingContext::gw2ElideDeadRenderStores(EncoderData **encoders, unsign
     if (encoders[k]->type != EncoderType::Render)
       continue;
     auto *data = static_cast<RenderEncoderData *>(encoders[k]);
-    if (!data->gw2_dead_color_store)
-      continue;
-    for (unsigned c = 0; c < data->colors.size(); c++) {
-      if ((data->gw2_dead_color_store & (1u << c)) &&
-          gw2::elideDeadStoreAction(
-              data->colors[c].store_action, WMTStoreActionStore, WMTStoreActionDontCare,
-              WMTStoreActionStoreAndMultisampleResolve, WMTStoreActionMultisampleResolve
-          ))
-        gw2::deadStoreElided();
+    if (data->gw2_dead_color_store) {
+      for (unsigned c = 0; c < data->colors.size(); c++) {
+        if ((data->gw2_dead_color_store & (1u << c)) &&
+            gw2::elideDeadStoreAction(
+                data->colors[c].store_action, WMTStoreActionStore, WMTStoreActionDontCare,
+                WMTStoreActionStoreAndMultisampleResolve, WMTStoreActionMultisampleResolve
+            ))
+          gw2::deadStoreElided();
+      }
+    }
+    if ((data->gw2_dead_ds_store & gw2::kDepthPlane) && data->depth.store_action == WMTStoreActionStore) {
+      data->depth.store_action = WMTStoreActionDontCare;
+      gw2::deadStoreElided();
+    }
+    if ((data->gw2_dead_ds_store & gw2::kStencilPlane) && data->stencil.store_action == WMTStoreActionStore) {
+      data->stencil.store_action = WMTStoreActionDontCare;
+      gw2::deadStoreElided();
     }
   }
 }
@@ -500,7 +612,8 @@ ArgumentEncodingContext::gw2DumpChunkPasses(EncoderData **encoders, unsigned enc
   if (!pass_dump_started_) {
     pass_dump_started_ = true;
     Logger::info(gw2::formatPassDumpBegin(
-        frame_id_, elide_dead_store_, discard_view_, fold_clear_resolve_, dedup_resolve_, opaque_fs_dontcare_
+        frame_id_, elide_dead_store_, discard_view_, fold_clear_resolve_, dedup_resolve_, opaque_fs_dontcare_,
+        batch_blit_compute_
     ));
   }
   uint32_t surviving = 0;
@@ -611,13 +724,17 @@ ArgumentEncodingContext::gw2DumpChunkPasses(EncoderData **encoders, unsigned enc
     case EncoderType::Compute: {
       auto *data = static_cast<ComputeEncoderData *>(enc);
       uint32_t dispatches = countComputeDispatches(reinterpret_cast<const wmtcmd_base *>(&data->cmd_head));
-      Logger::info(gw2::formatPassDumpSimple(frame_id_, idx, "Compute", std::format("dispatches={}", dispatches)));
+      Logger::info(gw2::formatPassDumpSimple(
+          frame_id_, idx, "Compute", std::format("dispatches={} merged={}", dispatches, data->gw2_merged_count)
+      ));
       break;
     }
     case EncoderType::Blit: {
       auto *data = static_cast<BlitEncoderData *>(enc);
       uint32_t cmds = countBlitCommands(reinterpret_cast<const wmtcmd_base *>(&data->cmd_head));
-      Logger::info(gw2::formatPassDumpSimple(frame_id_, idx, "Blit", std::format("cmds={}", cmds)));
+      Logger::info(gw2::formatPassDumpSimple(
+          frame_id_, idx, "Blit", std::format("cmds={} merged={}", cmds, data->gw2_merged_count)
+      ));
       break;
     }
     case EncoderType::Present: {

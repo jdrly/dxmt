@@ -894,8 +894,8 @@ testPassDumpFormatting() {
   CHECK(resolvePassDumpFrame(2) == 2u);
   CHECK(resolvePassDumpFrame(500) == 500u);
 
-  std::string begin = formatPassDumpBegin(120, true, true, true, true, true);
-  CHECK(begin == "PASSDUMP frame=120 begin elide=1 discard=1 fold=1 dedup=1 fsdc=1");
+  std::string begin = formatPassDumpBegin(120, true, true, true, true, true, true);
+  CHECK(begin == "PASSDUMP frame=120 begin elide=1 discard=1 fold=1 dedup=1 fsdc=1 batch=1");
   CHECK(begin.size() <= kPassDumpMaxLine);
 
   std::string chunk = formatPassDumpChunk(120, 0, 42, 26, 34);

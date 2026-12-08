@@ -13,6 +13,7 @@ sw::Switch<bool> kDiscardView{"DXMT_DISCARD_VIEW", true, sw::legacy::notZero};
 sw::Switch<bool> kFoldClearResolve{"DXMT_FOLD_CLEAR_RESOLVE", true, sw::legacy::notZero};
 sw::Switch<bool> kDedupResolve{"DXMT_DEDUP_RESOLVE", true, sw::legacy::notZero};
 sw::Switch<bool> kOpaqueFullscreenDontCare{"DXMT_OPAQUE_FULLSCREEN_DONTCARE", true, sw::legacy::notZero};
+sw::Switch<bool> kBatchBlitCompute{"DXMT_BATCH_BLIT_COMPUTE", true, sw::legacy::notZero};
 sw::Switch<uint32_t> kPassDump{"DXMT_PASS_DUMP", 0, sw::legacy::strtoul32};
 std::atomic<bool> g_pass_dump_done{false};
 
@@ -23,8 +24,8 @@ elideDeadStore() {
   static const bool on = [] {
     bool v = kElideDeadStore();
     Logger::info(
-        v ? "Render passes: dead colour/MSAA store elision on (DXMT_ELIDE_DEAD_STORE)"
-          : "Render passes: dead colour/MSAA store elision off (DXMT_ELIDE_DEAD_STORE=0)"
+        v ? "Render passes: dead colour/MSAA/depth-stencil store elision on (DXMT_ELIDE_DEAD_STORE)"
+          : "Render passes: dead colour/MSAA/depth-stencil store elision off (DXMT_ELIDE_DEAD_STORE=0)"
     );
     return v;
   }();
@@ -36,7 +37,7 @@ deadStoreElided() {
   static std::atomic<bool> logged{false};
   if (logged.load(std::memory_order_relaxed) || logged.exchange(true, std::memory_order_relaxed))
     return;
-  Logger::info("Render passes: elided the first dead colour or MSAA store overwritten by a later clear");
+  Logger::info("Render passes: elided the first dead colour, MSAA, or depth/stencil store overwritten by a later clear");
 }
 
 bool
@@ -121,6 +122,27 @@ opaqueFullscreenDontCareActed() {
   if (logged.load(std::memory_order_relaxed) || logged.exchange(true, std::memory_order_relaxed))
     return;
   Logger::info("Render passes: upgraded the first opaque fullscreen colour load to LoadActionDontCare");
+}
+
+bool
+batchBlitCompute() {
+  static const bool on = [] {
+    bool v = kBatchBlitCompute();
+    Logger::info(
+        v ? "Render passes: Blit/Compute encoder batching on (DXMT_BATCH_BLIT_COMPUTE)"
+          : "Render passes: Blit/Compute encoder batching off (DXMT_BATCH_BLIT_COMPUTE=0)"
+    );
+    return v;
+  }();
+  return on;
+}
+
+void
+batchBlitComputeActed() {
+  static std::atomic<bool> logged{false};
+  if (logged.load(std::memory_order_relaxed) || logged.exchange(true, std::memory_order_relaxed))
+    return;
+  Logger::info("Render passes: batched the first independent Blit or Compute encoder");
 }
 
 uint32_t
