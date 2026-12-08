@@ -244,19 +244,26 @@ markDeadColorStoreByRender(Render *r0, const Render *r1, StoresFn &&stores, Clea
     auto &a0 = r0->colors[i];
     if (!a0.attachment || !stores(a0.store_action))
       continue;
+    bool cleared = false;
+    bool loaded_elsewhere = false;
     for (unsigned k = 0; k < count1; k++) {
       auto &a1 = r1->colors[k];
-      if (!clears(a1.load_action))
+      if (!a1.attachment || a1.attachment.ptr() != a0.attachment.ptr() || a1.depth_plane != a0.depth_plane)
         continue;
+      if (!clears(a1.load_action)) {
+        loaded_elsewhere = true;
+        break;
+      }
       if (colorStoreOverwrittenByClear(
               a0.attachment.ptr(), true, a0.depth_plane, r0->render_target_width, r0->render_target_height,
               r0->render_target_array_length, a1.attachment.ptr(), a1.depth_plane, r1->render_target_width,
               r1->render_target_height, r1->render_target_array_length
           )) {
-        r0->gw2_dead_color_store |= uint8_t(1u << i);
-        break;
+        cleared = true;
       }
     }
+    if (cleared && !loaded_elsewhere)
+      r0->gw2_dead_color_store |= uint8_t(1u << i);
   }
 }
 

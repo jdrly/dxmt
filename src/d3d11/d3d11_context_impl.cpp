@@ -25,6 +25,7 @@
 #include "dxmt_gw2_timestamp.hpp"
 #include "dxmt_gw2_map.hpp"
 #include "dxmt_gw2_subsample.hpp"
+#include "dxmt_gw2_rp_opt.hpp"
 #include <format>
 #include <string_view>
 #include "d3d11_annotation.hpp"
@@ -1308,7 +1309,69 @@ public:
   void
   STDMETHODCALLTYPE
   DiscardView1(ID3D11View *pResourceView, const D3D11_RECT *pRects, UINT NumRects) override {
-    ERR_ONCE("Not implemented");
+    (void)pRects;
+    if (!gw2_discard_view_ || !pResourceView || NumRects != 0)
+      return;
+    std::lock_guard<mutex_t> lock(mutex);
+    const bool in_render = cmdbuf_state == CommandBufferState::RenderEncoderActive ||
+                           cmdbuf_state == CommandBufferState::RenderPipelineReady ||
+                           cmdbuf_state == CommandBufferState::GeometryRenderPipelineReady ||
+                           cmdbuf_state == CommandBufferState::TessellationRenderPipelineReady;
+    const bool in_compute = cmdbuf_state == CommandBufferState::ComputeEncoderActive ||
+                            cmdbuf_state == CommandBufferState::ComputePipelineReady;
+    auto close_if_uav_overlap = [&](const auto *view) {
+      if (in_render && state_.OutputMerger.UAVs.any_bound()) {
+        for (unsigned slot = 0; slot < D3D11_1_UAV_SLOT_COUNT; slot++) {
+          if (state_.OutputMerger.UAVs.test_bound(slot) &&
+              CheckOverlap(state_.OutputMerger.UAVs[slot].View.ptr(), view)) {
+            InvalidateCurrentPass(false, gw2::PassClose::Other);
+            return;
+          }
+        }
+      } else if (in_compute && state_.ComputeStageUAV.UAVs.any_bound()) {
+        for (unsigned slot = 0; slot < D3D11_1_UAV_SLOT_COUNT; slot++) {
+          if (state_.ComputeStageUAV.UAVs.test_bound(slot) &&
+              CheckOverlap(state_.ComputeStageUAV.UAVs[slot].View.ptr(), view)) {
+            InvalidateCurrentPass(false, gw2::PassClose::Other);
+            return;
+          }
+        }
+      }
+    };
+    if (auto expected = com_cast<ID3D11RenderTargetView>(pResourceView)) {
+      auto *rtv = static_cast<D3D11RenderTargetView *>(expected.ptr());
+      bool closed = false;
+      if (in_render) {
+        for (unsigned i = 0; i < state_.OutputMerger.NumRTVs; i++) {
+          if (CheckOverlap(state_.OutputMerger.RTVs[i].ptr(), rtv)) {
+            InvalidateCurrentPass(false, gw2::PassClose::Other);
+            closed = true;
+            break;
+          }
+        }
+      }
+      if (!closed)
+        close_if_uav_overlap(rtv);
+      auto &props = rtv->description();
+      EmitST([texture = rtv->texture(), view = rtv->viewId(), depth_plane = props.DepthPlane, width = props.Width,
+              height = props.Height, array_length = props.RenderTargetArrayLength](ArgumentEncodingContext &enc) {
+        enc.gw2DiscardView(texture, view, depth_plane, width, height, array_length, gw2::kColorPlane);
+      });
+      return;
+    }
+    if (auto expected = com_cast<ID3D11DepthStencilView>(pResourceView)) {
+      auto *dsv = static_cast<D3D11DepthStencilView *>(expected.ptr());
+      uint8_t planes = uint8_t(DepthStencilPlanarFlags(dsv->pixelFormat()) & ~dsv->readonlyFlags());
+      if (!planes)
+        return;
+      if (in_render && CheckOverlap(state_.OutputMerger.DSV.ptr(), dsv))
+        InvalidateCurrentPass(false, gw2::PassClose::Other);
+      auto &props = dsv->description();
+      EmitST([texture = dsv->texture(), view = dsv->viewId(), width = props.Width, height = props.Height,
+              array_length = props.RenderTargetArrayLength, planes](ArgumentEncodingContext &enc) {
+        enc.gw2DiscardView(texture, view, 0, width, height, array_length, planes);
+      });
+    }
   }
 #pragma endregion
 
@@ -4471,6 +4534,7 @@ public:
   // slot points at the upscaled texture for this one draw. The D3D11 state never changes; the guard
   // binds the game's SRV again when the draw call returns.
   const gw2::SubsampleMode gw2_subsample_mode_ = gw2::subsampleMode();
+  const bool gw2_discard_view_ = gw2::discardViewEnabled();
 
   struct Gw2SubsampleTarget {
     WMTPixelFormat format;
@@ -5078,27 +5142,31 @@ public:
             continue;
           }
           auto &color = info.colors[rtv.RenderTargetIndex];
+          bool discarded = ctx.gw2ConsumePendingDiscard(rtv.Texture, rtv.viewId, rtv.DepthPlane, gw2::kColorPlane) != 0;
           color.attachment = ctx.access<PipelineStage::Pixel>(rtv.Texture, rtv.viewId, ResourceAccess::ReadWrite);
           color.depth_plane = rtv.DepthPlane;
-          color.load_action = WMTLoadActionLoad;
+          color.load_action = discarded ? WMTLoadActionDontCare : WMTLoadActionLoad;
           color.store_action = WMTStoreActionStore;
           info.tile_barrier_pso_key.color_formats[rtv.RenderTargetIndex] = rtv.PixelFormat;
         };
 
         if (dsv.Texture.ptr()) {
           auto access_flag = ResourceAccess::Read;
+          uint8_t dsv_discarded = ctx.gw2ConsumePendingDiscard(
+              dsv.Texture, dsv.viewId, 0, uint8_t(dsv_planar_flags & ~dsv.ReadOnlyFlags)
+          );
           // TODO: ...should know more about store behavior (e.g. DiscardView)
           if (dsv_planar_flags & 1) {
             auto &depth = info.depth;
             depth.attachment = ctx.access<PipelineStage::Pixel>(dsv.Texture, dsv.viewId, access_flag);
-            depth.load_action = WMTLoadActionLoad;
+            depth.load_action = (dsv_discarded & gw2::kDepthPlane) ? WMTLoadActionDontCare : WMTLoadActionLoad;
             depth.store_action = WMTStoreActionStore;
           }
 
           if (dsv_planar_flags & 2) {
             auto &stencil = info.stencil;
             stencil.attachment = ctx.access<PipelineStage::Pixel>(dsv.Texture, dsv.viewId, access_flag);
-            stencil.load_action = WMTLoadActionLoad;
+            stencil.load_action = (dsv_discarded & gw2::kStencilPlane) ? WMTLoadActionDontCare : WMTLoadActionLoad;
             stencil.store_action = WMTStoreActionStore;
           }
           // gw2 (#2): DEPTHSRV, if a shader of this pass reads the same texture

@@ -19,6 +19,7 @@
 #pragma once
 #include "Metal.hpp"
 #include "dxmt_deptrack.hpp"
+#include "dxmt_gw2_rp_opt.hpp"
 #include "dxmt_residency.hpp"
 #include "dxmt_allocation.hpp"
 #include "dxmt_texture_view_key.hpp"
@@ -116,6 +117,10 @@ public:
   // gw2 (#29): in the device's residency set (set once, at creation): makeResident skips it
   bool gw2Resident = false;
   uint64_t gw2ResidentBytes = 0;
+  // Encode-thread-only access tracking and pending DiscardView state (dxmt_gw2_rp_opt.hpp)
+  uint64_t gw2LastReaderId = 0;
+  uint64_t gw2LastWriterId = 0;
+  gw2::PendingDiscard gw2PendingDiscard{};
 
 private:
   TextureAllocation(
