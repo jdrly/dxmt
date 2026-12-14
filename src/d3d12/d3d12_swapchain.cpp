@@ -875,7 +875,7 @@ CreateSwapChain(
     IDXGISwapChain1 **ppSwapChain
 ) {
   auto swapchain = Com(new MTLD3D12SwapChain(pFactory, pDevice, pQueue, hWnd, pDesc, pFullscreenDesc));
-  HRESULT hr = swapchain->ResizeBuffers(0, pDesc->Width, pDesc->Height, DXGI_FORMAT_UNKNOWN, 0);
+  HRESULT hr = swapchain->ResizeBackBuffers(0, pDesc->Width, pDesc->Height, DXGI_FORMAT_UNKNOWN, 0);
   if (FAILED(hr))
     return hr;
   return swapchain->QueryInterface(IID_PPV_ARGS(ppSwapChain));
