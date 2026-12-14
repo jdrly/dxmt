@@ -43,6 +43,7 @@
 // waits and updates widened to all stages.
 
 #include "Metal4.hpp"
+#include "dxmt_gw2_device_loss.hpp"
 #include "dxmt_gw2_serialize.hpp"
 #include "dxmt_gw2_shown_wait.hpp"
 #include <atomic>
@@ -136,6 +137,20 @@ public:
   // caller reads it once per queue). Check the result with valid().
   Mtl4Queue(WMT::Device device, uint32_t slots, bool allocator_pool = false);
   ~Mtl4Queue();
+
+  DeviceLoss *enableDeviceLoss(DeviceLoss::Log log, DeviceLoss::Clock::duration grace = std::chrono::seconds(5)) {
+    assert(!loss_);
+    loss_ = std::make_unique<DeviceLoss>(log, grace);
+    return loss_.get();
+  }
+  bool removed() { return loss_ && loss_->removed(); }
+  DeviceLoss *loss() { return loss_.get(); }
+  bool waitCompletion(WMT::SharedEvent event, uint64_t seq, uint64_t value);
+  void trackCompletion(WMT::SharedEvent event, uint64_t seq, uint64_t value) {
+    completion_ = event;
+    last_seq_ = seq;
+    last_completion_ = value;
+  }
 
   Mtl4Queue(const Mtl4Queue &) = delete;
   Mtl4Queue &operator=(const Mtl4Queue &) = delete;
@@ -277,6 +292,7 @@ public:
   struct Metal3Present {
     WMT::Reference<WMT::CommandBuffer> cmdbuf;
     uint64_t value = 0;
+    std::unique_ptr<WMTMtl4CommitFeedback> observation;
   };
   // encode thread: chunk `seq` committed `cmdbuf`; the slot holds it until retire(seq)
   void addMetal3Present(uint64_t seq, WMT::CommandBuffer cmdbuf, uint64_t value);
@@ -310,6 +326,8 @@ private:
     bool used = false;  // gw2 (#375), with the audit: a command buffer began on it since its last reset
   };
   struct Slot {
+    Slot() = default;
+    Slot(Slot &&) = default;
     Allocator allocator; // gw2 (#204), with the pool: only from the chunk's first begin() to its retire()
     WMT::Reference<WMT::ResidencySet> residency;
     std::vector<Mtl4Commit *> commits; // committed, in order
@@ -338,6 +356,9 @@ private:
   void waitCommit(Mtl4Commit *commit, uint64_t seq);
   void waitMetal3(const Metal3Present &present);
 
+  std::unique_ptr<DeviceLoss> loss_;
+  WMT::SharedEvent completion_{};
+  uint64_t last_seq_ = 0, last_completion_ = 0;
   WMT::Device device_;
   // gw2 (#227)
   WMT::Reference<WMT::SharedEvent> frame_event_, shown_event_;

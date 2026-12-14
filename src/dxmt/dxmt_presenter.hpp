@@ -69,6 +69,7 @@ public:
     };
   };
 
+  gw2::DeviceLoss *gw2_loss = nullptr; // gw2 (#374)
   PresentState synchronizeLayerProperties();
 
   // gw2 (#31): DXMT_LIFETIME_CHECK: chunk `seq` of `queue` uses the present pass's pipelines and

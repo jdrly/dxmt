@@ -323,6 +323,8 @@ public:
     gw2::ApiScope gw2_api_scope_(gw2::Api::Map, gw2_fast, &gw2_api_thread_);
     std::lock_guard<d3d11_device_mutex> lock(mutex);
 
+    if (cmd_queue.removed()) // gw2 (#374)
+      return DXGI_ERROR_DEVICE_REMOVED;
     if (unlikely(!pResource))
       return E_INVALIDARG;
     gw2::MapScope gw2_map(gw2_map_, gw2::MapKind(gw2_common->gw2_map_kind_), gw2::mapOp(MapType), gw2_api_scope_); // gw2 (#25)
@@ -468,6 +470,8 @@ public:
         auto& statistics = cmd_queue.CurrentFrameStatistics();
         auto t0 = clock::now();
         cmd_queue.WaitCPUFence(coherent_seq_id + uint64_t(result));
+        if (cmd_queue.removed()) // gw2 (#374)
+          return DXGI_ERROR_DEVICE_REMOVED;
         auto t1 = clock::now();
         statistics.sync_count++;
         statistics.sync_interval += (t1 - t0);
@@ -623,6 +627,8 @@ public:
   HRESULT
   STDMETHODCALLTYPE
   GetData(ID3D11Asynchronous *pAsync, void *pData, UINT DataSize, UINT GetDataFlags) override {
+    if (cmd_queue.removed()) // gw2 (#374)
+      return DXGI_ERROR_DEVICE_REMOVED;
     if (!pAsync || (DataSize && !pData))
       return E_INVALIDARG;
 
@@ -725,6 +731,8 @@ public:
       gw2::CommitWhyScope gw2_why(cmd_queue.gw2_commit_why, gw2::CommitWhy::GetData);
       Flush();
     }
+    if (cmd_queue.removed()) // gw2 (#374)
+      return DXGI_ERROR_DEVICE_REMOVED;
     return hr;
   }
 
@@ -737,6 +745,8 @@ public:
   void
   STDMETHODCALLTYPE
   Flush1(D3D11_CONTEXT_TYPE Type, HANDLE hEvent) override {
+    if (cmd_queue.removed()) // gw2 (#374)
+      return;
     GW2_API_SCOPE_IN(Flush, gw2_api_thread_);
     std::lock_guard<d3d11_device_mutex> lock(mutex);
 
@@ -839,6 +849,8 @@ public:
 
   virtual void
   WaitUntilGPUIdle() override {
+    if (cmd_queue.removed()) // gw2 (#374)
+      return;
     std::lock_guard<d3d11_device_mutex> lock(mutex);
     uint64_t seq = cmd_queue.CurrentSeqId();
     gw2::CommitWhyScope gw2_why(cmd_queue.gw2_commit_why, gw2::CommitWhy::Idle); // gw2 (#4)
@@ -872,6 +884,8 @@ public:
   };
 
   HRESULT STDMETHODCALLTYPE Signal(ID3D11Fence *pFence, UINT64 Value) override {
+    if (cmd_queue.removed()) // gw2 (#374)
+      return DXGI_ERROR_DEVICE_REMOVED;
     std::lock_guard<d3d11_device_mutex> lock(mutex);
     auto fence = static_cast<MTLD3D11Fence *>(pFence);
 
@@ -882,10 +896,14 @@ public:
     gw2::CommitWhyScope gw2_why(cmd_queue.gw2_commit_why, gw2::CommitWhy::Fence); // gw2 (#4)
     Flush();
 
+    if (cmd_queue.removed()) // gw2 (#374)
+      return DXGI_ERROR_DEVICE_REMOVED;
     return S_OK;
   }
 
   HRESULT STDMETHODCALLTYPE Wait(ID3D11Fence *pFence, UINT64 Value) override {
+    if (cmd_queue.removed()) // gw2 (#374)
+      return DXGI_ERROR_DEVICE_REMOVED;
     std::lock_guard<d3d11_device_mutex> lock(mutex);
     auto fence = static_cast<MTLD3D11Fence *>(pFence);
 
@@ -893,6 +911,8 @@ public:
       gw2::CommitWhyScope gw2_why(cmd_queue.gw2_commit_why, gw2::CommitWhy::Fence); // gw2 (#4)
       Flush();
     }
+    if (cmd_queue.removed()) // gw2 (#374)
+      return DXGI_ERROR_DEVICE_REMOVED;
     EmitOP([event = fence->event, Value](ArgumentEncodingContext &enc) mutable {
       enc.waitEvent(std::move(event), Value);
     });
@@ -934,6 +954,8 @@ public:
 
   HRESULT
   AcquireSync(ID3D11Resource *pResource, UINT64 Key, DWORD dwMilliseconds) override {
+    if (cmd_queue.removed()) // gw2 (#374)
+      return DXGI_ERROR_DEVICE_REMOVED;
     std::lock_guard<d3d11_device_mutex> lock(mutex);
     auto resource = GetResourceCommon(pResource);
     if (!resource->keyedMutex())
@@ -952,6 +974,8 @@ public:
   }
   HRESULT
   ReleaseSync(ID3D11Resource *pResource, UINT64 Key) override {
+    if (cmd_queue.removed()) // gw2 (#374)
+      return DXGI_ERROR_DEVICE_REMOVED;
     std::lock_guard<d3d11_device_mutex> lock(mutex);
     auto resource = GetResourceCommon(pResource);
     if (!resource->keyedMutex())

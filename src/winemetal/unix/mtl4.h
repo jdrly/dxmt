@@ -14,6 +14,7 @@ NTSTATUS _MTL4CommandAllocator_reset(void *obj);
 NTSTATUS _MTL4CommandBuffer_beginCommandBuffer(void *obj);
 NTSTATUS _MTL4CommandBuffer_endCommandBuffer(void *obj);
 NTSTATUS _MTL4CommandBuffer_useResidencySet(void *obj);
+NTSTATUS _MTL4ObservePresent(void *obj);
 NTSTATUS _MTL4CommandQueue_commit(void *obj);
 NTSTATUS _MTL4CommandQueue_waitForDrawable(void *obj);
 NTSTATUS _MTL4CommandQueue_signalDrawable(void *obj);

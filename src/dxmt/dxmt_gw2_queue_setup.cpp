@@ -37,6 +37,8 @@ sw::Switch<bool> kReleasePool{"DXMT_RELEASE_POOL", true, sw::legacy::notZero};
 // command buffers the ledger still holds. Read at each queue's creation.
 sw::Switch<bool> kDrainSplits{"DXMT_DRAIN_SPLITS", false, sw::legacy::exactlyOne};
 
+sw::Switch<bool> kDeviceLoss{"DXMT_MTL4_DEVICE_LOSS", false, sw::legacy::exactlyOne};
+
 // gw2 (#8): the RING section. The render thread publishes each completed frame's totals (at the
 // next frame's first commit) under the mutex, and the 2 s window drains them under it, so a line
 // only ever holds whole frames and its averages divide by the frames it holds.
@@ -135,6 +137,18 @@ CommandQueue::gw2AttachSubmission(WMT::Device device) {
       // gw2 (#382, #384): DXMT_MTL4_SERIALIZE's parts, before the first chunk
       const uint32_t serialize_asked = gw2::mtl4SerializeParts();
       const uint32_t serialize_parts = serialize_asked ? mtl4->enableSerialize(serialize_asked) : 0;
+      if (kDeviceLoss()) {
+        monitored_ = mtl4.get();
+        monitored_->enableDeviceLoss([](const WMTFailure &f) {
+          Logger::err(std::format(
+              "Metal 4: device removed code={} reason={} chunk={} split={} present={} expected={} reached={} gpu={}..{} "
+              "timeout={} (DXMT_MTL4_DEVICE_LOSS=1)", f.code,
+              f.ignored ? "SubmissionsIgnored" : f.page_fault ? "PageFault" : f.timeout ? "no-progress" :
+              f.code == -1 ? "open" : "error", f.seq, f.split, f.present, f.expected, f.reached, f.start, f.end, f.timeout
+          ));
+        });
+        Logger::info("Metal 4: watching for device loss (DXMT_MTL4_DEVICE_LOSS=1)");
+      }
       submission_ = std::make_unique<Metal4Submission>(std::move(mtl4), event); // gw2 (#78)
       metal4_ = true;
       // gw2 (#204): the allocator policy in effect

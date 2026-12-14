@@ -38,6 +38,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -88,7 +89,7 @@ public:
 
   // Blocks until every commit of chunk `seq` completed (Metal 4: and its completion event reached
   // `completion_value`); `timing`: read the GPU times where that costs (Metal 3, DXMT_STATS)
-  virtual CompletedChunk wait(uint64_t seq, uint64_t completion_value, bool timing) = 0;
+  virtual std::optional<CompletedChunk> wait(uint64_t seq, uint64_t completion_value, bool timing) = 0;
   // After the report and the chunk's own reset and holds: takes the token back and releases what the
   // submission keeps of the chunk (retireChunk). gw2 (#91): false: refused (not this submission's
   // token, or not its last wait's: empty, another queue's, repeated; gw2 #113: or retireWaited() retired
@@ -163,7 +164,7 @@ public:
   void signalEvent(WMT::Event event, uint64_t value) override;
   void encode(uint64_t seq, ChunkEncoder &encoder) override;
   void commit(uint64_t seq) override;
-  CompletedChunk wait(uint64_t seq, uint64_t completion_value, bool timing) override;
+  std::optional<CompletedChunk> wait(uint64_t seq, uint64_t completion_value, bool timing) override;
   gw2::DrainedQueue drain() override;
 
 private:
@@ -194,7 +195,7 @@ public:
   void signalEvent(WMT::Event event, uint64_t value) override;
   void encode(uint64_t seq, ChunkEncoder &encoder) override;
   void commit(uint64_t seq) override;
-  CompletedChunk wait(uint64_t seq, uint64_t completion_value, bool timing) override;
+  std::optional<CompletedChunk> wait(uint64_t seq, uint64_t completion_value, bool timing) override;
   gw2::DrainedQueue drain() override;
 
 private:

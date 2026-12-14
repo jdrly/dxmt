@@ -253,6 +253,8 @@ WMT_RESERVED(202, "#277: was the call of DXMT_MTL4_PRESENT=done (#242)")
 /* gw2 (#375): DXMT_MTL4_RESIDENCY_AUDIT asks Metal which residency sets hold what a commit names */
 WMT_CALL(203, MTL4Audit_check, _MTL4Audit_check)
 
+WMT_CALL(204, MTL4ObservePresent, _MTL4ObservePresent)
+
 /* clang-format on */
 
 #undef WMT_CALL

@@ -452,7 +452,16 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
     }
 
     initialize(std::move(allocation));
-    initializer.wait(initializer.flushToWait());
+    if (auto *loss = pDevice->GetDXMTDevice().queue().deviceLoss()) { // gw2 (#374)
+      auto value = initializer.flushToWait();
+      WMT::SharedEvent event{initializer.event().handle};
+      if (!loss->wait(0, value, [&](uint64_t &reached) {
+            reached = event.signaledValue();
+            return reached >= value || event.waitUntilSignaledValue(value, 10);
+          }))
+        return DXGI_ERROR_DEVICE_REMOVED;
+    } else
+      initializer.wait(initializer.flushToWait());
     *ppTexture = reinterpret_cast<typename tag::COM_IMPL *>(
         ref(new DeviceTexture<tag>(&finalDesc, std::move(texture), create.hResource,
                                    create.hGlobalShare, std::move(keyed_mutex), pDevice))

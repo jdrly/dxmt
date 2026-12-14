@@ -53,6 +53,7 @@
 
 #import <Metal/Metal.h>
 #include <atomic>
+#include <cstdlib>
 #include <chrono>
 #include <cstdio>
 #include <thread>
@@ -329,7 +330,7 @@ run(const char *backend, Mtl4Queue *mtl4, ChunkSubmission &sub, WMT::CommandQueu
       while (committed.load(std::memory_order_acquire) < seq)
         std::this_thread::yield();
       auto &shape = shapeOf(seq);
-      auto completed = sub.wait(seq, values[seq], shape.timing);
+      auto completed = sub.wait(seq, values[seq], shape.timing).value();
       auto records = completed.records();
       size_t want = metal4 ? (shape.work ? shape.splits + 1 : 0) : shape.splits + 1;
       CHECK(completed.seq() == seq, "%s %s: token for chunk %llu", backend, shape.name, (unsigned long long)completed.seq());
@@ -392,6 +393,8 @@ run(const char *backend, Mtl4Queue *mtl4, ChunkSubmission &sub, WMT::CommandQueu
             "%s: the encoder got the wrong backend's target", backend);
       // flushCommands' end: the chunk's completion signal (Metal 3: in its last buffer; Metal 4 at the
       // queue, after what the encoding committed)
+      if (mtl4 && mtl4->loss())
+        mtl4->trackCompletion(completion, seq, values[seq]);
       sub.signalEvent(completion, values[seq]);
       if (!metal4) {
         g_uncommitted = chunks.last[seq % kRing].handle;
@@ -506,7 +509,7 @@ struct ScriptedSubmission final : ChunkSubmission {
     contract += seq != begun;
     committed = seq;
   }
-  CompletedChunk
+  std::optional<CompletedChunk>
   wait(uint64_t seq, uint64_t, bool) override {
     contract += seq != retired + 1 || seq > committed;
     waited = seq;
@@ -604,7 +607,7 @@ scripted() {
     sub.commit(seq);
     if (seq > kScripted)
       continue; // committed, never waited for: drain()
-    auto completed = sub.wait(seq, 0, true);
+    auto completed = sub.wait(seq, 0, true).value();
     gw2::reportCompletedChunk(completed.records(), completed.order(), true, throttle, sink);
     // gw2 (#91): another issuer's token, and the right one twice: only the first of its own is taken
     CHECK(!sub.retire(foreign.token(seq)), "scripted: retire() took another issuer's token");
@@ -652,8 +655,8 @@ scriptedStaleToken() {
     sub.encode(seq, encoder);
     sub.commit(seq);
   }
-  auto stale = sub.wait(1, 0, false);
-  auto last = sub.wait(2, 0, false);
+  auto stale = sub.wait(1, 0, false).value();
+  auto last = sub.wait(2, 0, false).value();
   int contract = sub.contract; // the second wait broke the in-order contract on purpose
   CHECK(sub.issued(stale) && stale.seq() == 1, "stale token: chunk 1's token isn't the adapter's");
   CHECK(!sub.retire(std::move(stale)), "stale token: retire() took chunk 1's token after chunk 2's wait");
@@ -681,7 +684,7 @@ scriptedRetireWaited() {
     sub.begin(seq);
     sub.encode(seq, encoder);
     sub.commit(seq);
-    auto completed = sub.wait(seq, 0, false);
+    auto completed = sub.wait(seq, 0, false).value();
     if (seq == 2) {
       auto taken = std::move(completed); // the injected bug: the token is gone before the retirement
       CHECK(!sub.retire(std::move(completed)) && sub.retired == 1, "retireWaited: an empty token retired chunk 2");
@@ -725,7 +728,7 @@ scriptedRetireStep() {
   uint64_t committed = 4;
   int error_lines = 0, info_lines = 0;
   for (uint64_t internal_seq = 1; internal_seq <= committed; internal_seq++) {
-    auto completed = sub.wait(internal_seq, 0, false);
+    auto completed = sub.wait(internal_seq, 0, false).value();
     if (internal_seq == 2 || internal_seq == 4)
       auto taken = std::move(completed); // the injected bug: the token is gone before the retirement
     auto step = gw2::retireStep(ledger, sub, internal_seq, std::move(completed), true);
@@ -808,6 +811,8 @@ main() {
         return 1;
       Chunks chunks;
       Mtl4Queue *mtl4 = queue.get();
+      if (auto *v = getenv("DXMT_MTL4_DEVICE_LOSS"); v && std::string(v) == "1")
+        queue->enableDeviceLoss([](const WMTFailure &) { std::abort(); });
       Metal4Submission metal4(std::move(queue), completion);
       run("Metal 4", mtl4, metal4, WMT::CommandQueue{}, chunks, mtl_device, completion);
     }

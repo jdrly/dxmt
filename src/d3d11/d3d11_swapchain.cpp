@@ -317,6 +317,7 @@ public:
                                  pDevice->GetDXMTDevice().queue().cmd_library,
                                  scale_factor, desc_.SampleDesc.Count));
 
+    presenter->gw2_loss = pDevice->GetDXMTDevice().queue().deviceLoss(); // gw2 (#374)
     frame_latency = kSwapchainLatency;
     present_semaphore_ = CreateSemaphore(nullptr, frame_latency,
                                          DXGI_MAX_SWAP_CHAIN_BUFFERS, nullptr);
@@ -324,6 +325,8 @@ public:
     // without this flag, there is still a DXGIDevice level of frame latency control
     if (desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) {
       frame_latency_fence_ = std::make_unique<CpuFence>();
+      if (presenter->gw2_loss) // gw2 (#374)
+        presenter->gw2_loss->latency(present_semaphore_, [](void *h) { ReleaseSemaphore(h, 1, nullptr); });
     }
 
     if (desc_.Width == 0 || desc_.Height == 0) {
@@ -375,13 +378,25 @@ public:
       EnterFullscreenMode(nullptr);
   };
 
+  bool gw2Quarantine() override { // gw2 (#374)
+    auto &queue = device_->GetDXMTDevice().queue();
+    if (!queue.deviceLoss())
+      return false;
+    if (this_thread::isInModuleDetachment())
+      return true;
+    device_context_->WaitUntilGPUIdle();
+    return queue.removed();
+  }
+
   ~MTLD3D11SwapChain() {
     // gw2 (#391): port of athei 7fe7e38: during DLL detach at process exit the command queue's
     // threads are already gone, so nothing would signal the wait
-    if (!this_thread::isInModuleDetachment())
+    if (!this_thread::isInModuleDetachment() && !device_->GetDXMTDevice().queue().deviceLoss()) // gw2 (#374)
       device_context_->WaitUntilGPUIdle();
     WMT::ReleaseMetalView(native_view_);
     native_view_ = {};
+    if (presenter->gw2_loss) // gw2 (#374)
+      presenter->gw2_loss->latency(present_semaphore_, nullptr);
     CloseHandle(present_semaphore_);
   };
 
@@ -663,6 +678,8 @@ public:
                            (UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT Format,
                             UINT flags),
                            (BufferCount, Width, Height, Format, flags)) {
+    if (device_->GetDXMTDevice().queue().removed()) // gw2 (#374)
+      return DXGI_ERROR_DEVICE_REMOVED;
     /* BufferCount ignored */
     if (Width == 0 || Height == 0) {
       wsi::getWindowSize(hWnd, &desc_.Width, &desc_.Height);
@@ -687,6 +704,8 @@ public:
 
     ApplyLayerProps();
 
+    if (device_->GetDXMTDevice().queue().removed()) // gw2 (#374)
+      return DXGI_ERROR_DEVICE_REMOVED;
     backbuffer_desc_.Format = desc_.Format;
 
     backbuffer_ = nullptr;
@@ -911,7 +930,8 @@ public:
   SyncFrameState SyncFrame(uint64_t current_frame_id) {
     if (frame_latency_fence_) {
       if (current_frame_id > frame_latency)
-        frame_latency_fence_->wait(current_frame_id - frame_latency);
+        gw2::DeviceLoss::waitFence(device_->GetDXMTDevice().queue().deviceLoss(), *frame_latency_fence_,
+                                   current_frame_id - frame_latency); // gw2 (#374)
       return SyncFrameState(current_frame_id, frame_latency_fence_.get());
     }
     return SyncFrameState();
@@ -922,6 +942,8 @@ public:
                            (UINT SyncInterval, UINT PresentFlags,
                             const DXGI_PRESENT_PARAMETERS *pPresentParameters),
                            (SyncInterval, PresentFlags, pPresentParameters)) {
+    if (device_->GetDXMTDevice().queue().removed()) // gw2 (#374)
+      return DXGI_ERROR_DEVICE_REMOVED;
     if (SyncInterval > 4)
       return DXGI_ERROR_INVALID_CALL;
 
@@ -950,12 +972,16 @@ public:
 
     std::unique_lock<d3d11_device_mutex> lock(device_->mutex);
 
+    if (device_->GetDXMTDevice().queue().removed()) // gw2 (#374)
+      return DXGI_ERROR_DEVICE_REMOVED;
     device_context_->PrepareFlush();
     if (hr == DXGI_STATUS_OCCLUDED) {
       // flush commands without presenting
       gw2::CommitWhyScope gw2_why(device_->GetDXMTDevice().queue().gw2_commit_why, gw2::CommitWhy::Present); // gw2 (#4)
       device_context_->Commit();
       PresentEnd(gw2_present_t0, 0);
+      if (device_->GetDXMTDevice().queue().removed()) // gw2 (#374)
+        return DXGI_ERROR_DEVICE_REMOVED;
       return hr;
     }
 
@@ -1024,6 +1050,8 @@ public:
     cmd_queue.PresentBoundary();
     PresentEnd(gw2_present_t0, gw2_wait_t0);
 
+    if (cmd_queue.removed()) // gw2 (#374)
+      return DXGI_ERROR_DEVICE_REMOVED;
     return hr;
   };
 
@@ -1810,6 +1838,8 @@ public:
     auto target_color_space = ConvertColorSpace(ColorSpace, LayerSupportEDR());
     if (presenter->changeLayerColorSpace(target_color_space))
       device_context_->WaitUntilGPUIdle();
+    if (device_->GetDXMTDevice().queue().removed()) // gw2 (#374)
+      return DXGI_ERROR_DEVICE_REMOVED;
     colorspace_ = ColorSpace;
     return S_OK;
   }
