@@ -3,17 +3,21 @@
 # meson/ninja builds, so a pull request or local rebuild compiles only what changed.
 #
 #   ccache.zsh setup <name> <cross file>...
-#       CI mode: put ccache in front of the C and C++ compilers the cross files name (a directory of
-#       links, $CCACHE_LINKS, which the Build step puts ahead of PATH), write the cache's settings
-#       to $GITHUB_ENV, ccache's directory to $GITHUB_PATH and the cache's keys to $GITHUB_OUTPUT
-#       (prefix, key)
+#       CI mode: requires the pinned $PWD/toolchains/ccache/ccache binary; puts ccache in front of
+#       the C and C++ compilers the cross files name (a directory of links, $CCACHE_LINKS, which the
+#       Build step puts ahead of PATH), writes the cache's settings to $GITHUB_ENV, ccache's
+#       directory to $GITHUB_PATH and the cache's keys to $GITHUB_OUTPUT (prefix, key)
 #   ccache.zsh local [cross file...]
-#       Local mode (#401): print shell exports for a shared host cache under
-#       ${GW2_ON_MAC_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/gw2-on-mac}/ccache (10G max,
-#       CCACHE_BASEDIR=$PWD, CCACHE_NOHASHDIR=true) with compiler symlinks ahead of PATH.
-#       Use as: eval "$(.github/gw2/ccache.zsh local [build-win64.txt ...])"
-#       Falls back gracefully (no-op) if ccache is not installed. DXMT's meson.build defines no
-#       precompiled headers (cpp_pch/c_pch), so no PCH override is required.
+#       Local mode (#401): prefers system ccache on PATH and prints shell exports for a shared host
+#       cache under ${GW2_ON_MAC_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/gw2-on-mac}/ccache (10G max,
+#       CCACHE_BASEDIR=$PWD, CCACHE_NOHASHDIR=true, CCACHE_SLOPPINESS=time_macros) with compiler
+#       symlinks ahead of PATH. Use as:
+#         eval "$(.github/gw2/ccache.zsh local [build-win64.txt ...])"
+#       Re-run eval if you switch worktrees in the same shell so CCACHE_BASEDIR tracks $PWD.
+#       Exports CCACHE_DEPEND=1 whenever an arm64ec cross file is in play (explicit or via default
+#       build-*.txt) because clang refuses -marm64x with -E (ADR 0016); pass a specific non-arm64ec
+#       cross file (e.g. build-win64.txt) to omit it. Falls back cleanly (no-op) if ccache is not
+#       installed. DXMT's meson.build defines no precompiled headers (cpp_pch/c_pch).
 #   ccache.zsh stats
 #       print the host's core count, this run's hits and misses (ccache's statistics log,
 #       $CCACHE_STATSLOG: the counters inside a restored cache are those of the push that saved it;
@@ -33,22 +37,22 @@
 emulate -L zsh
 setopt err_exit pipe_fail no_unset
 
-ccache=""
-if [[ -x $PWD/toolchains/ccache/ccache ]]; then
-  ccache=$PWD/toolchains/ccache/ccache
-elif (( $+commands[ccache] )); then
-  ccache=$commands[ccache]
-fi
+ci_ccache=$PWD/toolchains/ccache/ccache
 
-require_ccache() {
-  if [[ -z $ccache ]]; then
-    print -u2 "ccache.zsh: ccache not found at $PWD/toolchains/ccache/ccache or on PATH"
-    exit 1
+resolve_local_ccache() {
+  if (( $+commands[ccache] )); then
+    print -r -- "$commands[ccache]"
+  elif [[ -x $ci_ccache ]]; then
+    print -r -- "$ci_ccache"
   fi
 }
 
 setup() {
-  require_ccache
+  local ccache=$ci_ccache
+  if [[ ! -x $ccache ]]; then
+    print -u2 "ccache.zsh: pinned CI ccache not found at $ccache"
+    exit 1
+  fi
   local name=$1 links=$RUNNER_TEMP/ccache-links cc id
   shift
   local -a compilers
@@ -95,6 +99,8 @@ setup() {
 }
 
 local_setup() {
+  local ccache
+  ccache=$(resolve_local_ccache)
   if [[ -z $ccache ]]; then
     print -u2 "ccache.zsh: ccache not found on PATH; continuing without compiler cache"
     return 0
@@ -104,17 +110,15 @@ local_setup() {
   local cache_dir=${CCACHE_DIR:-$cache_base/ccache}
   local links=${CCACHE_LINKS:-$cache_base/ccache-links}
   local maxsize=${CCACHE_MAXSIZE:-10G}
-  local sloppiness=${CCACHE_SLOPPINESS:-pch_defines,time_macros,include_file_mtime,include_file_ctime}
+  local sloppiness=${CCACHE_SLOPPINESS:-time_macros}
   local compilercheck=${CCACHE_COMPILERCHECK:-%compiler% --version}
   local need_depend=0
 
   mkdir -p "$cache_dir" "$links"
 
   local -a cross_files compilers unique_compilers
-  local explicit_cross=0
   if (( $# )); then
     cross_files=("$@")
-    explicit_cross=1
   else
     cross_files=(build-*.txt(N))
   fi
@@ -125,7 +129,7 @@ local_setup() {
       print -u2 "ccache.zsh: cross file not readable: $f"
       exit 1
     fi
-    (( explicit_cross )) && [[ ${f:t} == *arm64ec* ]] && need_depend=1
+    [[ ${f:t} == *arm64ec* ]] && need_depend=1
   done
 
   if (( ${#cross_files} )); then
@@ -135,8 +139,9 @@ local_setup() {
   unique_compilers=(${(u)compilers})
 
   # Find each compiler outside $links (and not already pointing to ccache) before linking.
-  local cc d cand
+  local cc d cand link
   local -a clean_path
+  local -A active_links
   for d in $path; do
     [[ -n $d && $d != "$links" ]] && clean_path+=("$d")
   done
@@ -147,9 +152,17 @@ local_setup() {
       cand=$d/$cc
       if [[ -x $cand && ! -d $cand && ${cand:A} != ${ccache:A} ]]; then
         ln -sf "$ccache" "$links/$cc"
+        active_links[$cc]=1
         break
       fi
     done
+  done
+
+  # Prune stale symlinks left behind by earlier runs or uninstalled compilers.
+  for link in "$links"/*(N@); do
+    if (( ! $+active_links[${link:t}] )) || [[ ! -e $link ]]; then
+      rm -f "$link"
+    fi
   done
 
   print -r -- "export CCACHE_DIR=${(q+)cache_dir}"
@@ -167,7 +180,16 @@ local_setup() {
 }
 
 stats() {
-  require_ccache
+  local ccache
+  if [[ -x $ci_ccache ]]; then
+    ccache=$ci_ccache
+  else
+    ccache=$(resolve_local_ccache)
+  fi
+  if [[ -z $ccache ]]; then
+    print -u2 "ccache.zsh: ccache not found at $ci_ccache or on PATH"
+    exit 1
+  fi
   local log cache_dir
   cache_dir=${CCACHE_DIR:-${GW2_ON_MAC_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/gw2-on-mac}/ccache}
   print -r -- "cores: $(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || print ?)"
@@ -179,7 +201,9 @@ stats() {
   else
     CCACHE_DIR=$cache_dir "$ccache" --show-stats
   fi
-  [[ -d $cache_dir ]] && du -sh "$cache_dir"
+  if [[ -d $cache_dir ]]; then
+    du -sh "$cache_dir"
+  fi
 }
 
 case ${1:-} in

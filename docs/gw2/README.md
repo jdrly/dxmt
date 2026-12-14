@@ -1158,9 +1158,12 @@ so only the first run after a version change builds LLVM (about 25 minutes per a
   from the `-MD` file the compile writes instead. That file holds the ARM64EC half's headers only, so
   a header that only the AArch64 half includes goes unhashed (ADR 0016).
   For local builds outside GitHub Actions (#401), `eval "$(.github/gw2/ccache.zsh local [cross file...])"`
-  uses system `ccache` with a shared host cache at `${GW2_ON_MAC_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/gw2-on-mac}/ccache`
-  (`CCACHE_MAXSIZE=10G`, `CCACHE_BASEDIR=$PWD`, `CCACHE_NOHASHDIR=true`), falling back cleanly when
-  `ccache` is absent.
+  uses system `ccache` with a shared host cache at
+  `${GW2_ON_MAC_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/gw2-on-mac}/ccache` (`CCACHE_MAXSIZE=10G`,
+  `CCACHE_BASEDIR=$PWD`, `CCACHE_NOHASHDIR=true`, `CCACHE_SLOPPINESS=time_macros`), falling back
+  cleanly when `ccache` is absent. When `build-arm64ec.txt` is passed or picked up by default, it
+  exports `CCACHE_DEPEND=1` for that shell (which also covers any x86 tree built in the same shell;
+  pass `build-win64.txt` explicitly to omit it).
 - **Lint**: actionlint on the workflow (`.github/actionlint.yaml` names the `xcode-27` label it doesn't
   know yet).
 - **Artifact** `dxmt-<commit>`: the build as `build-dxmt.zsh` stages it (`x86_64-windows`,
@@ -1238,17 +1241,19 @@ whether the arm64 build should take the engine's floor too.
 
 ## Native tests
 
-`tests/gw2/run.zsh [pure|metal|display|all] [--scope auto|<area>,...|full] [--base <ref>] [--filter <glob>]... [--list] [--build-only] [--meson <build dir>]` (X1, #401) builds and runs
-registered tests under `tests/gw2/`, on the Mac, with no Wine and no game. The CI runs it too
+`tests/gw2/run.zsh [pure|metal|display|all] [--scope auto|<area>,...|full] [--base <ref>]`
+`(also [--filter <glob>]... [--list] [--build-only] [--meson <build dir>])` (X1, #401) builds and
+runs registered tests under `tests/gw2/`, on the Mac, with no Wine and no game. The CI runs it too
 ([CI](#ci)). `--scope auto` classifies `git diff --name-only <base>...HEAD` (default base
-`origin/gw2-on-mac`) plus working-tree edits to run only touched tests, falling back to `full` for
-core headers, `run.zsh`, `tests/gw2/shim/`, or unknown paths; `--scope <area>[,...]` selects named
-subsystems, `--filter <glob>` narrows by test name (repeatable), and `--list` prints the selection
-without building. When `ccache` is on `PATH` (unless `GW2_TEST_NO_CCACHE=1`), `run.zsh` wraps the
-compilers through `$T/ccache-bin` using the shared host cache at
+`origin/gw2-on-mac`) plus working-tree edits via each test's `gw2-build` sources and transitive
+`#include` graph, falling back to `full` for core headers (`src/winemetal/*.h`, `include/*`),
+`run.zsh`, `tests/gw2/shim/`, or unmatched paths; `--scope <area>[,...]` selects named subsystems,
+`--filter <glob>` narrows by test name (repeatable), and `--list` prints the selection without
+building. When `ccache` is on `PATH` (unless `GW2_TEST_NO_CCACHE=1` or `CCACHE_DISABLE` is set),
+`run.zsh` wraps the compilers through `$T/ccache-bin` using the shared host cache at
 `${GW2_ON_MAC_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/gw2-on-mac}/ccache`, splits compile-and-link
-test commands into per-source `ccache -c` calls plus a link step, and prints a `ccache:` hit/miss
-summary line after the build phase. A test registers in its header: `// gw2-test: pure` (no Metal device), `metal` (a Metal
+test commands into per-source `ccache -c` calls plus a link step (with `dsymutil` for `-g` on
+macOS), and prints a `ccache:` hit/miss summary line after the build phase. A test registers in its header: `// gw2-test: pure` (no Metal device), `metal` (a Metal
 device; `run.zsh metal` is the Mac run in
 [CONTRIBUTING](../../.github/CONTRIBUTING.md#the-mac-run)), or `display` (a full-screen window in a GUI session; run only by name, never by `all`). `--build-only`
 builds the selected tests and runs none. Then come one or more `// gw2-build:` lines (zsh, from the

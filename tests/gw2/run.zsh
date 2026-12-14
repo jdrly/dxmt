@@ -28,8 +28,9 @@
 # Selection (#401):
 #   --scope full               default: run every registered test of the chosen kind
 #   --scope auto               classify changed files (git diff --name-only <base>...HEAD plus
-#                              working-tree edits) and run only touched tests; falls back to full
-#                              for core headers, runner/shim edits, or unknown paths
+#                              working-tree edits) via each test's gw2-build sources and transitive
+#                              #include graph; falls back to full for core headers (src/winemetal/*.h,
+#                              include/*), runner/shim edits, or unmatched paths
 #   --scope <area>[,<area>...] run tests for one or more areas (repeatable):
 #                              bridge, cache, visibility, mtl4, residency, present, stats, compile,
 #                              submission, deps, context, switches, util
@@ -37,11 +38,13 @@
 #   --filter <glob>            narrow to tests whose name matches any glob (repeatable)
 #
 # Shared host ccache (#401):
-#   When ccache is on PATH (and GW2_TEST_NO_CCACHE != 1 and CCACHE_DISABLE != 1), builds run through
-#   wrappers in $T/ccache-bin sharing ${GW2_ON_MAC_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/gw2-on-mac}/ccache
-#   (CCACHE_MAXSIZE=10G, CCACHE_BASEDIR=$PWD, CCACHE_NOHASHDIR=true). Compile-and-link commands are
-#   split into per-source `ccache -c` calls plus a link step so every translation unit is cached
-#   across runs and fresh worktrees without editing individual // gw2-build: headers.
+#   When ccache is on PATH (and GW2_TEST_NO_CCACHE != 1 and CCACHE_DISABLE is unset), builds run
+#   through wrappers in $T/ccache-bin sharing
+#   ${GW2_ON_MAC_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/gw2-on-mac}/ccache (CCACHE_MAXSIZE=10G,
+#   CCACHE_BASEDIR=$PWD, CCACHE_NOHASHDIR=true, CCACHE_SLOPPINESS=time_macros). Compile-and-link
+#   commands are split into per-source `ccache -c` calls plus a link step (with dsymutil for -g on
+#   macOS) so every translation unit is cached across runs and fresh worktrees without editing
+#   individual // gw2-build: headers.
 #
 # The runner's directory is GW2_TEST_DIR, or a new one under $TMPDIR; it's kept for the logs.
 #
@@ -109,10 +112,10 @@ done
 typeset -A AREA_TESTS
 AREA_TESTS=(
   bridge     "bridge_manifest_test visibility_slots_test cache_dir_test cache_enumerate_test autorelease_count_test shared_event_listener_test mtl4_bridge_test mtl4fx_test presenter_layer_alpha_test presenter_layer_set_test chunk_submission_test mtl4_queue_test paired_replay_test fence_relay_test residency_audit_test serialize_test present_section_test"
-  cache      "cache_dir_test cache_enumerate_test warm_use_test"
-  visibility "visibility_slots_test"
+  cache      "cache_dir_test cache_enumerate_test warm_use_test autorelease_count_test chunk_submission_test fence_relay_test mtl4_queue_test paired_replay_test presenter_layer_alpha_test presenter_layer_set_test residency_audit_test serialize_test"
+  visibility "visibility_slots_test shared_event_listener_test autorelease_count_test chunk_submission_test fence_relay_test mtl4_queue_test paired_replay_test presenter_layer_alpha_test presenter_layer_set_test residency_audit_test serialize_test"
   mtl4       "mtl4_bridge_test mtl4_queue_test mtl4_specialize_test mtl4fx_test paired_replay_test fence_relay_test serialize_test chunk_submission_test residency_audit_test presenter_layer_set_test presenter_layer_alpha_test switches_test"
-  residency  "residency_audit_test rename_trim_test switches_test"
+  residency  "residency_audit_test rename_trim_test emit_window_test switches_test"
   present    "present_section_test present_choice_test shown_wait_test layer_poll_test cadence_test presenter_layer_alpha_test presenter_layer_set_test dependency_compression_test switches_test present_cursor_test"
   stats      "api_thread_test create_line_test update_scope_test present_section_test rename_trim_test d24_bias_count_test rp_loadstore_count_test setter_count_test getdata_flush_test subsample_dxbc_test switches_test"
   compile    "compile_service_test compile_service_stop_test pipeline_recipe_test warm_test warm_use_test"
@@ -138,6 +141,95 @@ add_area_tests() {
   for t in ${=AREA_TESTS[$area]}; do
     SCOPED_SET[$t]=1
   done
+}
+
+# Resolve changed src/ files to every registered test whose gw2-build sources, runtime-read src/
+# files, or transitive #include graph reaches them. Emits "TEST <name>" lines, or "FALLBACK <path>"
+# if any changed src/ file is not covered by any test.
+resolve_src_deps() {
+  python3 -I - "$@" <<'PY'
+import glob, os, re, sys
+from collections import defaultdict
+
+changed = sys.argv[1:]
+if not changed:
+    sys.exit(0)
+
+# Read winemetal_unix_src once so every U=(...) bridge test gets the exact unix sources.
+unix_srcs = []
+meson_unix = "src/winemetal/unix/meson.build"
+if os.path.exists(meson_unix):
+    m = re.search(r"^winemetal_unix_src\s*=\s*files\((.*?)\)", open(meson_unix).read(), re.M | re.S)
+    if m:
+        for fn in re.findall(r"'([a-z0-9_]+\.c)'", m.group(1)):
+            unix_srcs.append(f"src/winemetal/unix/{fn}")
+
+src_by_basename = defaultdict(list)
+for root, _, files in os.walk("src"):
+    for fn in files:
+        src_by_basename[fn].append(os.path.join(root, fn))
+
+include_re = re.compile(r'^\s*#\s*include\s*["<]([^">]+)[">]', re.M)
+include_cache = {}
+def get_includes(path):
+    res = include_cache.get(path)
+    if res is None:
+        try:
+            res = include_re.findall(open(path, errors="ignore").read())
+        except OSError:
+            res = []
+        include_cache[path] = res
+    return res
+
+file_to_tests = defaultdict(set)
+for tp in sorted(glob.glob("tests/gw2/*_test.*")):
+    txt = open(tp, errors="ignore").read()
+    if not re.search(r"^// gw2-test:\s*[a-z]+", txt, re.M):
+        continue
+    tname = os.path.splitext(os.path.basename(tp))[0]
+    builds = "\n".join(re.findall(r"^// gw2-build:\s*(.*)", txt, re.M))
+    queue = [tp]
+    for m in re.findall(r"src/[a-zA-Z0-9_./-]+\.(?:cpp|cc|cxx|mm|hpp|metal|c|m|h)\b", builds):
+        if os.path.exists(m):
+            queue.append(m)
+    if "winemetal_unix_src" in builds:
+        queue.extend(unix_srcs)
+    # Runtime-loaded files referenced in non-comment string literals (e.g. dxmt_command.metal).
+    for line in txt.splitlines():
+        s = line.lstrip()
+        if s.startswith("//"):
+            continue
+        for m in re.findall(r'"/?(src/[a-zA-Z0-9_./-]+\.(?:cpp|cc|cxx|mm|hpp|metal|c|m|h))"', line):
+            if os.path.exists(m):
+                queue.append(m)
+    seen = set()
+    while queue:
+        cur = queue.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        if cur.startswith("src/"):
+            file_to_tests[cur].add(tname)
+        for inc in get_includes(cur):
+            cand = os.path.normpath(os.path.join(os.path.dirname(cur), inc))
+            if cand.startswith("src/") and os.path.exists(cand):
+                queue.append(cand)
+            else:
+                for p in src_by_basename.get(os.path.basename(inc), ()):
+                    if p.endswith("/" + inc) or p == inc:
+                        queue.append(p)
+
+selected = set()
+for f in changed:
+    tests = file_to_tests.get(f)
+    if not tests:
+        print(f"FALLBACK {f}")
+        sys.exit(0)
+    selected.update(tests)
+
+for t in sorted(selected):
+    print(f"TEST {t}")
+PY
 }
 
 classify_diff() {
@@ -169,7 +261,7 @@ classify_diff() {
   diff_staged=$(git diff --cached --name-only 2>/dev/null || true)
   diff_untracked=$(git ls-files --others --exclude-standard -- src tests/gw2 2>/dev/null || true)
 
-  local -a raw_files changed
+  local -a raw_files changed src_changed
   local line
   raw_files=(${(f)"$(
     printf '%s\n%s\n%s\n%s\n' "$diff_branch" "$diff_wt" "$diff_staged" "$diff_untracked" |
@@ -185,117 +277,38 @@ classify_diff() {
     return 0
   fi
 
-  local f t fallback_reason=""
+  local f fallback_reason=""
   for f in $changed; do
     case $f in
+      docs/*|*.md|.github/*)
+        ;;
       tests/gw2/*_test.*)
         SCOPED_SET[${f:t:r}]=1
         ;;
       tests/gw2/warm_use_db.m)
         SCOPED_SET[warm_use_test]=1
         ;;
-      tests/gw2/fixtures/present_cursor_test.plist)
+      tests/gw2/bridge_manifest_reject.zsh)
+        SCOPED_SET[bridge_manifest_test]=1
+        ;;
+      tests/gw2/present_cursor.zsh|tests/gw2/ws_sample_count.py|tests/gw2/fixtures/present_cursor_test.plist)
         SCOPED_SET[present_cursor_test]=1
         ;;
-      tests/gw2/run.zsh|tests/gw2/shim/*)
+      tests/gw2/stagecache_bench.m|tests/gw2/clock_bench.cpp|tests/gw2/clock_bench.zsh|tests/gw2/airconv_gs_vertex.zsh|tests/gw2/bridge_native_smoke.c|tests/gw2/bridge_tables_dump.py)
+        ;;
+      tests/gw2/run.zsh|tests/gw2/shim/*|tests/gw2/*)
         fallback_reason=$f
         break
         ;;
-      tests/gw2/*.zsh|tests/gw2/*.py|tests/gw2/stagecache_bench.m|tests/gw2/clock_bench.cpp|tests/gw2/bridge_native_smoke.c)
+      src/winemetal/unix/*)
+        src_changed+=("$f")
         ;;
-      docs/*|*.md|.github/*)
+      src/winemetal/*.h|src/winemetal/*.hpp|include/*)
+        fallback_reason=$f
+        break
         ;;
-      src/winemetal/unix/cache.c|src/winemetal/unix/cache_dir.h|src/dxmt/dxmt_gw2_cache_dir.*)
-        add_area_tests cache
-        ;;
-      src/winemetal/unix/visibility_slots.h)
-        add_area_tests visibility
-        ;;
-      src/winemetal/*)
-        add_area_tests bridge
-        ;;
-      src/dxmt/dxmt_gw2_stats.cpp)
-        for t in api_thread_test create_line_test update_scope_test present_section_test rename_trim_test subsample_dxbc_test warm_test warm_use_test; do
-          SCOPED_SET[$t]=1
-        done
-        ;;
-      src/dxmt/dxmt_gw2_stats.*)
-        for t in api_thread_test create_line_test update_scope_test present_section_test rename_trim_test subsample_dxbc_test warm_test warm_use_test chunk_submission_test fence_relay_test mtl4_queue_test paired_replay_test presenter_layer_alpha_test presenter_layer_set_test residency_audit_test serialize_test; do
-          SCOPED_SET[$t]=1
-        done
-        ;;
-      src/dxmt/dxmt_gw2_map*|src/dxmt/dxmt_dynamic.*|src/dxmt/dxmt_allocation.*|src/dxmt/dxmt_staging.*)
-        for t in update_scope_test rename_trim_test api_thread_test present_section_test; do
-          SCOPED_SET[$t]=1
-        done
-        ;;
-      src/dxmt/dxmt_compile_service*)
-        for t in compile_service_test compile_service_stop_test warm_test warm_use_test; do
-          SCOPED_SET[$t]=1
-        done
-        ;;
-      src/dxmt/dxmt_compile_recipe*|src/dxmt/dxmt_gw2_recipe*)
-        for t in pipeline_recipe_test warm_test warm_use_test; do
-          SCOPED_SET[$t]=1
-        done
-        ;;
-      src/dxmt/dxmt_gw2_warm*|src/dxmt/dxmt_compile_results.hpp|src/dxmt/dxmt_gw2_compile*)
-        for t in warm_test warm_use_test compile_service_test; do
-          SCOPED_SET[$t]=1
-        done
-        ;;
-      src/dxmt/dxmt_gw2_switches*)
-        add_area_tests switches
-        ;;
-      src/dxmt/dxmt_gw2_mtl4_*|src/dxmt/dxmt_gw2_metal4*|src/dxmt/dxmt_gw2_serialize.hpp)
-        add_area_tests mtl4
-        ;;
-      src/dxmt/dxmt_gw2_residency*|src/dxmt/dxmt_gw2_audit_resident.hpp|src/dxmt/dxmt_residency.hpp)
-        add_area_tests residency
-        ;;
-      src/dxmt/dxmt_presenter.*|src/dxmt/dxmt_gw2_present.*|src/dxmt/dxmt_gw2_present_choice.hpp|src/dxmt/dxmt_gw2_shown_wait.hpp|src/dxmt/dxmt_gw2_layer_poll.hpp|src/dxmt/dxmt_gw2_cadence.hpp|src/dxmt/dxmt_command.metal|src/dxmt/dxmt_command_constants.hpp)
-        add_area_tests present
-        ;;
-      src/dxmt/dxmt_gw2_present_fences*|src/dxmt/dxmt_deptrack*|src/dxmt/dxmt_gw2_deps*)
-        add_area_tests deps
-        ;;
-      src/dxmt/dxmt_gw2_submission*|src/dxmt/dxmt_gw2_retirement*|src/dxmt/dxmt_gw2_completion*|src/dxmt/dxmt_gw2_commit_record*|src/dxmt/dxmt_gw2_lifetime*)
-        add_area_tests submission
-        ;;
-      src/dxmt/dxmt_gw2_cmds*)
-        SCOPED_SET[d24_bias_count_test]=1
-        SCOPED_SET[rp_loadstore_count_test]=1
-        ;;
-      src/dxmt/dxmt_gw2_setters*)
-        SCOPED_SET[setter_count_test]=1
-        ;;
-      src/dxmt/dxmt_gw2_timestamp*)
-        SCOPED_SET[getdata_flush_test]=1
-        ;;
-      src/dxmt/dxmt_gw2_subsample*)
-        SCOPED_SET[subsample_dxbc_test]=1
-        ;;
-      src/dxmt/dxmt_binding_set.hpp)
-        SCOPED_SET[binding_hazard_test]=1
-        SCOPED_SET[slot_walk_test]=1
-        ;;
-      src/dxmt/dxmt_texture_view_key.hpp)
-        SCOPED_SET[texture_view_key_test]=1
-        ;;
-      src/dxmt/dxmt_gw2_emit_window.hpp|src/dxmt/dxmt_command_list.hpp|src/dxmt/dxmt_ring_bump_allocator.hpp)
-        SCOPED_SET[emit_window_test]=1
-        SCOPED_SET[residency_audit_test]=1
-        ;;
-      src/util/com/*)
-        SCOPED_SET[com_assign_test]=1
-        ;;
-      src/util/log/*)
-        SCOPED_SET[log_split_test]=1
-        ;;
-      src/util/sha1/*)
-        for t in pipeline_recipe_test warm_test warm_use_test; do
-          SCOPED_SET[$t]=1
-        done
+      src/*)
+        src_changed+=("$f")
         ;;
       *)
         fallback_reason=$f
@@ -303,6 +316,30 @@ classify_diff() {
         ;;
     esac
   done
+
+  if [[ -z $fallback_reason ]] && (( ${#src_changed} )); then
+    if (( ! $+commands[python3] )); then
+      fallback_reason="python3 unavailable"
+    else
+      local dep_out
+      if ! dep_out=$(resolve_src_deps "${src_changed[@]}"); then
+        fallback_reason="dependency scan failed"
+      else
+        local -a dep_lines=(${(f)dep_out})
+        for line in $dep_lines; do
+          case $line in
+            FALLBACK\ *)
+              fallback_reason=${line#FALLBACK }
+              break
+              ;;
+            TEST\ *)
+              SCOPED_SET[${line#TEST }]=1
+              ;;
+          esac
+        done
+      fi
+    fi
+  fi
 
   if [[ -n $fallback_reason ]]; then
     SCOPE_ALL=1
@@ -379,9 +416,13 @@ if (( SCOPE_ACTIVE || ${#FILTERS} )); then
 fi
 
 if (( LIST_ONLY )); then
-  for name in $names; do
-    print -r -- "$name ($kinds[$name])"
-  done
+  if (( ${#names} == 0 )); then
+    print "no tests selected"
+  else
+    for name in $names; do
+      print -r -- "$name ($kinds[$name])"
+    done
+  fi
   exit 0
 fi
 
@@ -421,14 +462,14 @@ resolve_real_cc() {
   return 1
 }
 
-if (( ${#names} )) && [[ ${GW2_TEST_NO_CCACHE:-0} != 1 && ${CCACHE_DISABLE:-0} != 1 ]] && (( $+commands[ccache] )); then
+if (( ${#names} )) && [[ ${GW2_TEST_NO_CCACHE:-0} != 1 ]] && (( ! $+CCACHE_DISABLE )) && (( $+commands[ccache] )); then
   CCACHE_BIN=$commands[ccache]
   CACHE_BASE=${GW2_ON_MAC_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/gw2-on-mac}
   export CCACHE_DIR=${CCACHE_DIR:-$CACHE_BASE/ccache}
   export CCACHE_MAXSIZE=${CCACHE_MAXSIZE:-10G}
   export CCACHE_BASEDIR=$PWD
   export CCACHE_NOHASHDIR=true
-  export CCACHE_SLOPPINESS=${CCACHE_SLOPPINESS:-pch_defines,time_macros,include_file_mtime,include_file_ctime}
+  export CCACHE_SLOPPINESS=${CCACHE_SLOPPINESS:-time_macros}
   export CCACHE_COMPILERCHECK=${CCACHE_COMPILERCHECK:-%compiler% --version}
   mkdir -p "$CCACHE_DIR"
   rm -f "$CCACHE_LOG"
@@ -463,7 +504,7 @@ fi
 # Split compile-and-link commands into per-source `ccache -c` calls + a link step.
 typeset -a compile_args link_items sources source_langs
 typeset out="" cur_x="" next=""
-typeset -i i=1 argc=$# arch_count=0 unsupported=0
+typeset -i i=1 argc=$# arch_count=0 unsupported=0 has_debug=0
 while (( i <= argc )); do
   arg=$argv[i]
   case $arg in
@@ -521,7 +562,16 @@ while (( i <= argc )); do
       link_items+=("$arg")
       (( i += 1 ))
       ;;
-    -I*|-D*|-U*|-std=*|-O*|-g*|-W*|-f*|-pedantic*|-ansi|-w|-pipe)
+    -g0)
+      compile_args+=("$arg")
+      (( i += 1 ))
+      ;;
+    -g*)
+      has_debug=1
+      compile_args+=("$arg")
+      (( i += 1 ))
+      ;;
+    -I*|-D*|-U*|-std=*|-O*|-W*|-f*|-pedantic*|-ansi|-w|-pipe)
       compile_args+=("$arg")
       (( i += 1 ))
       ;;
@@ -574,6 +624,10 @@ for arg in "${link_items[@]}"; do
   fi
 done
 "$real_cc" "${final_link[@]}" || exit $?
+# Preserve file:line debug info for ASan/TSan reports on macOS before removing temp .o files.
+if (( has_debug )) && (( $+commands[dsymutil] )); then
+  dsymutil "$out" >/dev/null 2>&1 || true
+fi
 WRAP_EOF
   chmod +x "$T/ccache-bin/.gw2-ccache-wrap"
 
@@ -632,6 +686,8 @@ if (( ${#names} )); then
       }
     ' "$CCACHE_LOG"
   fi
+else
+  print "no tests selected"
 fi
 
 for name in $names; do
