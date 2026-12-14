@@ -24,6 +24,7 @@ public:
         shared_(pDesc->VertexShader->shared_results()), pBlendState(pDesc->BlendState),
         RasterizationEnabled(pDesc->RasterizationEnabled),
         SampleCount(pDesc->SampleCount) {
+    gw2_no_ds_ = pDesc->gw2_no_ds; // gw2 (#412)
     uint32_t unorm_output_reg_mask = 0;
     for (unsigned i = 0; i < num_rtvs; i++) {
       rtv_formats[i] = pDesc->ColorAttachmentFormats[i];
@@ -200,6 +201,7 @@ public:
     }
 
     compile::building(compile_job); // gw2 (#46, C1)
+    if (gw2_no_ds_) gw2::noDsPipelineBuilt(); // gw2 (#412)
     auto t0 = gw2::compileClock(); // gw2 (#5)
     state_ = compile::Metal3PipelineBuilder(device_->GetMTLDevice())
                  .build(recipe, vs.Function, PixelShader ? ps.Function : WMT::Function{}, err); // gw2 (C3)
@@ -249,6 +251,7 @@ private:
   IMTLD3D11BlendState *pBlendState;
   WMT::Reference<WMT::RenderPipelineState> state_;
   bool resident_ = false; // gw2 (#153)
+  bool gw2_no_ds_; // gw2 (#412)
   bool RasterizationEnabled;
   UINT SampleCount;
 };

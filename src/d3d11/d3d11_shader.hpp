@@ -244,6 +244,7 @@ struct SharedResults {
 
 class Shader {
 public:
+  uint8_t gw2_exports = 3; // gw2 (#412): unknown output signature
   virtual ~Shader() {};
   // gw2 (C4): the device's shared results while warming is on, else null
   virtual SharedResults *shared_results() { return nullptr; }

@@ -22,6 +22,7 @@ struct MTL_GRAPHICS_PIPELINE_DESC {
   UINT NumColorAttachments;
   WMTPixelFormat ColorAttachmentFormats[8];
   WMTPixelFormat DepthStencilFormat;
+  bool gw2_no_ds = false; // gw2 (#412): build attribution only
   WMTPrimitiveTopologyClass TopologyClass;
   bool RasterizationEnabled;
   uint8_t SampleCount;

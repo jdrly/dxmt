@@ -575,12 +575,14 @@ public:
     }
   }
 
+  uint8_t Gw2PlanesUsed() const final { return gw2_used_; } // gw2 (#412)
   virtual bool IsEnabled() {
     return desc_.DepthEnable || desc_.StencilEnable;
   }
 
 private:
   const D3D11_DEPTH_STENCIL_DESC desc_;
+  const uint8_t gw2_used_ = gw2::depthStencilPlanesUsed(desc_); // gw2 (#412)
   MTLD3D10DepthStencilState d3d10_;
   WMT::Reference<WMT::DepthStencilState> state_default_;
   WMT::Reference<WMT::DepthStencilState> state_stencil_disabled_;

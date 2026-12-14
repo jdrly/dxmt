@@ -376,7 +376,7 @@ ArgumentEncodingContext::encodeShaderResources(
               access<stage>(srv.texture, viewIdChecked, ResourceAccess::Read).gpuResourceID;
           encoded_buffer[arg.StructurePtrOffset + 1] = TextureMetadata(srv.texture->arrayLength(viewIdChecked), 0);
           makeResident<stage, kind>(srv.texture.ptr(), viewIdChecked);
-          // gw2 (#2): the pass's depth-stencil texture read as a shader resource (null unless DXMT_STATS)
+          // gw2 (#2): the pass's depth-stencil texture read as a shader resource (null unless tracking planes)
           if constexpr (stage != PipelineStage::Compute) {
             if (unlikely(srv.texture.ptr() == gw2_pass_depth_))
               gw2ReportDepthSrv(stage, arg.SM50BindingSlot, viewIdChecked);
@@ -750,7 +750,7 @@ ArgumentEncodingContext::startBlitPass() {
 
 void
 ArgumentEncodingContext::gw2NotePassDepth(Texture *texture, uint8_t dsv_readonly_flags) {
-  if (!gw2::statsEnabled())
+  if (!currentRenderEncoder()->gw2_ds.track) // gw2 (#412)
     return;
   gw2_pass_depth_ = texture;
   gw2_pass_dsv_readonly_ = dsv_readonly_flags;
@@ -766,6 +766,9 @@ ArgumentEncodingContext::gw2ReportDepthSrv(PipelineStage stage, unsigned slot, u
   static const char *const stage_names[] = {"vertex", "pixel", "geometry", "hull", "domain", "compute"};
   Texture *texture = gw2_pass_depth_;
   gw2_pass_depth_ = nullptr; // once per pass is enough
+  currentRenderEncoder()->gw2_ds_used |= 3; // gw2 (#412): SRV aliases the DSV
+  if (!gw2_enc_.on)
+    return;
   static std::mutex mutex;
   static std::set<Texture *> seen;
   static bool suppressed = false;
@@ -943,6 +946,7 @@ ArgumentEncodingContext::resolveRenderPassBarrier() {
   }
   // Individual barriers
   if (barrier_state.barrierSet & ~intrapass_barrier_control_bits_) {
+    currentRenderEncoder()->gw2_ds_used |= 3; // gw2 (#412): internal pipeline
     tile_barrier_cmd.dispatch();
     barrier_state.barrierSet = 0;
   }
@@ -1243,6 +1247,15 @@ ArgumentEncodingContext::flushCommandsImpl(CommandBuffer &cmdbuf, uint64_t seqId
     switch (current->type) {
     case EncoderType::Render: {
       auto data = static_cast<RenderEncoderData *>(current);
+      if constexpr (kMetal4) { // gw2 (#412)
+        if (gw2::finishDS(*data, encoders + encoder_count - encoder_index + 1, encoders + encoder_count, gw2_enc_)) {
+          static const bool logged = [] {
+            Logger::info("Metal 4: elided unused depth/stencil (DXMT_ELIDE_UNUSED_DS=1)");
+            return true;
+          }();
+          (void)logged;
+        }
+      }
       WMTRenderPassInfo render_pass_info;
       WMT::InitializeRenderPassInfo(render_pass_info);
       {
@@ -2144,6 +2157,7 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
       );
       r1->gw2_checkpoint |= r0->gw2_checkpoint;
       r1->gw2_shown_wait |= r0->gw2_shown_wait; // gw2 (#271)
+      r1->gw2_ds.merge(r0->gw2_ds); // gw2 (#412)
       r1->gw2_ds_used |= r0->gw2_ds_used; // gw2 (#389)
 
       currentFrameStatistics().render_pass_optimized++;

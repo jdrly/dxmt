@@ -35,6 +35,7 @@ counter g_draws, g_dispatches, g_tile, g_pso, g_use_resource, g_blit_cmds;
 counter g_enc[kEncCount];
 counter g_refuse[kRefuseCount];
 counter g_load[kAspectCount], g_store[kAspectCount];
+counter g_elided_depth, g_elided_stencil, g_elided_passes, g_no_ds_builds;
 counter g_dead_store_color, g_unused_depth, g_unused_stencil; // gw2 (#389)
 counter g_depth_passes, g_stencil_passes;                     // gw2 (#389)
 counter g_chunks, g_chunk_encoders;
@@ -126,6 +127,9 @@ encodeSection(double, uint32_t frames) {
       take(g_dead_store_color) / 1e6 / f, take(g_unused_depth) / 1e6 / f, take(g_unused_stencil) / 1e6 / f,
       take(g_depth_passes) / f, take(g_stencil_passes) / f
   );
+  out += std::format(" elidedMB=depth:{:.1f},stencil:{:.1f} elided_passes={:.1f} no_ds_builds={:.1f}",
+                     take(g_elided_depth) / 1e6 / f, take(g_elided_stencil) / 1e6 / f,
+                     take(g_elided_passes) / f, take(g_no_ds_builds) / f);
   return out;
 }
 
@@ -183,6 +187,9 @@ EncodeCounters::publishChunk() {
     add(g_store[i], store_bytes[i]);
   }
   add(g_dead_store_color, dead_store_color_bytes);
+  add(g_elided_depth, elided_bytes[(unsigned)Aspect::Depth]);
+  add(g_elided_stencil, elided_bytes[(unsigned)Aspect::Stencil]);
+  add(g_elided_passes, elided_passes);
   add(g_unused_depth, unused_depth_bytes);
   add(g_unused_stencil, unused_stencil_bytes);
   add(g_depth_passes, depth_passes);
@@ -195,6 +202,12 @@ EncodeCounters::publishChunk() {
          !g_chunk_encoders_max.compare_exchange_weak(seen, chunk_encoders, std::memory_order_relaxed)) {
   }
   *this = {};
+}
+
+void
+noDsPipelineBuilt() {
+  if (statsEnabled())
+    g_no_ds_builds.fetch_add(1, std::memory_order_relaxed);
 }
 
 } // namespace dxmt::gw2
