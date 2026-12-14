@@ -416,6 +416,8 @@ main() {
       auto info = passInfo(resident_target);
       auto encoder = encoding.renderCommandEncoder(info, WMT_MTL4_NO_ATTACHMENT_RESIDENCY);
       auto bind = setFragmentBuffer(leaving, 0, WMT_CMD_RESIDENT);
+      auto use = useResource(leaving, WMT_CMD_RESIDENT);
+      bind.next.set(&use);
       encoder.encodeCommands((const wmtcmd_render_nop *)&bind);
       encoder.endEncoding();
       deviceRemove(leaving);
@@ -425,7 +427,7 @@ main() {
     std::printf("removed: %s", text.c_str());
     CHECK(countLines(text, "AUDIT: in no residency set at the commit: it left the device's set after it was encoded: "
                            "bound buffer") == 1 &&
-              text.find(hex(leaving)) != std::string::npos,
+              text.find(hex(leaving)) != std::string::npos && text.find("also argument buffer entry") != std::string::npos,
           "removed: want one AUDIT line for the bound buffer %s:\n%s", hex(leaving).c_str(), text.c_str());
 
     // --- released: freed by DXMT after it was encoded
@@ -709,6 +711,30 @@ main() {
       CHECK(field(section, "refs") >= 40000 && field(section, "dropped") == 0 && field(section, "unique") == 12,
             "repeats: want 40,000 notes or more, none dropped, 12 allocations (10 textures, 2 targets): AUDIT %s",
             section.c_str());
+    }
+
+    {
+      std::vector<wmtcmd_render_useresource> uses(40001);
+      id<MTLTexture> missing = newTexture(16);
+      for (unsigned i = 0; i < uses.size(); ++i) {
+        uses[i] = useResource(i == 40000 ? missing : sampled, WMT_CMD_RESIDENT);
+        if (i)
+          uses[i - 1].next.set(&uses[i]);
+      }
+      text = captureErr([&] {
+        seq++;
+        Mtl4Encoding encoding(queue, seq, bytesAllocator(), seq);
+        auto info = passInfo(resident_target);
+        auto encoder = encoding.renderCommandEncoder(info, WMT_MTL4_NO_ATTACHMENT_RESIDENCY);
+        encoder.encodeCommands((const wmtcmd_render_nop *)uses.data());
+        encoder.endEncoding();
+        encoding.commitOpen();
+        finish(queue, seq);
+      });
+      section = g_audit_section(2000, 120);
+      CHECK(field(section, "refs") >= 40001 && field(section, "dropped") == 0 && field(section, "noset") == 1 &&
+                text.find(hex(missing)) != std::string::npos,
+            "single encoder: missing last root after 40,000 repeats: AUDIT %s\n%s", section.c_str(), text.c_str());
     }
 
     // --- the cost, before the allocator case (after it, Metal may refuse this queue's work)

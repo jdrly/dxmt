@@ -9,6 +9,18 @@
 
 #include "winemetal.h"
 
+#define WMT_CMD_BLIT_SRC_RESIDENT 0x2u
+#define WMT_CMD_BLIT_DST_RESIDENT 0x4u
+
+static inline uint16_t
+WMTBlitFlags(bool enabled, bool src, bool dst) {
+  if (!enabled)
+    return 0;
+  if (src && dst)
+    return WMT_CMD_RESIDENT;
+  return src ? WMT_CMD_BLIT_SRC_RESIDENT : dst ? WMT_CMD_BLIT_DST_RESIDENT : 0;
+}
+
 enum { WMTFlightThreads = 32, WMTFlightCapacity = 128 };
 struct WMTFlightRow {
   uint64_t time_ns, thread, seq, frame, buffer, event;
@@ -284,18 +296,19 @@ struct WMTMtl4AuditRecord {
   uint8_t kind;      /* enum WMTMtl4AuditKind */
   uint8_t flags;     /* WMT_MTL4_AUDIT_* */
   uint8_t sets;      /* out (MTL4Audit_check): bit i: sets[i] is the first set that contains root */
+  uint64_t accesses;
 };
-STATIC_ASSERT(sizeof(struct WMTMtl4AuditRecord) == 40);
-/* the caller's memory; the replay appends at records[count] while count < capacity, else counts dropped */
+STATIC_ASSERT(sizeof(struct WMTMtl4AuditRecord) == 48);
 struct WMTMtl4AuditLog {
-  struct WMTMemoryPointer records; /* struct WMTMtl4AuditRecord[capacity] */
+  uint64_t refs;
+  struct WMTMemoryPointer records;
   struct WMTMemoryPointer clock;   /* a uint64_t the caller advances (atomically), read into each record */
   uint32_t count;
   uint32_t capacity;
   uint32_t dropped;
   uint32_t encoder; /* the caller's index of the encoder being replayed */
 };
-STATIC_ASSERT(sizeof(struct WMTMtl4AuditLog) == 32);
+STATIC_ASSERT(sizeof(struct WMTMtl4AuditLog) == 40);
 struct unixcall_mtl4_audit_check {
   struct WMTConstMemoryPointer sets; /* obj_handle_t[set_count], at most 8; 0 entries are skipped */
   uint64_t set_count;

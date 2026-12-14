@@ -7,6 +7,7 @@
 #pragma once
 
 #include "./Metal.hpp"
+#include "mtl4_audit.h"
 
 namespace WMT {
 
@@ -36,10 +37,25 @@ public:
   void *refill_context = nullptr;
 
 protected:
+  void
+  reserveAudit(const wmtcmd_base *head, unsigned per_packet) {
+    if (!state || !state->audit.ptr)
+      return;
+    uint64_t notes = 0;
+    while (head) {
+      wmtcmd_base packet;
+      std::memcpy(&packet, head, sizeof(packet));
+      head = (const wmtcmd_base *)packet.next.ptr;
+      notes += per_packet;
+    }
+    WMTReserveAudit((WMTMtl4AuditLog *)state->audit.ptr, notes);
+  }
+
   // a replay call, resumed with a new bytes buffer as often as it stops for one
   template <typename Replay>
   void
   replay(Replay call, const wmtcmd_base *head) {
+    reserveAudit(head, 4);
     for (;;) {
       call(handle, state, head);
       auto resume = state ? (const wmtcmd_base *)state->resume.get_accessible_or_null() : nullptr;
@@ -222,6 +238,7 @@ public:
   // today's blit packets (Metal 4 has no blit encoder)
   void
   encodeBlitCommands(const wmtcmd_blit_nop *cmd_head) {
+    reserveAudit((const wmtcmd_base *)cmd_head, 2);
     MTL4ComputeCommandEncoder_encodeBlitCommands(handle, state, (const wmtcmd_base *)cmd_head);
   }
 

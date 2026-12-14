@@ -21,8 +21,7 @@ namespace {
 sw::Switch<bool> kAudit{"DXMT_MTL4_RESIDENCY_AUDIT", false, sw::legacy::exactlyOne};
 
 constexpr uint64_t kNone = ~0ull;
-constexpr uint32_t kLines = 20;          // AUDIT: lines per process
-constexpr uint32_t kRecords = 32 * 1024; // notes per command buffer (1.25 MiB); more count in dropped
+constexpr uint32_t kLines = 20; // AUDIT: lines per process
 
 enum class Violation : unsigned { NoSet, Removed, Released, Early, Reuse, Allocator, Count };
 constexpr const char *kViolationNames[] = {"noset", "removed", "released", "early", "reuse", "allocator"};
@@ -42,6 +41,7 @@ struct Entry {
   uint64_t seq = 0, frame = 0;
   uint64_t bytes = 0;
   uint32_t format = 0, usage = 0, encoder = 0;
+  uint64_t accesses = 0;
   uint8_t ref = 0, kind = 0, encoder_kind = 0;
   uint16_t buffer = 0;
   bool claimed = false;       // that commit left it to another set (the device's)
@@ -150,13 +150,18 @@ line(Violation v, const std::string &text) {
 // commit), `chunk_frame` (the frame whose chunk's set the replay added it to, unless claimed)
 std::string
 allocationText(obj_handle_t root, const Entry &e, const WMTMtl4AuditRecord &record, bool claimed, uint64_t chunk_frame) {
+  std::string also;
+  for (uint8_t ref = 1; ref <= WMTMtl4AuditObject; ++ref) {
+    if (ref != record.ref && (record.accesses & (uint64_t{1} << ref)))
+      also += std::format(", also {}", refName(ref));
+  }
   std::string created = e.created_frame != kNone ? std::format("created in frame {}", e.created_frame)
                         : e.first_frame != kNone ? std::format("created before frame {} (first used then)", e.first_frame)
                                                  : std::string("created in frame -");
   return std::format(
-      "{} {:#x} ({}{}, {} bytes, format {}, usage {:#x}), {}, last added to the device's set in frame {}, last "
+      "{} {:#x}{} ({}{}, {} bytes, format {}, usage {:#x}), {}, last added to the device's set in frame {}, last "
       "removed from it in frame {}{}",
-      refName(record.ref), root, kindName(record.kind), claimed ? ", left to another set" : "", record.bytes,
+      refName(record.ref), root, also, kindName(record.kind), claimed ? ", left to another set" : "", record.bytes,
       record.format, record.usage, created, frameText(e.add_frame), frameText(e.remove_frame),
       claimed ? std::string() : std::format(", added to the chunk's set in frame {}", chunk_frame)
   );
@@ -197,6 +202,7 @@ pendingText(const char *what, obj_handle_t handle, const Entry &e, uint64_t valu
   record.format = e.format;
   record.usage = e.usage;
   record.ref = e.ref;
+  record.accesses = e.accesses;
   record.kind = e.kind;
   return std::format(
       "{} while a commit that uses it may still run: {}; committed at {}, the queue's event at {}; last used by {} "
@@ -208,9 +214,7 @@ pendingText(const char *what, obj_handle_t handle, const Entry &e, uint64_t valu
 
 class ResidencyAudit final : public Mtl4Audit {
 public:
-  explicit ResidencyAudit(obj_handle_t device_set) : device_set_(device_set), records_(kRecords) {
-    log_.records.set(records_.data());
-    log_.capacity = kRecords;
+  explicit ResidencyAudit(obj_handle_t device_set) : device_set_(device_set) {
     // the replay reads the clock into each note, so what happened after it is judged by the note itself
     static_assert(sizeof(g_clock) == sizeof(uint64_t) && std::atomic<uint64_t>::is_always_lock_free);
     log_.clock.set(reinterpret_cast<void *>(&g_clock));
@@ -218,6 +222,7 @@ public:
 
   // the queue goes, and its event with it: no later free or remove may ask that event
   ~ResidencyAudit() override {
+    free(log_.records.ptr);
     if (!event_)
       return;
     auto &r = registry();
@@ -247,12 +252,8 @@ public:
     }
     frame_ = frame;
     g_frame.store(frame, std::memory_order_relaxed);
-    // the limit is on distinct allocations: past half of it, repeats merge before the next encoder
-    if (log_.count > log_.capacity / 2) {
-      uint32_t before = std::min(log_.count, log_.capacity);
-      log_.count = merge();
-      noted_ += before - log_.count; // for refs=
-    }
+    if (kind == 0)
+      WMTReserveAudit(&log_, 2 * 8 + 3);
     log_.encoder = uint32_t(encoders_.size());
     encoders_.push_back(uint8_t(kind));
   }
@@ -278,16 +279,19 @@ public:
 private:
   // one record per allocation, its first note (the earliest encoder); returns how many remain
   uint32_t
-  merge() {
-    uint32_t n = std::min(log_.count, log_.capacity);
-    auto *records = records_.data();
+  merge(WMTMtl4AuditRecord *records) {
+    uint32_t n = log_.count;
+    if (n < 2)
+      return n;
     std::stable_sort(records, records + n, [](auto &a, auto &b) { return a.root < b.root; });
     uint32_t m = 0;
     for (uint32_t i = 0; i < n; i++) {
       if (!m || records[m - 1].root != records[i].root)
         records[m++] = records[i];
-      else if (!(records[i].flags & WMT_MTL4_AUDIT_CLAIMED)) // a later note put it into the chunk's set
-        records[m - 1].flags &= ~WMT_MTL4_AUDIT_CLAIMED;
+      else {
+        records[m - 1].accesses |= records[i].accesses;
+        records[m - 1].flags &= records[i].flags;
+      }
     }
     return m;
   }
@@ -300,15 +304,13 @@ private:
 
   obj_handle_t device_set_;
   obj_handle_t event_ = 0; // the queue's event, once it committed
-  uint32_t noted_ = 0;     // notes of the open command buffer merged away before its commit
-  std::vector<WMTMtl4AuditRecord> records_;
   WMTMtl4AuditLog log_{};
   // encode thread: chunk seq_'s encoders so far
   uint64_t seq_ = 0, frame_ = 0;
   std::vector<uint8_t> encoders_; // the chunk's encoders' kinds
   struct Found {
     Violation violation;
-    uint32_t index; // into records_
+    uint32_t index; // into log_.records
     Entry entry;
   };
   std::vector<Found> found_;
@@ -320,9 +322,8 @@ ResidencyAudit::beforeCommit(
 ) {
   auto start = std::chrono::steady_clock::now();
   event_ = event;
-  uint32_t n = noted_ + std::min(log_.count, log_.capacity);
-  auto *records = records_.data();
-  uint32_t m = merge();
+  auto *records = static_cast<WMTMtl4AuditRecord *>(log_.records.ptr);
+  uint32_t m = merge(records);
   found_.clear();
   auto &r = registry();
   {
@@ -362,6 +363,7 @@ ResidencyAudit::beforeCommit(
       e.format = record.format;
       e.usage = record.usage;
       e.ref = record.ref;
+      e.accesses = record.accesses;
       e.kind = record.kind;
       e.encoder = record.encoder;
       e.encoder_kind = encoderKind(record.encoder);
@@ -406,7 +408,7 @@ ResidencyAudit::beforeCommit(
   }
   if (statsEnabled()) {
     g_commits.fetch_add(1, std::memory_order_relaxed);
-    g_refs.fetch_add(n, std::memory_order_relaxed);
+    g_refs.fetch_add(log_.refs, std::memory_order_relaxed);
     g_unique.fetch_add(m, std::memory_order_relaxed);
     g_dropped.fetch_add(log_.dropped, std::memory_order_relaxed);
     uint64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
@@ -417,7 +419,13 @@ ResidencyAudit::beforeCommit(
   }
   log_.count = 0;
   log_.dropped = 0;
-  noted_ = 0;
+  log_.refs = 0;
+  if (log_.capacity > WMT_AUDIT_INITIAL_CAPACITY) {
+    free(log_.records.ptr);
+    log_.records.set(nullptr);
+    log_.capacity = 0;
+  } else if (log_.capacity)
+    memset(WMTAuditSlots(&log_), 0, 2 * log_.capacity * sizeof(uint32_t));
 }
 
 } // namespace

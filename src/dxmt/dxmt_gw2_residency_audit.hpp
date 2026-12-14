@@ -38,13 +38,10 @@
 //   contents is checked too (reuse): a commit still reading it would read the new contents, and an
 //   index or indirect-argument buffer overwritten that way makes the GPU run garbage (#353's hangs).
 //   One that is freed (the trim, a ring's expiry) is a free.
-// - The log holds 32,768 notes a command buffer; past half of it, repeats merge before the next
-//   encoder, so the limit is on distinct allocations.
 // - The first 20 violations of the process each log one `AUDIT:` line (Logger::err); after them only
 //   the AUDIT section counts.
 // - The AUDIT section (2 s, with DXMT_STATS): commits= refs=<allocations noted> unique=<after
-//   merging repeats> noset= removed= released= early= reuse= allocator= dropped=<notes past the log's
-//   capacity> us=<the check's mean µs per commit> max=<its longest>.
+//   merging repeats> noset= removed= released= early= reuse= allocator= dropped=<notes lost if growth failed> us=<the check's mean µs per commit> max=<its longest>.
 // - Off: the replays get no log (one null check where they name an allocation), the queue has no
 //   audit object (one null check per commit, begin and retire), and the hooks below are one relaxed
 //   load each.

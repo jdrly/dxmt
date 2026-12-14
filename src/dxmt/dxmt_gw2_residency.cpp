@@ -62,6 +62,11 @@ residencySection(double, uint32_t) {
 
 SectionRegistrar s_residency("RESIDENCY", &residencySection);
 
+sw::Switch<bool> kBlitResidentSkip{sw::blitResidentSkipName, false, sw::legacy::exactlyOne};
+sw::Effective kBlitResidentSkipLine{sw::blitResidentSkipName, [] {
+  return std::string(blitResidentSkip() ? "1" : kBlitResidentSkip() ? "unused" : "0");
+}};
+
 // gw2 (#153): on unless exactly "0" (the default since #301)
 sw::Switch<bool> kMtl4DeviceResidency{"DXMT_MTL4_DEVICE_RESIDENCY", true, sw::legacy::notZero};
 
@@ -145,6 +150,8 @@ residencyAttachMtl4Queue(WMT::Device device, WMT::MTL4CommandQueue queue) {
   if (!s.active.load(std::memory_order_relaxed) || device.handle != s.device)
     return false;
   queue.addResidencySet(s.set);
+  if (blitResidentSkip())
+    Logger::info("Metal 4: blits leave marked operands to the device set (DXMT_MTL4_BLIT_RESIDENT_SKIP=1)");
   Logger::info(
       mtl4DeviceResidencyRequested()
           ? "Residency: the residency set is attached to this device's Metal 4 queue too (DXMT_METAL4); pipelines "
@@ -235,6 +242,12 @@ mtl4DeviceResidencyRequested() {
 bool
 mtl4DeviceResidency() {
   return metal4Active() && mtl4DeviceResidencyRequested();
+}
+
+bool
+blitResidentSkip() {
+  static const bool on = kBlitResidentSkip();
+  return on && mtl4DeviceResidency();
 }
 
 bool

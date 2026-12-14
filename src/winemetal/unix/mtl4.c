@@ -21,6 +21,7 @@
 #include "../winemetal_device_loss.h"
 #include "airconv_public.h"
 #include "mtl4.h"
+#include "../mtl4_audit.h"
 
 #define STATUS_SUCCESS 0
 
@@ -396,24 +397,17 @@ texture_root(id<MTLTexture> texture, uint8_t *kind) {
 static void
 audit_note(struct replay *r, id<MTLAllocation> root, uint8_t kind, uint8_t flags) {
   struct WMTMtl4AuditLog *log = r->audit;
-  if (log->count >= log->capacity) {
-    log->dropped++;
+  uint64_t clock = log->clock.ptr ? __atomic_load_n((const uint64_t *)log->clock.ptr, __ATOMIC_ACQUIRE) : 0;
+  struct WMTMtl4AuditRecord *record = WMTNoteAudit(log, (obj_handle_t)root, clock, r->ref, kind, flags);
+  if (!record)
     return;
-  }
-  struct WMTMtl4AuditRecord *record = (struct WMTMtl4AuditRecord *)log->records.ptr + log->count++;
-  record->root = (obj_handle_t)root;
   record->bytes = root.allocatedSize;
-  record->clock = log->clock.ptr ? __atomic_load_n((const uint64_t *)log->clock.ptr, __ATOMIC_ACQUIRE) : 0;
   record->format = 0;
   record->usage = 0;
   if (kind == WMTMtl4AuditKindTexture) {
     record->format = (uint32_t)((id<MTLTexture>)root).pixelFormat;
     record->usage = (uint32_t)((id<MTLTexture>)root).usage;
   }
-  record->encoder = log->encoder;
-  record->ref = r->ref;
-  record->kind = kind;
-  record->flags = flags;
   record->sets = 0;
 }
 
@@ -1191,6 +1185,25 @@ _MTL4ComputeCommandEncoder_encodeCommands(void *obj) {
   return STATUS_SUCCESS;
 }
 
+#define BLIT_SRC_MASK (WMT_CMD_RESIDENT | WMT_CMD_BLIT_SRC_RESIDENT)
+#define BLIT_DST_MASK (WMT_CMD_RESIDENT | WMT_CMD_BLIT_DST_RESIDENT)
+
+static inline void
+blit_buffer(struct replay *r, obj_handle_t handle, bool claimed) {
+  if (claimed)
+    audit_claimed_buffer(r, handle);
+  else
+    resident_buffer(r, handle);
+}
+
+static inline void
+blit_texture(struct replay *r, obj_handle_t handle, bool claimed) {
+  if (claimed)
+    audit_claimed_texture(r, handle);
+  else
+    resident_texture(r, handle);
+}
+
 NTSTATUS
 _MTL4ComputeCommandEncoder_encodeBlitCommands(void *obj) {
   struct unixcall_mtl4_encode *params = obj;
@@ -1219,8 +1232,8 @@ _MTL4ComputeCommandEncoder_encodeBlitCommands(void *obj) {
     case WMTBlitCommandCopyFromBufferToBuffer: {
       struct wmtcmd_blit_copy_from_buffer_to_buffer *body = (struct wmtcmd_blit_copy_from_buffer_to_buffer *)next;
       BLIT_ORDER();
-      resident_buffer(r, body->src);
-      resident_buffer(r, body->dst);
+      blit_buffer(r, body->src, next->flags & BLIT_SRC_MASK);
+      blit_buffer(r, body->dst, next->flags & BLIT_DST_MASK);
       [encoder copyFromBuffer:(id<MTLBuffer>)body->src
                  sourceOffset:body->src_offset
                      toBuffer:(id<MTLBuffer>)body->dst
@@ -1231,8 +1244,8 @@ _MTL4ComputeCommandEncoder_encodeBlitCommands(void *obj) {
     case WMTBlitCommandCopyFromBufferToTexture: {
       struct wmtcmd_blit_copy_from_buffer_to_texture *body = (struct wmtcmd_blit_copy_from_buffer_to_texture *)next;
       BLIT_ORDER();
-      resident_buffer(r, body->src);
-      resident_texture(r, body->dst);
+      blit_buffer(r, body->src, next->flags & BLIT_SRC_MASK);
+      blit_texture(r, body->dst, next->flags & BLIT_DST_MASK);
       [encoder copyFromBuffer:(id<MTLBuffer>)body->src
                  sourceOffset:body->src_offset
             sourceBytesPerRow:body->bytes_per_row
@@ -1248,8 +1261,8 @@ _MTL4ComputeCommandEncoder_encodeBlitCommands(void *obj) {
       struct wmtcmd_blit_copy_from_buffer_to_texture_withblitoption *body =
           (struct wmtcmd_blit_copy_from_buffer_to_texture_withblitoption *)next;
       BLIT_ORDER();
-      resident_buffer(r, body->src);
-      resident_texture(r, body->dst);
+      blit_buffer(r, body->src, next->flags & BLIT_SRC_MASK);
+      blit_texture(r, body->dst, next->flags & BLIT_DST_MASK);
       [encoder copyFromBuffer:(id<MTLBuffer>)body->src
                  sourceOffset:body->src_offset
             sourceBytesPerRow:body->bytes_per_row
@@ -1265,8 +1278,8 @@ _MTL4ComputeCommandEncoder_encodeBlitCommands(void *obj) {
     case WMTBlitCommandCopyFromTextureToBuffer: {
       struct wmtcmd_blit_copy_from_texture_to_buffer *body = (struct wmtcmd_blit_copy_from_texture_to_buffer *)next;
       BLIT_ORDER();
-      resident_texture(r, body->src);
-      resident_buffer(r, body->dst);
+      blit_texture(r, body->src, next->flags & BLIT_SRC_MASK);
+      blit_buffer(r, body->dst, next->flags & BLIT_DST_MASK);
       [encoder copyFromTexture:(id<MTLTexture>)body->src
                        sourceSlice:body->slice
                        sourceLevel:body->level
@@ -1282,8 +1295,8 @@ _MTL4ComputeCommandEncoder_encodeBlitCommands(void *obj) {
       struct wmtcmd_blit_copy_from_texture_to_buffer_withblitoption *body =
           (struct wmtcmd_blit_copy_from_texture_to_buffer_withblitoption *)next;
       BLIT_ORDER();
-      resident_texture(r, body->src);
-      resident_buffer(r, body->dst);
+      blit_texture(r, body->src, next->flags & BLIT_SRC_MASK);
+      blit_buffer(r, body->dst, next->flags & BLIT_DST_MASK);
       [encoder copyFromTexture:(id<MTLTexture>)body->src
                        sourceSlice:body->slice
                        sourceLevel:body->level
@@ -1299,8 +1312,8 @@ _MTL4ComputeCommandEncoder_encodeBlitCommands(void *obj) {
     case WMTBlitCommandCopyFromTextureToTexture: {
       struct wmtcmd_blit_copy_from_texture_to_texture *body = (struct wmtcmd_blit_copy_from_texture_to_texture *)next;
       BLIT_ORDER();
-      resident_texture(r, body->src);
-      resident_texture(r, body->dst);
+      blit_texture(r, body->src, next->flags & BLIT_SRC_MASK);
+      blit_texture(r, body->dst, next->flags & BLIT_DST_MASK);
       [encoder copyFromTexture:(id<MTLTexture>)body->src
                    sourceSlice:body->src_slice
                    sourceLevel:body->src_level
@@ -1315,7 +1328,7 @@ _MTL4ComputeCommandEncoder_encodeBlitCommands(void *obj) {
     case WMTBlitCommandGenerateMipmaps: {
       struct wmtcmd_blit_generate_mipmaps *body = (struct wmtcmd_blit_generate_mipmaps *)next;
       BLIT_ORDER();
-      resident_texture(r, body->texture);
+      blit_texture(r, body->texture, packet_resident(next));
       [encoder generateMipmapsForTexture:(id<MTLTexture>)body->texture];
       break;
     }
@@ -1347,8 +1360,8 @@ _MTL4ComputeCommandEncoder_encodeBlitCommands(void *obj) {
     case WMTBlitCommandCopyTexture: {
       struct wmtcmd_blit_copy_texture *body = (struct wmtcmd_blit_copy_texture *)next;
       BLIT_ORDER();
-      resident_texture(r, body->src);
-      resident_texture(r, body->dst);
+      blit_texture(r, body->src, next->flags & BLIT_SRC_MASK);
+      blit_texture(r, body->dst, next->flags & BLIT_DST_MASK);
       [encoder copyFromTexture:(id<MTLTexture>)body->src toTexture:(id<MTLTexture>)body->dst];
       break;
     }
