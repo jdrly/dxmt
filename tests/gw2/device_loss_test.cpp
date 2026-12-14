@@ -220,7 +220,9 @@ static void errors(const char *path) {
     m4.retirement(1, false);
     auto text = readDump(path);
     assert(text.find("reason=command-buffer") == text.rfind("reason=command-buffer"));
-    assert(text.find("reason=retirement") != std::string::npos);
+    auto later = text.substr(text.find("reason=retirement"));
+    auto error = later.find("error4 seq=1 ");
+    assert(error != std::string::npos && error == later.rfind("error4 seq=1 "));
     assert(text.find("RetirementRefused seq=1") != std::string::npos);
   }
   std::remove(path);

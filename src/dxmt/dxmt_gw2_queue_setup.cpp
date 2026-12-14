@@ -21,12 +21,15 @@
 
 namespace dxmt {
 
-sw::Switch<bool> sw::flightSwitch{sw::flightName, false, sw::legacy::exactlyOne};
-
 struct FlightPath {
   static std::filesystem::path get() {
     auto &logger = Logger::s_instance;
     std::lock_guard lock(logger.m_mutex);
+#ifdef _WIN32
+    if (!logger.m_initialized)
+      if (auto ntdll = GetModuleHandleA("ntdll.dll"))
+        logger.m_wineLogOutput = reinterpret_cast<PFN_wineLogOutput>(GetProcAddress(ntdll, "__wine_dbg_output"));
+#endif
     auto path = logger.getFileName("");
     if (path.empty())
       return {};
@@ -52,6 +55,7 @@ sw::Switch<bool> kReleasePool{"DXMT_RELEASE_POOL", true, sw::legacy::notZero};
 // command buffers the ledger still holds. Read at each queue's creation.
 sw::Switch<bool> kDrainSplits{"DXMT_DRAIN_SPLITS", false, sw::legacy::exactlyOne};
 
+sw::Switch<bool> kFlight{sw::flightName, false, sw::legacy::exactlyOne};
 sw::Switch<bool> kDeviceLoss{"DXMT_MTL4_DEVICE_LOSS", false, sw::legacy::exactlyOne};
 
 // gw2 (#8): the RING section. The render thread publishes each completed frame's totals (at the
@@ -134,7 +138,7 @@ CommandQueue::gw2AttachSubmission(WMT::Device device) {
   // gw2 (#32): DXMT_METAL4 (on by default), decided once per process; with it =0 this does nothing
   gw2::metal4AttachQueue(device);
   [[maybe_unused]] static const bool recording = [] {
-    if (!sw::flightSwitch())
+    if (!kFlight())
       return false;
     gw2::flight = new gw2::Flight(FlightPath::get());
     return true;

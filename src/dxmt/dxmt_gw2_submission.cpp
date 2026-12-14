@@ -192,12 +192,13 @@ Metal4Submission::commit(uint64_t seq) {
 std::optional<CompletedChunk>
 Metal4Submission::wait(uint64_t seq, uint64_t completion_value, bool timing) {
   auto &commits = queue_->wait(seq);
-  if (queue_->observing()) {
+  if (queue_->loss()) {
     if (!queue_->waitCompletion(completion_event_, seq, completion_value))
       return std::nullopt;
   } else if (completion_event_.signaledValue() < completion_value) {
     bool warned = false;
     while (!completion_event_.waitUntilSignaledValue(completion_value, 1000)) {
+      queue_->removed();
       if (!warned)
         Logger::warn(str::format("Metal 4: chunk ", seq, "'s completion event not signalled after 1 s; still waiting"));
       warned = true;

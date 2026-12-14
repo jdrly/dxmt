@@ -370,6 +370,7 @@ private:
 
   void noteCommit(uint64_t seq, RunFeedback &fb, uint64_t value);
   void reportRun();
+  void flightComplete(const RunFeedback &fb, bool failed);
   std::atomic_uint64_t *depth_ = nullptr;
   std::once_flag reported_;
   std::unique_ptr<DeviceLoss> loss_;

@@ -186,6 +186,7 @@ Mtl4Queue::~Mtl4Queue() {
   if (!removed())
     waitIdle();
   if (removed()) {
+    loss_->diagnostic = {};
     new std::tuple(std::move(loss_), std::move(records_), std::move(slots_), std::move(tables_), std::move(queue_),
                    std::move(frame_event_), std::move(shown_event_), std::move(serial_event_), std::move(event_));
     return;
@@ -369,6 +370,17 @@ Mtl4Queue::noteCommit(uint64_t seq, RunFeedback &fb, uint64_t value) {
   if (flight)
     flight->record(fb.shown ? FlightEvent::Commit3 : FlightEvent::Commit4, seq, s.frame, fb.split);
   __atomic_store_n(&s.latest, &fb, __ATOMIC_RELEASE);
+}
+
+void
+Mtl4Queue::flightComplete(const RunFeedback &fb, bool failed) {
+  if (failed) {
+    auto &latch = loss_->shared.diagnostic;
+    if (__atomic_load_n(&latch.state, __ATOMIC_ACQUIRE) == 3 &&
+        latch.first.seq == fb.seq && latch.first.split == fb.split)
+      return;
+  }
+  flight->complete(!fb.shown, failed, fb.seq, slot(fb.seq).frame, fb.split);
 }
 
 void
@@ -574,10 +586,8 @@ Mtl4Queue::waitMetal3(const Metal3Present &present) {
   } else
     cmdbuf.waitUntilCompleted();
   const bool failed = cmdbuf.status() == WMTCommandBufferStatusError;
-  if (flight) {
-    auto &fb = *present.observation;
-    flight->complete(false, failed, fb.seq, slot(fb.seq).frame, fb.split);
-  }
+  if (flight)
+    flightComplete(*present.observation, failed);
   if (failed)
     g_errors.fetch_add(1, std::memory_order_relaxed);
   // gw2 (#316): also for a buffer that succeeded, once the CPU has signalled: its own GPU signal may
@@ -611,7 +621,7 @@ Mtl4Queue::waitCompletion(WMT::SharedEvent event, uint64_t seq, uint64_t value) 
 
 void
 Mtl4Queue::waitCommit(Mtl4Commit *commit, uint64_t seq) {
-  if (loss_) {
+  if (loss()) {
     if (waitCompletion(event_, seq, commit->value))
       loss_->until(seq, commit->value, [&](uint64_t &reached) {
         if (commit->done())
@@ -625,7 +635,9 @@ Mtl4Queue::waitCommit(Mtl4Commit *commit, uint64_t seq) {
   // blocks the same way, without a line
   static std::atomic<uint32_t> s_slow_lines{0};
   bool slow = false;
+  removed();
   while (!event_.waitUntilSignaledValue(commit->value, 1000)) {
+    removed();
     if (slow)
       continue;
     slow = true;
@@ -639,8 +651,10 @@ Mtl4Queue::waitCommit(Mtl4Commit *commit, uint64_t seq) {
   }
   // The event runs ahead of this record if a later commit's handler raised it first (two handlers
   // at once): the record's own flag says its feedback is written.
-  while (!commit->done())
+  while (!commit->done()) {
+    removed();
     std::this_thread::yield();
+  }
 }
 
 const std::vector<Mtl4Commit *> &
@@ -658,7 +672,7 @@ Mtl4Queue::wait(uint64_t seq) {
     if (removed())
       break;
     if (flight)
-      flight->complete(true, commit->feedback.error, seq, s.frame, commit->feedback.split);
+      flightComplete(commit->feedback, commit->feedback.error);
     if (commit->feedback.error)
       g_errors.fetch_add(1, std::memory_order_relaxed);
   }
