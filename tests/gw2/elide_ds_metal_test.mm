@@ -83,6 +83,10 @@ int main() {
       pass.depthAttachment.texture = pass.stencilAttachment.texture = ds;
     auto enc = [cmd renderCommandEncoderWithDescriptor:pass];
     [enc setRenderPipelineState:pso];
+    __attribute__((objc_precise_lifetime)) auto disabled = [device newDepthStencilStateWithDescriptor:[MTLDepthStencilDescriptor new]];
+    assert(disabled);
+    [enc setDepthStencilState:disabled];
+    [enc setStencilReferenceValue:37];
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 instanceCount:1 baseInstance:0];
     [enc endEncoding];
     [cmd endCommandBuffer];

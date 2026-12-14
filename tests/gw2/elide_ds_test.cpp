@@ -33,7 +33,7 @@ struct Plane {
 struct Render : Encoder {
   DsPass gw2_ds;
   Plane depth, stencil;
-  uint8_t dsv_planar_flags = 3, gw2_ds_used = 0;
+  uint8_t dsv_planar_flags = 3, gw2_ds_used = 0, dsv_readonly_flags = 0;
   unsigned render_target_width = 1000, render_target_height = 1000, render_target_array_length = 1;
   struct { unsigned raster_sample_count = 1; } tile_barrier_pso_key;
   struct { bool resolve_attachment = false; } colors[1];
@@ -92,6 +92,15 @@ int main(int argc, char **argv) {
     assert(line.find(on && stats ? "elidedMB=depth:8.0,stencil:2.0 elided_passes=1.0 no_ds_builds=1.0"
                                 : "elidedMB=depth:0.0,stencil:0.0 elided_passes=0.0 no_ds_builds=0.0") != std::string::npos);
     if (!on) continue;
+    for (unsigned readonly : {0, 3}) {
+      r = base;
+      r.dsv_readonly_flags = readonly;
+      r.depth.store_action = r.stencil.store_action = WMTStoreActionDontCare;
+      EncodeCounters saved;
+      assert(finishDS(r, next, end, saved));
+      assert(saved.elided_bytes[(unsigned)Aspect::Depth] == (stats ? 4000000 : 0));
+      assert(saved.elided_bytes[(unsigned)Aspect::Stencil] == (stats ? 1000000 : 0));
+    }
     for (auto plane : {kDepthPlane, kStencilPlane}) {
       r = base;
       r.gw2_ds_used = plane;
@@ -100,6 +109,9 @@ int main(int argc, char **argv) {
       auto &live = plane == kDepthPlane ? r.depth : r.stencil;
       auto &dead = plane == kDepthPlane ? r.stencil : r.depth;
       dead.store_action = WMTStoreActionDontCare;
+      assert(!finishDS(r, next, end, counts));
+      assert(dead.store_action == WMTStoreActionDontCare);
+      r.dsv_readonly_flags = 3 ^ plane;
       assert(!finishDS(r, next, end, counts));
       assert(dead.store_action == WMTStoreActionStore);
       clear.width--;

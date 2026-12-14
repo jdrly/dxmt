@@ -113,9 +113,12 @@ finishDS(Render &r, Encoder **next, Encoder **end, EncodeCounters &stats) {
   }
   auto &d = r.depth;
   auto &s = r.stencil;
-  if (!(dead & kDepthPlane) && d.store_action == WMTStoreActionDontCare)
+  uint8_t stored = (d.store_action == WMTStoreActionStore ? kDepthPlane : 0) |
+                   (s.store_action == WMTStoreActionStore ? kStencilPlane : 0);
+  uint8_t preserve = r.dsv_readonly_flags & ~dead;
+  if ((preserve & kDepthPlane) && d.store_action == WMTStoreActionDontCare)
     d.store_action = WMTStoreActionStore;
-  if (!(dead & kStencilPlane) && s.store_action == WMTStoreActionDontCare)
+  if ((preserve & kStencilPlane) && s.store_action == WMTStoreActionDontCare)
     s.store_action = WMTStoreActionStore;
   bool resolve = false;
   for (auto &c : r.colors)
@@ -137,8 +140,7 @@ finishDS(Render &r, Encoder **next, Encoder **end, EncodeCounters &stats) {
     if (stats.on) {
       auto bytes = uint64_t(r.render_target_width) * r.render_target_height *
                    std::max<unsigned>(1, r.render_target_array_length) * gw2PixelBytes(plane.attachment.ptr(), aspect);
-      stats.elided_bytes[(unsigned)aspect] += bytes * ((plane.load_action == WMTLoadActionLoad) +
-                                                      (plane.store_action == WMTStoreActionStore));
+      stats.elided_bytes[(unsigned)aspect] += bytes * ((plane.load_action == WMTLoadActionLoad) + bool(stored & bit));
     }
     if (plan.omit)
       plane.attachment = {};
