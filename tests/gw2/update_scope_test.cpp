@@ -119,7 +119,7 @@ testReadback(bool on) {
   struct {
     Texture *pSrc;
     struct { unsigned Format; } Src;
-    struct { unsigned BytesPerTexel; } SrcFormat;
+    struct { unsigned BytesPerTexel; } DstFormat;
     struct { uint64_t width, height, depth; } SrcSize;
   } cmd{&texture, {28}, {4}, {16, 8, 1}};
   auto reads = fake::qpc_reads;
@@ -134,8 +134,22 @@ testReadback(bool on) {
   }
   Readback event{dst.gw2_copy, 15, 70, 73, 1, 0, dst.gw2_copy.time + 1'250'000, 49'125'000, true};
   cmd.SrcSize = {7, 3, 1};
-  cmd.SrcFormat.BytesPerTexel = 8;
+  cmd.DstFormat.BytesPerTexel = 8;
   CHECK(CopySource::texture<unsigned>(cmd, true).bytes == 16);
+  DeferredCopies deferred;
+  Resource first{}, last{};
+  std::vector<Resource *> writes(DeferredCopies::capacity + 1, &last);
+  writes.front() = &first;
+  for (auto &source : deferred.sources)
+    source = CopySource::buffer(16);
+  deferred.sources[0] = CopySource::buffer(64);
+  reads = fake::qpc_reads;
+  deferred.replay(writes, context.cmd_queue, 91);
+  CHECK(fake::qpc_reads == reads + 1);
+  CHECK(first.gw2_copy.source.kind == 0 && first.gw2_copy.seq == 91);
+  CHECK(last.gw2_copy.source.bytes == 64 && last.gw2_copy.frame == 12);
+  CHECK(last.gw2_copy.time == first.gw2_copy.time);
+
   ReadbackLog log;
   log.record(event);
   event.copy.source = CopySource::buffer(32);

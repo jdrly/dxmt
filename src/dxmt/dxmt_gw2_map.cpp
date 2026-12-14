@@ -46,10 +46,11 @@ ReadbackLog::drain(int64_t now) {
   const auto &e = event_;
   const auto &src = e.copy.source;
   constexpr const char *kinds[] = {"unknown", "buf", "tex1d", "tex2d", "tex3d"};
+  auto kind = src.kind < std::size(kinds) ? kinds[src.kind] : kinds[0];
   auto line = std::format(
       "frame={} kind={} format={} size={}x{}x{} bytes={} seq={} map={} flags={} coherent={} required={} "
       "flush={} wait.ms={:.3f} age.frames={} age.ms={:.3f}",
-      e.frame, kinds[src.kind], src.format, src.width, src.height, src.depth, src.bytes, e.copy.seq,
+      e.frame, kind, src.format, src.width, src.height, src.depth, src.bytes, e.copy.seq,
       kMapOpNames[unsigned(mapOp(e.type))], e.flags, e.coherent, e.required, e.flushed ? "map" : "none",
       e.wait_ns / 1e6, e.frame - e.copy.frame, std::max<int64_t>(0, e.map_ns - e.copy.time) / 1e6
   );

@@ -23,7 +23,7 @@ struct CopySource {
     auto size = cmd.SrcSize;
     uint64_t block = compressed ? 4 : 1;
     auto bytes = ((size.width + block - 1) / block) * ((size.height + block - 1) / block) *
-                 size.depth * cmd.SrcFormat.BytesPerTexel;
+                 size.depth * cmd.DstFormat.BytesPerTexel;
     return {uint32_t(kind), uint32_t(cmd.Src.Format), uint32_t(size.width), uint32_t(size.height),
             uint32_t(size.depth), bytes};
   }
@@ -42,9 +42,13 @@ struct DeferredCopies {
   template <typename List, typename Queue>
   void
   replay(const List &writes, Queue &queue, uint64_t seq) const {
+    if (writes.empty())
+      return;
+    auto time = nowNs();
+    auto frame = queue.CurrentFrameSeq();
     for (size_t i = 0; i < writes.size(); ++i) {
       auto source = writes.size() - i > capacity ? CopySource{} : sources[i % capacity];
-      writes[i]->gw2_copy = {source, seq, queue.CurrentFrameSeq(), nowNs()};
+      writes[i]->gw2_copy = {source, seq, frame, time};
     }
   }
 };
