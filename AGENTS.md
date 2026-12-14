@@ -18,6 +18,16 @@ AI-written changes for that use, and they stay here:
 How to work here: [`.github/CONTRIBUTING.md`](.github/CONTRIBUTING.md) (issues, branches, commits,
 pull requests, review, Definition of Done), the tracker in
 [`docs/agents/issue-tracker.md`](docs/agents/issue-tracker.md), the labels in
-[`docs/agents/triage-labels.md`](docs/agents/triage-labels.md), and the fork's switches and log
+[`docs/agents/triage-labels.md`](docs/agents/triage-labels.md), verification and caching in
+[`docs/agents/verification.md`](docs/agents/verification.md), and the fork's switches and log
 lines in [`docs/gw2/README.md`](docs/gw2/README.md). The project's own guidance, measurements and
 traces are in the GW2 on Mac workspace (`AGENTS.md` and `docs/research/` there).
+
+## Lean verification discipline
+
+- Use `tests/gw2/run.zsh --scope auto` (and `--filter <glob>`) for fast local iteration; `run.zsh`
+  automatically uses shared host `ccache` across worktrees when `ccache` is on `PATH`.
+- Fix real review findings directly without adding bloated regression tests for trivial fixes; add
+  or extend tests only when they guard a real uncovered regression class.
+- Do not run multi-round benchmarks on trivial or non-performance deltas (docs, tooling, cleanups,
+  or off-hot-path code); benchmark only when measuring a real performance change.

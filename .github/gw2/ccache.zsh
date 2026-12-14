@@ -1,17 +1,25 @@
 #!/bin/zsh
-# gw2 (#305): ccache for the three builds of my CI (.github/workflows/gw2.yml), so a pull request
-# compiles only what it changed.
+# gw2 (#305, #401): ccache for the three builds of my CI (.github/workflows/gw2.yml) and for local
+# meson/ninja builds, so a pull request or local rebuild compiles only what changed.
 #
 #   ccache.zsh setup <name> <cross file>...
-#       put ccache in front of the C and C++ compilers the cross files name (a directory of links,
-#       $CCACHE_LINKS, which the Build step puts ahead of PATH), write the cache's settings to
-#       $GITHUB_ENV, ccache's directory to $GITHUB_PATH and the cache's keys to $GITHUB_OUTPUT
+#       CI mode: put ccache in front of the C and C++ compilers the cross files name (a directory of
+#       links, $CCACHE_LINKS, which the Build step puts ahead of PATH), write the cache's settings
+#       to $GITHUB_ENV, ccache's directory to $GITHUB_PATH and the cache's keys to $GITHUB_OUTPUT
 #       (prefix, key)
+#   ccache.zsh local [cross file...]
+#       Local mode (#401): print shell exports for a shared host cache under
+#       ${GW2_ON_MAC_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/gw2-on-mac}/ccache (10G max,
+#       CCACHE_BASEDIR=$PWD, CCACHE_NOHASHDIR=true) with compiler symlinks ahead of PATH.
+#       Use as: eval "$(.github/gw2/ccache.zsh local [build-win64.txt ...])"
+#       Falls back gracefully (no-op) if ccache is not installed. DXMT's meson.build defines no
+#       precompiled headers (cpp_pch/c_pch), so no PCH override is required.
 #   ccache.zsh stats
-#       print the runner's core count, this run's hits and misses (ccache's statistics log,
-#       $CCACHE_STATSLOG: the counters inside a restored cache are those of the push that saved it)
-#       and the cache's size. A Build step with two trees gives each its own log, named
-#       <$CCACHE_STATSLOG without .log>-<tree>.log (#307), and each log is printed under its name
+#       print the host's core count, this run's hits and misses (ccache's statistics log,
+#       $CCACHE_STATSLOG: the counters inside a restored cache are those of the push that saved it;
+#       or `ccache --show-stats` locally when CCACHE_STATSLOG is unset) and the cache's size.
+#       A Build step with two trees gives each its own log, named <$CCACHE_STATSLOG without
+#       .log>-<tree>.log (#307), and each log is printed under its name
 #
 # A cache is valid for one toolchain: Xcode and its clang, the macOS floor, the llvm-mingw pin and
 # the cross compilers, each by its resolved path and version line. The runner image's version isn't
@@ -25,9 +33,22 @@
 emulate -L zsh
 setopt err_exit pipe_fail no_unset
 
-ccache=$PWD/toolchains/ccache/ccache
+ccache=""
+if [[ -x $PWD/toolchains/ccache/ccache ]]; then
+  ccache=$PWD/toolchains/ccache/ccache
+elif (( $+commands[ccache] )); then
+  ccache=$commands[ccache]
+fi
+
+require_ccache() {
+  if [[ -z $ccache ]]; then
+    print -u2 "ccache.zsh: ccache not found at $PWD/toolchains/ccache/ccache or on PATH"
+    exit 1
+  fi
+}
 
 setup() {
+  require_ccache
   local name=$1 links=$RUNNER_TEMP/ccache-links cc id
   shift
   local -a compilers
@@ -73,20 +94,99 @@ setup() {
   print -r -- "cache key: ccache-$name-$id-$COMMIT"
 }
 
-stats() {
-  local log
-  print -r -- "cores: $(sysctl -n hw.ncpu)"
-  for log in ${CCACHE_STATSLOG%.log}*.log(N); do
-    print -r -- "${log:t}:"
-    CCACHE_STATSLOG=$log "$ccache" --show-log-stats --verbose
+local_setup() {
+  if [[ -z $ccache ]]; then
+    print -u2 "ccache.zsh: ccache not found on PATH; continuing without compiler cache"
+    return 0
+  fi
+
+  local cache_base=${GW2_ON_MAC_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/gw2-on-mac}
+  local cache_dir=${CCACHE_DIR:-$cache_base/ccache}
+  local links=${CCACHE_LINKS:-$cache_base/ccache-links}
+  local maxsize=${CCACHE_MAXSIZE:-10G}
+  local sloppiness=${CCACHE_SLOPPINESS:-pch_defines,time_macros,include_file_mtime,include_file_ctime}
+  local compilercheck=${CCACHE_COMPILERCHECK:-%compiler% --version}
+  local need_depend=0
+
+  mkdir -p "$cache_dir" "$links"
+
+  local -a cross_files compilers unique_compilers
+  local explicit_cross=0
+  if (( $# )); then
+    cross_files=("$@")
+    explicit_cross=1
+  else
+    cross_files=(build-*.txt(N))
+  fi
+
+  local f
+  for f in $cross_files; do
+    if [[ ! -r $f ]]; then
+      print -u2 "ccache.zsh: cross file not readable: $f"
+      exit 1
+    fi
+    (( explicit_cross )) && [[ ${f:t} == *arm64ec* ]] && need_depend=1
   done
-  du -sh "$CCACHE_DIR"
+
+  if (( ${#cross_files} )); then
+    compilers+=(${(f)"$(sed -n -E "s/^(c|cpp) = '([^']+)'.*/\2/p" "${cross_files[@]}" | LC_ALL=C sort -u)"})
+  fi
+  compilers+=(clang clang++ cc c++ gcc g++)
+  unique_compilers=(${(u)compilers})
+
+  # Find each compiler outside $links (and not already pointing to ccache) before linking.
+  local cc d cand
+  local -a clean_path
+  for d in $path; do
+    [[ -n $d && $d != "$links" ]] && clean_path+=("$d")
+  done
+
+  for cc in $unique_compilers; do
+    [[ -n $cc ]] || continue
+    for d in $clean_path; do
+      cand=$d/$cc
+      if [[ -x $cand && ! -d $cand && ${cand:A} != ${ccache:A} ]]; then
+        ln -sf "$ccache" "$links/$cc"
+        break
+      fi
+    done
+  done
+
+  print -r -- "export CCACHE_DIR=${(q+)cache_dir}"
+  print -r -- "export CCACHE_MAXSIZE=${(q+)maxsize}"
+  print -r -- "export CCACHE_BASEDIR=${(q+)PWD}"
+  print -r -- "export CCACHE_NOHASHDIR=true"
+  print -r -- "export CCACHE_SLOPPINESS=${(q+)sloppiness}"
+  print -r -- "export CCACHE_COMPILERCHECK=${(q+)compilercheck}"
+  print -r -- "export CCACHE_LINKS=${(q+)links}"
+  if (( need_depend )) && [[ -z ${CCACHE_DEPEND:-} ]]; then
+    # ADR 0016 (#307): clang refuses -marm64x with -E; depend mode avoids preprocessing.
+    print -r -- "export CCACHE_DEPEND=1"
+  fi
+  print -r -- "case \":\$PATH:\" in *:${(q+)links}:*) ;; *) export PATH=${(q+)links}:\"\$PATH\" ;; esac"
+}
+
+stats() {
+  require_ccache
+  local log cache_dir
+  cache_dir=${CCACHE_DIR:-${GW2_ON_MAC_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/gw2-on-mac}/ccache}
+  print -r -- "cores: $(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || print ?)"
+  if [[ -n ${CCACHE_STATSLOG:-} ]]; then
+    for log in ${CCACHE_STATSLOG%.log}*.log(N); do
+      print -r -- "${log:t}:"
+      CCACHE_STATSLOG=$log "$ccache" --show-log-stats --verbose
+    done
+  else
+    CCACHE_DIR=$cache_dir "$ccache" --show-stats
+  fi
+  [[ -d $cache_dir ]] && du -sh "$cache_dir"
 }
 
 case ${1:-} in
   setup | stats) "$@" ;;
+  local) shift; local_setup "$@" ;;
   *)
-    print -u2 "usage: ccache.zsh setup <name> <cross file>... | stats"
+    print -u2 "usage: ccache.zsh setup <name> <cross file>... | local [cross file...] | stats"
     exit 2
     ;;
 esac
