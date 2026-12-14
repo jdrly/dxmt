@@ -98,6 +98,14 @@ MTL4CommandBuffer_useResidencySet(obj_handle_t cmdbuf, obj_handle_t residency_se
 }
 
 WINEMETAL_API void
+MTL4ObservePresent(obj_handle_t buffer, struct WMTMtl4CommitFeedback *feedback) {
+  struct unixcall_generic_obj_ptr_noret params;
+  params.handle = buffer;
+  WMT_MEMPTR_SET(params.arg, feedback);
+  UNIX_CALL(MTL4ObservePresent, &params);
+}
+
+WINEMETAL_API void
 MTL4CommandQueue_commit(
     obj_handle_t queue, const obj_handle_t *cmdbufs, uint64_t count, struct WMTMtl4CommitFeedback *feedback,
     obj_handle_t event, uint64_t event_value

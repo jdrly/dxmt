@@ -199,13 +199,15 @@ Mtl4Encoding::useResidencySet(WMT::ResidencySet set) {
 
 void
 Mtl4Encoding::waitForDrawable(WMT::MetalDrawable drawable) {
-  queue_.queue().waitForDrawable(drawable);
+  if (!queue_.removed())
+    queue_.queue().waitForDrawable(drawable);
 }
 
 void
 Mtl4Encoding::signalDrawable(WMT::MetalDrawable drawable) {
   commitOpen();
-  queue_.queue().signalDrawable(drawable);
+  if (!queue_.removed())
+    queue_.queue().signalDrawable(drawable);
 }
 
 uint64_t
@@ -219,8 +221,12 @@ Mtl4Encoding::beginMetal3Present(WMT::CommandBuffer present) {
 void
 Mtl4Encoding::commitMetal3Present(WMT::CommandBuffer present, uint64_t value, bool wait) {
   present.encodeSignalEvent(queue_.shownEvent(), value);
-  present.commit();
-  queue_.addMetal3Present(seq_, present, value);
+  if (queue_.loss())
+    queue_.addMetal3Present(seq_, present, value);
+  if (!queue_.removed())
+    present.commit();
+  if (!queue_.loss())
+    queue_.addMetal3Present(seq_, present, value);
   // nothing is open here (the pass went into `present`): this commits nothing
   if (wait) {
     encodeWaitForEvent(queue_.shownEvent(), value);

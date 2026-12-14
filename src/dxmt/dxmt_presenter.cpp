@@ -159,7 +159,9 @@ Presenter::synchronizeLayerProperties() {
                       : has_hdr_metadata_          ? &hdr_metadata_
                                                    : nullptr;
   if (unlikely(!pso_valid.test_and_set())) {
-    frame_presented_.wait(frame_requested_);
+    gw2::DeviceLoss::waitFence(gw2_loss, frame_presented_, frame_requested_); // gw2 (#374)
+    if (gw2_loss && gw2_loss->removed())
+      return {{}, 0, nullptr};
     buildRenderPipelineState(final_colorspace == WMTColorSpaceHDR_PQ, is_hdr && hdr_metadata != nullptr, sample_count_ > 1, gamma_version_ != 0);
     layer_.setProps(layer_props_);
     layer_.setColorSpace(final_colorspace);

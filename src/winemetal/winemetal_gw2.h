@@ -146,8 +146,11 @@ struct WMTMtl4CommitFeedback {
   double gpu_end;
   obj_handle_t error;
   uint64_t done;
+  struct WMTMemoryPointer loss;
+  uint64_t seq, split, value, shown;
 };
-STATIC_ASSERT(sizeof(struct WMTMtl4CommitFeedback) == 32);
+STATIC_ASSERT(sizeof(struct WMTMtl4CommitFeedback) == 72);
+WINEMETAL_API void MTL4ObservePresent(obj_handle_t buffer, struct WMTMtl4CommitFeedback *feedback);
 STATIC_ASSERT(sizeof(struct WMTArgTableInfo) == 16);
 
 /* gw2 (#32): every value below is +1 (new*) unless it says otherwise */

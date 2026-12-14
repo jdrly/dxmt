@@ -274,6 +274,7 @@ private:
   // (DXMT_METAL4=1: the Metal 4 queue, allocators and commits, gw2 #32). Set in the constructor, before
   // any chunk; destroyed after the threads stopped (Metal 4's waits for the GPU first).
   std::unique_ptr<ChunkSubmission> submission_;
+  gw2::Mtl4Queue *monitored_ = nullptr; // gw2 (#374): owned by the submission
   bool metal4_ = false; // gw2 (#32): the queue's chunks go to Metal 4
   // gw2 (#312): the constructor's fork part, defined in dxmt_gw2_queue_setup.cpp
   void gw2AttachSubmission(WMT::Device device);
@@ -338,13 +339,17 @@ public:
   // gw2 (#32, #78): this queue's chunks go to Metal 4
   bool Metal4() const { return metal4_; }
 
+  // gw2 (#374): DXMT_MTL4_DEVICE_LOSS
+  gw2::DeviceLoss *deviceLoss() { return monitored_ ? monitored_->loss() : nullptr; }
+  bool removed() { return monitored_ && monitored_->removed(); }
+
   // gw2 (#31): blocks until the finish thread has retired every chunk committed so far (device
   // teardown, before the device's caches go; gw2 #316: whatever DXMT_UNRETAINED and DXMT_LIFETIME_CHECK say)
   void
   WaitCommittedRetired() {
     auto committed = ready_for_encode.load(std::memory_order_acquire) - 1;
     if (committed)
-      cpu_coherent.wait(committed);
+      gw2::DeviceLoss::waitFence(deviceLoss(), cpu_coherent, committed); // gw2 (#374)
   }
 
   // gw2 (#3, #10, #66): a buffer the present split committed off chunk `seq` (encode thread), held
@@ -446,7 +451,7 @@ public:
     // After present N-th frame (N starts from 1), wait for (N - max_latency)-th frame to finish rendering 
     if (likely(frame_count > max_latency_)) {
       auto t0 = clock::now();
-      frame_latency_fence_.wait(frame_count - max_latency_);
+      gw2::DeviceLoss::waitFence(deviceLoss(), frame_latency_fence_, frame_count - max_latency_); // gw2 (#374)
       auto t1 = clock::now();
       statistics.at(frame_count).present_latency_interval += (t1 - t0);
     }
@@ -459,7 +464,7 @@ public:
 
   void
   WaitCPUFence(uint64_t seq) {
-    cpu_coherent.wait(seq);
+    gw2::DeviceLoss::waitFence(deviceLoss(), cpu_coherent, seq); // gw2 (#374)
   };
 
   std::tuple<WMT::Buffer, uint64_t>

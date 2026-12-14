@@ -116,6 +116,8 @@ CommandQueue::~CommandQueue() {
 
 void
 CommandQueue::CommitCurrentChunk() {
+  if (removed()) // gw2 (#374)
+    return;
   emit_window_.reset(); // gw2 (#148): the window's slab is this chunk's; the next chunk takes its own
   auto chunk_id = ready_for_encode.load(std::memory_order_relaxed);
   auto &chunk = chunks[chunk_id % kCommandChunkCount];
@@ -126,16 +128,31 @@ CommandQueue::CommitCurrentChunk() {
   auto& statistics = CurrentFrameStatistics();
   statistics.command_buffer_count++;
 #if ASYNC_ENCODING
+  // gw2 (#374): reserve before publishing so loss never aliases the next chunk with a live slot
+  const uint64_t ring_limit = kCommandChunkCount - 1;
+  bool ring_full = false;
+  uint64_t in_flight = 0;
+  auto t0 = clock::time_point{};
+  if (monitored_) {
+    t0 = clock::now();
+    ring_full = chunk_ongoing.load(std::memory_order_acquire) >= ring_limit;
+    if (!deviceLoss()->until(chunk_id, ring_limit, [&](uint64_t &reached) {
+          reached = cpu_coherent.signaledValue();
+          return chunk_ongoing.load(std::memory_order_acquire) < ring_limit;
+        }))
+      return;
+    in_flight = chunk_ongoing.fetch_add(1, std::memory_order_relaxed) + 1;
+  }
   ready_for_encode.fetch_add(1, std::memory_order_release);
   ready_for_encode.notify_one();
 
-  auto t0 = clock::now();
-  // gw2 (#8): at most kCommandChunkCount - 1 chunks in flight; a full ring blocks here (a ring stall)
-  const uint64_t ring_limit = kCommandChunkCount - 1;
-  bool ring_full = chunk_ongoing.load(std::memory_order_acquire) >= ring_limit;
-  if (ring_full)
-    chunk_ongoing.wait(ring_limit, std::memory_order_acquire);
-  uint64_t in_flight = chunk_ongoing.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (!monitored_) { // gw2 (#374)
+    t0 = clock::now();
+    ring_full = chunk_ongoing.load(std::memory_order_acquire) >= ring_limit;
+    if (ring_full)
+      chunk_ongoing.wait(ring_limit, std::memory_order_acquire);
+    in_flight = chunk_ongoing.fetch_add(1, std::memory_order_relaxed) + 1;
+  }
   auto t1 = clock::now();
   statistics.commit_interval += (t1 - t0);
   if (gw2::statsEnabled())
@@ -206,6 +223,8 @@ CommandQueue::CommitChunkInternal(CommandChunk &chunk, uint64_t seq) {
   // initializer's uploads first (Metal 3 in the chunk's command buffer, Metal 4 at the queue), then the
   // chunk's encoders in the backend's encoding, then what is left open commits (after the residency
   // sets' pending changes)
+  if (monitored_) // gw2 (#374): including chunks with no command buffer
+    monitored_->trackCompletion(event, seq, chunk.chunk_event_id);
   submission_->begin(seq);
   if (chunk.resource_initializer_event_id) {
     submission_->waitEvent(initializer.event(), chunk.resource_initializer_event_id);
@@ -257,7 +276,7 @@ CommandQueue::EncodingThread() {
   uint64_t internal_seq = 1;
   while (!stopped.load()) {
     ready_for_encode.wait(internal_seq, std::memory_order_acquire);
-    if (stopped.load())
+    if (stopped.load() || removed()) // gw2 (#374)
       break;
     // perform...
     auto &chunk = chunks[internal_seq % kCommandChunkCount];
@@ -276,13 +295,16 @@ CommandQueue::WaitForFinishThread() {
   uint64_t internal_seq = 1;
   while (!stopped.load()) {
     ready_for_commit.wait(internal_seq, std::memory_order_acquire);
-    if (stopped.load())
+    if (stopped.load() || removed()) // gw2 (#374)
       break;
     auto &chunk = chunks[internal_seq % kCommandChunkCount];
     // gw2 (#78): every commit of the chunk completed (Metal 4: and its completion event), with their
     // records (#77); then its report
     bool stats = gw2::statsEnabled();
-    auto completed = submission_->wait(internal_seq, chunk.chunk_event_id, stats);
+    auto result = submission_->wait(internal_seq, chunk.chunk_event_id, stats);
+    if (!result) // gw2 (#374): no completion token, no retirement
+      break;
+    auto completed = std::move(*result);
     ReportCompletedChunk(chunk, completed, stats);
 
     if (chunk.signal_frame_latency_fence_ != ~0ull)
@@ -355,6 +377,8 @@ CommandQueue::RetireChunk(CommandChunk &chunk, uint64_t seq, CompletedChunk &&co
 void
 CommandQueue::DrainChunks() {
   auto drained = submission_->drain();
+  if (!drained) // gw2 (#374)
+    return;
   gw2::lifetime::detachQueue(lifetime_id_); // gw2 (#31): nothing of this queue is in use any more
   if (!ledger_.drain(drained, [this](uint32_t slot) { chunks[slot].reset(); })) {
     // never expected: the holds stay until the ledger goes with the queue; the chunks' own state goes now

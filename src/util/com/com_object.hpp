@@ -77,6 +77,7 @@ template <typename... Base> class ComObjectWithInitialRef : public Base... {
 
 public:
   virtual ~ComObjectWithInitialRef() {}
+  virtual bool gw2Quarantine() { return false; } // gw2 (#374)
 
   ULONG STDMETHODCALLTYPE AddRef() {
     uint32_t refCount = m_refCount++;
@@ -98,7 +99,8 @@ public:
     uint32_t refPrivate = --m_refPrivate;
     if (unlikely(!refPrivate)) {
       m_refPrivate += 0x80000000;
-      delete this;
+      if (!gw2Quarantine()) // gw2 (#374)
+        delete this;
     }
   }
 

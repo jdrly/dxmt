@@ -761,6 +761,8 @@ main() {
     if (!queue.valid())
       return 1;
     fx.queue = &queue;
+    if (auto *v = getenv("DXMT_MTL4_DEVICE_LOSS"); v && std::string(v) == "1")
+      queue.enableDeviceLoss([](const WMTFailure &) { std::abort(); });
     MTLResidencySetDescriptor *set_desc = [MTLResidencySetDescriptor new];
     fx.device_set = [fx.device newResidencySetWithDescriptor:set_desc error:nil];
     queue.queue().addResidencySet(WMT::ResidencySet{H(fx.device_set)});

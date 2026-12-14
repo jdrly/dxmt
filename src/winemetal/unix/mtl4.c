@@ -18,6 +18,7 @@
 #import <QuartzCore/QuartzCore.h>
 #define WINEMETAL_API
 #include "../winemetal_thunks.h"
+#include "../winemetal_device_loss.h"
 #include "airconv_public.h"
 #include "mtl4.h"
 
@@ -115,6 +116,38 @@ _MTL4CommandBuffer_useResidencySet(void *obj) {
 
 static os_unfair_lock g_event_lock = OS_UNFAIR_LOCK_INIT;
 
+static void
+report_failure(struct WMTMtl4CommitFeedback *fb, NSError *error, bool present, uint64_t reached) {
+  NSArray<NSError *> *causes = error.userInfo[NSMultipleUnderlyingErrorsKey];
+  if (causes.count) {
+    for (NSError *cause in causes)
+      report_failure(fb, cause, present, reached);
+    return;
+  }
+  NSString *text = error.description;
+  bool page_fault = [text containsString:@"PageFault"] || (present && error.code == MTLCommandBufferErrorPageFault);
+  bool ignored = [text containsString:@"SubmissionsIgnored"];
+  struct WMTFailure failure = {error.code, fb->seq, fb->split, fb->value, reached,
+                               fb->gpu_start, fb->gpu_end, present, 0, page_fault, ignored};
+  WMTReportFailure(fb->loss.ptr, failure, [text containsString:@"InnocentVictim"],
+                   error.code == MTLCommandBufferErrorDeviceRemoved || error.code == MTLCommandBufferErrorAccessRevoked);
+}
+
+NTSTATUS
+_MTL4ObservePresent(void *obj) {
+  struct unixcall_generic_obj_ptr_noret *params = obj;
+  struct WMTMtl4CommitFeedback *fb = params->arg.ptr;
+  [(id<MTLCommandBuffer>)params->handle addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
+    if (buffer.status == MTLCommandBufferStatusError) {
+      fb->gpu_start = buffer.GPUStartTime;
+      fb->gpu_end = buffer.GPUEndTime;
+      report_failure(fb, buffer.error, true, [(id<MTLSharedEvent>)fb->shown signaledValue]);
+    }
+    __atomic_store_n(&fb->done, 1, __ATOMIC_RELEASE);
+  }];
+  return STATUS_SUCCESS;
+}
+
 /* one commit with feedback */
 static void
 commit_with_feedback(
@@ -128,6 +161,8 @@ commit_with_feedback(
     feedback->gpu_start = fb.GPUStartTime;
     feedback->gpu_end = fb.GPUEndTime;
     feedback->error = (obj_handle_t)[fb.error retain];
+    if (feedback->error && feedback->loss.ptr)
+      report_failure(feedback, fb.error, false, event.signaledValue);
     atomic_store_explicit((_Atomic uint64_t *)&feedback->done, 1, memory_order_release);
     if (event) {
       /* only forward: should handlers of two commits run at once, a waiter for the later value

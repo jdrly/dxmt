@@ -79,7 +79,7 @@ Metal3Submission::commit(uint64_t seq) {
 // committed first (gw2 #10; held in the retirement ledger, committed earlier on this queue, so done or
 // about to be). A buffer still pending is waited for here, never on the encode thread, the last one
 // first as before. GPU times only with `timing` (DXMT_STATS).
-CompletedChunk
+std::optional<CompletedChunk>
 Metal3Submission::wait(uint64_t seq, uint64_t, bool timing) {
   auto splits = hooks_.split_buffers(seq);
   WMT::CommandBuffer last = slot(seq);
@@ -177,10 +177,13 @@ Metal4Submission::commit(uint64_t seq) {
 // DXMT_MTL4_PRESENT=mtl3, the chunk's Metal 3 present buffers follow as its last records, read as
 // Metal 3 reads its buffers (`timing`: their GPU times), so the GPU line and PRESENT's aftergpu read
 // the present pass.
-CompletedChunk
+std::optional<CompletedChunk>
 Metal4Submission::wait(uint64_t seq, uint64_t completion_value, bool timing) {
   auto &commits = queue_->wait(seq);
-  if (completion_event_.signaledValue() < completion_value) {
+  if (queue_->loss()) {
+    if (!queue_->waitCompletion(completion_event_, seq, completion_value))
+      return std::nullopt;
+  } else if (completion_event_.signaledValue() < completion_value) {
     bool warned = false;
     while (!completion_event_.waitUntilSignaledValue(completion_value, 1000)) {
       if (!warned)
@@ -197,6 +200,8 @@ Metal4Submission::wait(uint64_t seq, uint64_t completion_value, bool timing) {
     Metal3Buffer buffer{presents[i].cmdbuf};
     gw2::recordMetal3Commit(buffer, uint32_t(at), at + 1 == records_.size(), timing, records_[at]);
   }
+  if (queue_->removed())
+    return std::nullopt;
   return issue(seq, records_, gw2::ReportOrder::CommitOrder);
 }
 
@@ -207,7 +212,9 @@ Metal4Submission::retireChunk(const CompletedChunk &chunk) {
 
 gw2::DrainedQueue
 Metal4Submission::drain() {
-  queue_->waitIdle(); // every committed command buffer (the chunks' attached_cmdbuf is null on Metal 4)
+  queue_->waitIdle();
+  if (queue_->removed())
+    return gw2::DrainedQueue::failed();
   return drained();
 }
 

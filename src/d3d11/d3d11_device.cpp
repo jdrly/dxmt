@@ -760,6 +760,8 @@ public:
   UINT STDMETHODCALLTYPE GetCreationFlags() override { return feature_flags_ & 0x7fffffff; }
 
   HRESULT STDMETHODCALLTYPE GetDeviceRemovedReason() override {
+    if (device_.queue().removed()) // gw2 (#374)
+      return DXGI_ERROR_DEVICE_REMOVED;
     // unless we are deal with eGPU, this method should awalys return S_OK?
     return S_OK;
   }
@@ -1234,6 +1236,15 @@ public:
       else
         local_kmt_ = create.hDevice;
     }
+  }
+
+  bool gw2Quarantine() override { // gw2 (#374)
+    if (!cmd_queue_.deviceLoss())
+      return false;
+    if (this_thread::isInModuleDetachment())
+      return true;
+    cmd_queue_.WaitCommittedRetired();
+    return cmd_queue_.removed();
   }
 
   ~MTLD3D11DXGIDevice() {

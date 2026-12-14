@@ -85,6 +85,7 @@ private:
 
 class DrainedQueue {
 public:
+  static DrainedQueue failed() { return DrainedQueue(nullptr); }
   DrainedQueue(DrainedQueue &&o) noexcept : issuer_(std::exchange(o.issuer_, nullptr)) {}
   DrainedQueue &
   operator=(DrainedQueue &&o) noexcept {

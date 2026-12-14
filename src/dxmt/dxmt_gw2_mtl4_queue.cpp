@@ -8,6 +8,7 @@
 #include <format>
 #include <iterator>
 #include <thread>
+#include <tuple>
 
 namespace dxmt::gw2 {
 
@@ -179,7 +180,13 @@ Mtl4Queue::Mtl4Queue(WMT::Device device, uint32_t slots, bool allocator_pool) :
 }
 
 Mtl4Queue::~Mtl4Queue() {
-  waitIdle();
+  if (!removed())
+    waitIdle();
+  if (removed()) {
+    new std::tuple(std::move(loss_), std::move(records_), std::move(slots_), std::move(tables_), std::move(queue_),
+                   std::move(frame_event_), std::move(shown_event_), std::move(serial_event_), std::move(event_));
+    return;
+  }
   for (auto &slot : slots_) {
     for (auto *commit : slot.commits)
       if (commit->feedback.error)
@@ -280,6 +287,11 @@ Mtl4Queue::acquire() {
 
 void
 Mtl4Queue::recycle(Mtl4Commit *commit) {
+  if (loss_ && commit->feedback.error) {
+    WMT::Object{commit->feedback.error}.release();
+    commit->cmdbuf = WMT::Reference<WMT::MTL4CommandBuffer>{};
+    return;
+  }
   if (commit->feedback.error)
     WMT::Object{commit->feedback.error}.release();
   commit->feedback = {};
@@ -309,6 +321,8 @@ Mtl4Queue::begin(uint64_t seq) {
     }
     s.allocator.used = true;
   }
+  if (loss_)
+    s.seq = seq;
   commit->cmdbuf.begin(s.allocator.ref);
   s.open = commit;
   return *commit;
@@ -341,13 +355,21 @@ Mtl4Queue::commit(uint64_t seq) {
   // gw2 (#382, #384): DXMT_MTL4_SERIALIZE's `split`: it starts after the command buffer committed before
   // it ended (every commit goes through here, one value apart), and it raises the event for the next one
   const bool serial = serial_parts_ & kSerializeSplit;
-  if (serial && commit->value > 1) {
+  if (serial && commit->value > 1 && !removed()) {
     queue_.waitForEvent(serial_event_, commit->value - 1);
     metal4SerialCount(kSerializeSplit);
   }
   WMT::MTL4CommandBuffer cmdbuf = commit->cmdbuf;
+  if (loss_) {
+    commit->feedback.loss.set(&loss_->shared);
+    commit->feedback.seq = seq;
+    commit->feedback.split = s.commits.size();
+    commit->feedback.value = commit->value;
+    if (removed())
+      return;
+  }
   queue_.commit(&cmdbuf, 1, &commit->feedback, event_, commit->value);
-  if (serial)
+  if (serial && !removed())
     queue_.signalEvent(serial_event_, commit->value);
   committed_value_.store(commit->value, std::memory_order_release);
   if (statsEnabled())
@@ -414,12 +436,14 @@ Mtl4Queue::relayWord(uint64_t seq, bool take) {
 
 void
 Mtl4Queue::waitForEvent(WMT::Event event, uint64_t value) {
-  queue_.waitForEvent(event, value);
+  if (!removed())
+    queue_.waitForEvent(event, value);
 }
 
 void
 Mtl4Queue::signalEvent(WMT::Event event, uint64_t value) {
-  queue_.signalEvent(event, value);
+  if (!removed())
+    queue_.signalEvent(event, value);
 }
 
 bool
@@ -434,7 +458,19 @@ Mtl4Queue::enableMetal3Present() {
 
 void
 Mtl4Queue::addMetal3Present(uint64_t seq, WMT::CommandBuffer cmdbuf, uint64_t value) {
-  slot(seq).metal3.push_back(Metal3Present{WMT::Reference<WMT::CommandBuffer>(cmdbuf), value});
+  auto &s = slot(seq);
+  Metal3Present present{WMT::Reference<WMT::CommandBuffer>(cmdbuf), value, {}};
+  if (loss_) {
+    present.observation = std::make_unique<WMTMtl4CommitFeedback>();
+    auto &fb = *present.observation;
+    fb.loss.set(&loss_->shared);
+    fb.seq = seq;
+    fb.split = s.commits.size() + s.metal3.size() + 1;
+    fb.value = value;
+    fb.shown = shown_event_.handle;
+    MTL4ObservePresent(cmdbuf.handle, &fb);
+  }
+  s.metal3.push_back(std::move(present));
 }
 
 // gw2 (#227): a Metal 3 present buffer completed. If it failed, `shown` may never reach its value, and
@@ -445,7 +481,14 @@ Mtl4Queue::addMetal3Present(uint64_t seq, WMT::CommandBuffer cmdbuf, uint64_t va
 void
 Mtl4Queue::waitMetal3(const Metal3Present &present) {
   WMT::CommandBuffer cmdbuf = present.cmdbuf;
-  cmdbuf.waitUntilCompleted();
+  if (auto *fb = present.observation.get()) {
+    if (!loss_->until(fb->seq, present.value, [&](uint64_t &reached) {
+          reached = shown_event_.signaledValue();
+          return __atomic_load_n(&fb->done, __ATOMIC_ACQUIRE) && cmdbuf.status() >= WMTCommandBufferStatusCompleted;
+        }))
+      return;
+  } else
+    cmdbuf.waitUntilCompleted();
   const bool failed = cmdbuf.status() == WMTCommandBufferStatusError;
   if (failed)
     g_errors.fetch_add(1, std::memory_order_relaxed);
@@ -470,8 +513,26 @@ Mtl4Queue::waitMetal3(const Metal3Present &present) {
     );
 }
 
+bool
+Mtl4Queue::waitCompletion(WMT::SharedEvent event, uint64_t seq, uint64_t value) {
+  return loss_->wait(seq, value, [&](uint64_t &reached) {
+    reached = event.signaledValue();
+    return reached >= value || event.waitUntilSignaledValue(value, 10);
+  });
+}
+
 void
 Mtl4Queue::waitCommit(Mtl4Commit *commit, uint64_t seq) {
+  if (loss_) {
+    if (waitCompletion(event_, seq, commit->value))
+      loss_->until(seq, commit->value, [&](uint64_t &reached) {
+        if (commit->done())
+          return true;
+        reached = event_.signaledValue();
+        return false;
+      });
+    return;
+  }
   // a GPU fault or hang shows here instead of as a silent stall; Metal 3's waitUntilCompleted
   // blocks the same way, without a line
   static std::atomic<uint32_t> s_slow_lines{0};
@@ -497,6 +558,8 @@ Mtl4Queue::waitCommit(Mtl4Commit *commit, uint64_t seq) {
 const std::vector<Mtl4Commit *> &
 Mtl4Queue::wait(uint64_t seq) {
   auto &s = slot(seq);
+  if (loss_ && s.open)
+    loss_->cancel(seq);
   // gw2 (#227): the Metal 3 presents first. Each needs only this queue's commits before it, and the
   // commits after it wait for its `shown` (gw2 #271: with DXMT_MTL4_SHOWN_WAIT=write, from the first
   // one that writes the presented texture), which waitMetal3 signals itself after a failure
@@ -504,6 +567,8 @@ Mtl4Queue::wait(uint64_t seq) {
     waitMetal3(present);
   for (auto *commit : s.commits) {
     waitCommit(commit, seq);
+    if (removed())
+      break;
     if (commit->feedback.error)
       g_errors.fetch_add(1, std::memory_order_relaxed);
   }
@@ -515,6 +580,14 @@ Mtl4Queue::wait(uint64_t seq) {
 void
 Mtl4Queue::retire(uint64_t seq) {
   auto &s = slot(seq);
+  if (loss_ && (removed() || s.open || std::any_of(s.commits.begin(), s.commits.end(), [](auto *cb) {
+        return !cb->value || !cb->done();
+      }) || std::any_of(s.metal3.begin(), s.metal3.end(), [](auto &present) {
+        return !__atomic_load_n(&present.observation->done, __ATOMIC_ACQUIRE);
+      }))) {
+    loss_->cancel(seq);
+    return;
+  }
   // gw2 (#375): the allocator is reset below; every command buffer of the chunk must be done
   if (audit_ && s.allocator.ref) {
     const unsigned buffers = unsigned(s.commits.size());
@@ -559,8 +632,14 @@ Mtl4Queue::retire(uint64_t seq) {
 
 void
 Mtl4Queue::waitIdle() {
-  if (!event_)
+  if (!event_ || removed())
     return;
+  if (loss_)
+    for (auto &s : slots_)
+      if (s.open) {
+        loss_->cancel(s.seq);
+        return;
+      }
   // gw2 (#227): the Metal 3 presents first, in present order (each one's `frame` may come after the
   // `shown` of the one before), so a failed one can't leave the queue waiting for `shown`
   std::vector<const Metal3Present *> presents;
@@ -570,6 +649,14 @@ Mtl4Queue::waitIdle() {
   std::sort(presents.begin(), presents.end(), [](auto *a, auto *b) { return a->value < b->value; });
   for (auto *present : presents)
     waitMetal3(*present);
+  if (loss_) {
+    for (auto &s : slots_)
+      for (auto *commit : s.commits)
+        waitCommit(commit, commit->feedback.seq);
+    if (last_completion_)
+      waitCompletion(completion_, last_seq_, last_completion_);
+    return;
+  }
   uint64_t last = committed_value_.load(std::memory_order_acquire);
   if (last)
     event_.waitUntilSignaledValue(last, ~0ull);
