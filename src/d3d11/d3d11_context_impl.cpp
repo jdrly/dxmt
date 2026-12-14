@@ -1171,6 +1171,9 @@ public:
         return;
       if (auto staging_dst = GetStagingResource(pDstBuffer, 0)) {
         SwitchToBlitEncoder(CommandBufferState::ReadbackBlitEncoderActive);
+        gw2::recordCopy(gw2_api_thread_.stats(), ctx_state, *staging_dst, [&] { // gw2 (#409)
+          return gw2::CopySource::buffer(4);
+        });
         UseCopyDestination(staging_dst);
         EmitOP([=, dst_ = std::move(staging_dst), counter = uav->counter(),
                 uav_buffer = uav->buffer()](ArgumentEncodingContext &enc) {
@@ -3991,8 +3994,12 @@ public:
     if (SrcBox.right <= SrcBox.left)
       return;
     if (auto staging_dst = GetStagingResource(pDstResource, DstSubresource)) {
+      auto gw2_source = [&] { // gw2 (#409)
+        return gw2::CopySource::buffer(SrcBox.right - SrcBox.left);
+      };
       if (auto staging_src = GetStagingResource(pSrcResource, SrcSubresource)) {
         SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
+        gw2::recordCopy(gw2_api_thread_.stats(), ctx_state, *staging_dst, gw2_source); // gw2 (#409)
         UseCopyDestination(staging_dst);
         UseCopySource(staging_src);
         EmitOP([dst_ = std::move(staging_dst), src_ = std::move(staging_src), DstX,
@@ -4011,6 +4018,7 @@ public:
       } else if (auto src = GetResourceCommon(pSrcResource)) {
         // copy from device to staging
         SwitchToBlitEncoder(CommandBufferState::ReadbackBlitEncoderActive);
+        gw2::recordCopy(gw2_api_thread_.stats(), ctx_state, *staging_dst, gw2_source); // gw2 (#409)
         UseCopyDestination(staging_dst);
         EmitOP([src_ = src->buffer(), dst_ = std::move(staging_dst), DstX, SrcBox](ArgumentEncodingContext &enc) {
           auto [src, src_offset] = enc.access(src_, SrcBox.left, SrcBox.right - SrcBox.left, ResourceAccess::Read);
@@ -4085,8 +4093,12 @@ public:
   void
   CopyTextureBitcast(TextureCopyCommand &&cmd) {
     if (auto staging_dst = GetStagingResource(cmd.pDst, cmd.DstSubresource)) {
+      auto gw2_source = [&] { // gw2 (#409)
+        return gw2::CopySource::texture<D3D11_RESOURCE_DIMENSION>(cmd, cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_BC);
+      };
       if (auto staging_src = GetStagingResource(cmd.pSrc, cmd.SrcSubresource)) {
         SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
+        gw2::recordCopy(gw2_api_thread_.stats(), ctx_state, *staging_dst, gw2_source); // gw2 (#409)
         UseCopyDestination(staging_dst);
         UseCopySource(staging_src);
         EmitOP([dst_ = std::move(staging_dst), src_ = std::move(staging_src),
@@ -4119,6 +4131,7 @@ public:
       } else if (auto src = GetTexture(cmd.pSrc)) {
         if (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_EMULATED_LINEAR_DEPTH_STENCIL) {
           InvalidateCurrentPass(true, gw2::PassClose::Copy);
+          gw2::recordCopy(gw2_api_thread_.stats(), ctx_state, *staging_dst, gw2_source); // gw2 (#409)
           UseCopyDestination(staging_dst);
           EmitOP([src_ = std::move(src), dst_ = std::move(staging_dst),
                   cmd = std::move(cmd)](ArgumentEncodingContext &enc) {
@@ -4131,6 +4144,7 @@ public:
           return;
         }
         SwitchToBlitEncoder(CommandBufferState::ReadbackBlitEncoderActive);
+        gw2::recordCopy(gw2_api_thread_.stats(), ctx_state, *staging_dst, gw2_source); // gw2 (#409)
         UseCopyDestination(staging_dst);
         EmitOP([src_ = std::move(src), dst_ = std::move(staging_dst),
               cmd = std::move(cmd)](ArgumentEncodingContext &enc) {
@@ -6153,6 +6167,7 @@ public:
   std::vector<used_dynamic_buffer> used_dynamic_buffers;
   std::vector<used_dynamic_lineartexture> used_dynamic_lineartextures;
   std::vector<Rc<StagingResource>> read_staging_resources;
+  gw2::DeferredCopies gw2_copies; // gw2 (#409)
   std::vector<Rc<StagingResource>> written_staging_resources;
   uint32_t visibility_query_count = 0;
   std::vector<std::pair<Com<MTLD3D11OcclusionQuery>, uint32_t>> issued_visibility_query;

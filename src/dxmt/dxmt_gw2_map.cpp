@@ -1,7 +1,9 @@
 #include "dxmt_gw2_map.hpp"
+#include "dxmt_gw2_readback.hpp"
 #include "dxmt_gw2_stats.hpp"
 #include "dxmt_gw2_switches.hpp"
 #include "util_env.hpp"
+#include <algorithm>
 #include <atomic>
 #include <format>
 #include <string>
@@ -35,7 +37,35 @@ bufferMapKind(uint32_t usage, uint32_t bind_flags) {
   return MapKind(base + 3);
 }
 
+ReadbackLog readbacks;
+
+std::string
+ReadbackLog::drain(int64_t now) {
+  if (state_.load(std::memory_order_acquire) != Ready || now < next_)
+    return {};
+  const auto &e = event_;
+  const auto &src = e.copy.source;
+  constexpr const char *kinds[] = {"unknown", "buf", "tex1d", "tex2d", "tex3d"};
+  auto line = std::format(
+      "frame={} kind={} format={} size={}x{}x{} bytes={} seq={} map={} flags={} coherent={} required={} "
+      "flush={} wait.ms={:.3f} age.frames={} age.ms={:.3f}",
+      e.frame, kinds[src.kind], src.format, src.width, src.height, src.depth, src.bytes, e.copy.seq,
+      kMapOpNames[unsigned(mapOp(e.type))], e.flags, e.coherent, e.required, e.flushed ? "map" : "none",
+      e.wait_ns / 1e6, e.frame - e.copy.frame, std::max<int64_t>(0, e.map_ns - e.copy.time) / 1e6
+  );
+  next_ = now + 2'000'000'000;
+  state_.store(++emitted_ == 128 ? Done : Empty, std::memory_order_release);
+  return line;
+}
+
 namespace {
+
+std::string
+readbackSection(double, uint32_t) {
+  return statsEnabled() ? readbacks.drain(nowNs()) : std::string{};
+}
+
+SectionRegistrar s_readback("READBACK", &readbackSection);
 
 using counter = std::atomic<uint64_t>;
 

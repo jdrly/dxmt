@@ -231,6 +231,7 @@ public:
   // unscaled, less the clock's floor. The destructor adds that one to PACE without reading the clock
   // again, so another sampler of the call (MapScope) takes the same interval.
   int64_t stop();
+  int64_t startNs() const { return t0_; }
   // gw2 (#202): the thread of an outer scope that times its call, else null (stats off, nested, or
   // not drawn)
   ApiThread *

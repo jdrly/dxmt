@@ -1,5 +1,7 @@
 // gw2-test: pure
-// gw2-build: clang++ -std=c++20 -Itests/gw2/shim -Isrc/dxmt tests/gw2/update_scope_test.cpp src/dxmt/dxmt_gw2_stats.cpp src/dxmt/dxmt_gw2_map.cpp src/dxmt/dxmt_gw2_switches.cpp -o $OUT
+// gw2-build: clang++ -std=c++20 -DGW2_TEST_REAL_ENV -Itests/gw2/shim -Isrc/dxmt tests/gw2/update_scope_test.cpp src/dxmt/dxmt_gw2_stats.cpp src/dxmt/dxmt_gw2_map.cpp src/dxmt/dxmt_gw2_switches.cpp -o $OUT
+// gw2-run: DXMT_STATS=1 "$OUT" on
+// gw2-run: DXMT_STATS=0 "$OUT" off
 //
 // gw2 (#145): host-side test of gw2::UpdateScope, the counting of an UpdateSubresource that the
 // immediate context handles in one call, without its Map and Unmap. MAP and PACE must count what the
@@ -16,6 +18,7 @@
 //     src/dxmt/dxmt_gw2_stats.cpp src/dxmt/dxmt_gw2_map.cpp src/dxmt/dxmt_gw2_switches.cpp -o /tmp/update_scope_test && /tmp/update_scope_test
 
 #include "dxmt_gw2_map.hpp"
+#include "dxmt_gw2_readback.hpp"
 #include "log/log.hpp"
 #include <windows.h>
 #include <algorithm>
@@ -92,8 +95,73 @@ spinNs(int64_t ns) {
   }
 }
 
+static void
+testReadback(bool on) {
+  struct Resource {
+    StagingCopy gw2_copy;
+  } dst{};
+  struct Queue {
+    uint64_t CurrentSeqId() { return 73; }
+    uint64_t CurrentFrameSeq() { return 12; }
+  };
+  struct Context {
+    Queue cmd_queue;
+  } context;
+  ApiThreadCache cache;
+  CHECK(cache.stats() == on);
+  struct Texture {
+    unsigned descriptions = 0;
+    void GetType(unsigned *kind) {
+      ++descriptions;
+      *kind = 3;
+    }
+  } texture;
+  struct {
+    Texture *pSrc;
+    struct { unsigned Format; } Src;
+    struct { unsigned BytesPerTexel; } SrcFormat;
+    struct { uint64_t width, height, depth; } SrcSize;
+  } cmd{&texture, {28}, {4}, {16, 8, 1}};
+  auto reads = fake::qpc_reads;
+  recordCopy(cache.stats(), context, dst, [&] {
+    return CopySource::texture<unsigned>(cmd, false);
+  });
+  CHECK(texture.descriptions == unsigned(on));
+  CHECK(fake::qpc_reads - reads == unsigned(on));
+  if (!on) {
+    CHECK(dst.gw2_copy.seq == 0);
+    return;
+  }
+  Readback event{dst.gw2_copy, 15, 70, 73, 1, 0, dst.gw2_copy.time + 1'250'000, 49'125'000, true};
+  cmd.SrcSize = {7, 3, 1};
+  cmd.SrcFormat.BytesPerTexel = 8;
+  CHECK(CopySource::texture<unsigned>(cmd, true).bytes == 16);
+  ReadbackLog log;
+  log.record(event);
+  event.copy.source = CopySource::buffer(32);
+  event.flushed = false;
+  log.record(event);
+  CHECK(log.drain(0) == "frame=15 kind=tex2d format=28 size=16x8x1 bytes=512 seq=73 map=read flags=0 "
+                        "coherent=70 required=73 flush=map wait.ms=49.125 age.frames=3 age.ms=1.250");
+  for (int i = 1; i <= 128; ++i) {
+    log.record(event);
+    int64_t now = i * 2'000'000'000LL;
+    CHECK(log.drain(now - 1).empty());
+    auto line = log.drain(now);
+    CHECK(line.empty() == (i == 128));
+    if (i < 128) {
+      CHECK(line.find("kind=buf format=0 size=32x1x1 bytes=32") != std::string::npos);
+      CHECK(line.find("flush=none") != std::string::npos);
+    }
+  }
+}
+
 int
-main() {
+main(int argc, char **argv) {
+  bool on = argc == 1 || std::strcmp(argv[1], "on") == 0;
+  testReadback(on);
+  if (!on)
+    return failures != 0;
   fake::tid = 7; // never presents: PACE's calls and time go to the other threads' pool
   CHECK(statsEnabled());
 

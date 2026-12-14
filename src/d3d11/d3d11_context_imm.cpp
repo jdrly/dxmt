@@ -475,8 +475,14 @@ public:
         auto t1 = clock::now();
         statistics.sync_count++;
         statistics.sync_interval += (t1 - t0);
-        if (gw2_api_thread_.stats()) // gw2 (#3): HITCH's sync, with the render thread's interval
-          gw2::waitAdd(gw2::Wait::Sync, std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+        if (gw2_api_thread_.stats()) { // gw2 (#3, #409): HITCH's sync, with the render thread's interval
+          auto wait_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
+          gw2::waitAdd(gw2::Wait::Sync, wait_ns);
+          gw2::readbacks.record({
+              staging->gw2_copy, cmd_queue.CurrentFrameSeq(), coherent_seq_id, coherent_seq_id + uint64_t(result),
+              uint32_t(MapType), MapFlags, gw2_map.startNs(), wait_ns, current_seq_id != cmd_queue.CurrentSeqId()
+          });
+        }
         current_seq_id = cmd_queue.CurrentSeqId();
         coherent_seq_id = cmd_queue.CoherentSeqId();
       };
@@ -804,6 +810,8 @@ public:
       staging->useCopySource(seq_id);
     }
 
+    if (gw2_api_thread_.stats()) // gw2 (#409)
+      cmdlist->gw2_copies.replay(cmdlist->written_staging_resources, cmd_queue, seq_id);
     for (const auto &staging : cmdlist->written_staging_resources) {
       staging->useCopyDestination(seq_id);
     }
