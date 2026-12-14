@@ -35,7 +35,7 @@ enum class ThreadPriority : int32_t {
   Lowest,
 };
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(DXMT_GW2_THREAD_TEST) // gw2 (#187): exercise the PE wrapper natively
 // gw2 (#137): pins the calling module (the DLL this static library is linked into) for the process,
 // once, before its first thread starts. Its threads run its own code, and some never end (the recipe
 // writer), so FreeLibrary must not unmap it.
@@ -54,17 +54,28 @@ void pinModuleForThreads();
 class ThreadFn : public RcObject {
   using Proc = std::function<void()>;
 
-public:
-  ThreadFn(Proc &&proc) : m_proc(std::move(proc)) {
-    // Reference for the thread function
-    this->incRef();
+  friend class thread; // gw2 (#187): acquire the owner's Rc before CreateThread can run threadProc
 
+  ThreadFn(Proc &&proc) : m_proc(std::move(proc)), m_handle(nullptr) {}
+
+  void start() {
     pinModuleForThreads(); // gw2 (#137)
+    this->incRef();
     m_handle = ::CreateThread(nullptr, 0x100000, ThreadFn::threadProc, this,
                               STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
 
-    if (m_handle == nullptr)
+    if (m_handle == nullptr) {
+      this->decRef();
       throw MTLD3DError("Failed to create thread");
+    }
+  }
+
+public:
+  uint32_t decRef() { // gw2 (#187): only ThreadFn deletes itself at zero
+    auto remaining = RcObject::decRef();
+    if (!remaining)
+      delete this;
+    return remaining;
   }
 
   ~ThreadFn() {
@@ -78,6 +89,7 @@ public:
   }
 
   void join() {
+    Rc<ThreadFn> keepAlive(this); // gw2 (#187): through the wait and handle close
     if (::WaitForSingleObjectEx(m_handle, INFINITE, FALSE) == WAIT_FAILED)
       throw MTLD3DError("Failed to join thread");
     this->detach();
@@ -123,7 +135,9 @@ public:
   thread() {}
 
   explicit thread(std::function<void()> &&func)
-      : m_thread(new ThreadFn(std::move(func))) {}
+      : m_thread(new ThreadFn(std::move(func))) {
+    m_thread->start(); // gw2 (#187): the worker can finish before start returns
+  }
 
   thread(thread &&other) : m_thread(std::move(other.m_thread)) {}
 
@@ -152,6 +166,7 @@ private:
   Rc<ThreadFn> m_thread;
 };
 
+#ifndef DXMT_GW2_THREAD_TEST // gw2 (#187): omit unrelated Win32 primitives
 namespace this_thread {
 inline void yield() { SwitchToThread(); }
 
@@ -342,6 +357,7 @@ private:
   CONDITION_VARIABLE m_cond;
 };
 
+#endif
 #else
 class thread : public std::thread {
 public:
