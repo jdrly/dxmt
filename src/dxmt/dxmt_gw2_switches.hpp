@@ -176,4 +176,7 @@ strtoul32(const std::string &raw, const uint32_t &fallback) {
 
 } // namespace legacy
 
+inline constexpr char flightName[] = "DXMT_FLIGHT";
+extern Switch<bool> flightSwitch;
+
 } // namespace dxmt::sw

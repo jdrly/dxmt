@@ -1,6 +1,8 @@
 // gw2-test: pure
 // gw2-build: clang -std=gnu2x -DDXMT_NATIVE=1 -Isrc/nativemetal -Isrc/winemetal -c src/winemetal/winemetal_thunks.c -o ${OUT}.o
-// gw2-build: clang++ -std=c++20 -O1 -pthread -Itests/gw2/shim -Isrc/util -Isrc/winemetal -Isrc/dxmt tests/gw2/device_loss_test.cpp src/dxmt/dxmt_gw2_submission.cpp src/dxmt/dxmt_gw2_mtl4_queue.cpp ${OUT}.o -o $OUT
+// gw2-build: clang -std=gnu2x -O2 -c src/winemetal/unix/flight.c -o ${OUT}.flight.o
+// gw2-build: clang++ -std=c++20 -O1 -pthread -Itests/gw2/shim -Isrc/util -Isrc/winemetal -Isrc/dxmt tests/gw2/device_loss_test.cpp src/dxmt/dxmt_gw2_submission.cpp src/dxmt/dxmt_gw2_mtl4_queue.cpp ${OUT}.o ${OUT}.flight.o -o $OUT
+// gw2-run: "$OUT" "$T/device-loss.flight"
 
 #include "dxmt_gw2_mtl4_queue.hpp"
 #include "dxmt_gw2_submission.hpp"
@@ -9,6 +11,8 @@
 #include "util_cpu_fence.hpp"
 #include <cassert>
 #include <thread>
+#include "log/log.hpp"
+#include "dxmt_gw2_residency.hpp"
 
 using namespace dxmt;
 using namespace std::chrono_literals;
@@ -24,11 +28,22 @@ static uint64_t handles, resets, clears;
 static std::atomic<uint64_t> completion, feedback, logs, wakes;
 static WMTMtl4CommitFeedback *present;
 static WMTCommandBufferStatus status;
-static uint64_t commits, blocking;
+static uint64_t commits, blocking, calls;
+static std::string line;
+extern "C" int _WMTFlight(void *);
 
 extern "C" int
 wmt_native_dispatch(WMTCall call, void *p) {
   switch (call) {
+  case WMTCall_WMTFlight:
+    ++calls;
+    return _WMTFlight(p);
+  case WMTCall_MTLResidencySet_allocationCount:
+    static_cast<unixcall_generic_obj_uint64_ret *>(p)->ret = 7;
+    break;
+  case WMTCall_MTLCommandBuffer_error:
+    static_cast<unixcall_generic_obj_obj_ret *>(p)->ret = 42;
+    break;
   case WMTCall_MTLDevice_newMTL4CommandQueue:
   case WMTCall_MTLDevice_newSharedEvent:
   case WMTCall_MTLDevice_newCommandAllocator:
@@ -61,7 +76,10 @@ wmt_native_dispatch(WMTCall call, void *p) {
     break;
   case WMTCall_MTLCommandBuffer_waitUntilCompleted: blocking++; break;
   case WMTCall_MTL4CommandQueue_commit: commits++; break;
-  case WMTCall_MTL4CommandAllocator_reset: resets++; break;
+  case WMTCall_MTL4CommandAllocator_reset:
+    ++resets;
+    static_cast<unixcall_generic_obj_uint64_ret *>(p)->ret = 512;
+    break;
   case WMTCall_MTLResidencySet_removeAllAllocations: clears++; break;
   default: break;
   }
@@ -146,7 +164,86 @@ splitFault(unsigned split) {
   assert(static_cast<WMTDeviceLoss *>(late->loss.ptr)->terminal.first.code == 2);
 }
 
-int main() {
+static std::string readDump(const char *path) {
+  std::ifstream in(path);
+  return {std::istreambuf_iterator<char>(in), {}};
+}
+
+static void errors(const char *path) {
+  assert(!calls);
+  gw2::Flight m4(path);
+  gw2::flight = &m4;
+  Logger::on_error = [](auto &message) {
+    if (message.starts_with("Metal 4: chunk run")) {
+      assert(line.empty());
+      line = message;
+    }
+  };
+  {
+    Fixture f;
+    finish(f.submit());
+    completion = 1;
+    auto completed = f.sub.wait(1, 1, false);
+    assert(completed && f.sub.retire(std::move(*completed)));
+    std::atomic_uint64_t depth{4};
+    f.queue->setDepth(&depth);
+    f.queue->setFrame(3, 18);
+    gw2::residencyTotals = {12, 12, 9, 6};
+    auto &first = f.submit(3);
+    first.queued = 9.5;
+    auto &last = f.submit(3);
+    assert(!std::ifstream(path));
+    gw2::residencyTotals = {16, 15, 11, 7};
+    finish(first, 2);
+    gw2::residencyTotals = {};
+    assert(!f.sub.wait(3, 3, false));
+    assert(line.find("seq=3 frame=18 split=1 resetBytes=512 resetAge=2 inFlight=4 adds=4 removes=3 "
+                     "textureRemoves=2 commits=1 chunkSet=1 allocations=7") != std::string::npos);
+    assert(line.find("cb=1 queueMs=500.000 gpuMs=1000.000") != std::string::npos);
+    assert(line.find("cb=2 queueMs=unknown gpuMs=unknown") != std::string::npos);
+    finish(last, 2);
+    assert(f.queue->removed());
+    auto text = readDump(path);
+    assert(text.find("commit4 seq=3 frame=18 cb=1") != std::string::npos &&
+         text.find("error4 seq=3 frame=18 cb=1") != std::string::npos);
+  }
+  Logger::on_error = nullptr;
+  {
+    Fixture watch(false);
+    assert(!watch.queue->loss());
+    auto &cb = watch.submit();
+    finish(cb, 2);
+    completion = 1;
+    auto completed = watch.sub.wait(1, 1, false);
+    assert(completed && watch.sub.retire(std::move(*completed)) && !watch.queue->removed());
+    assert(resets == 1 && !logs);
+    m4.retirement(1, false);
+    auto text = readDump(path);
+    assert(text.find("reason=command-buffer") == text.rfind("reason=command-buffer"));
+    assert(text.find("reason=retirement") != std::string::npos);
+    assert(text.find("RetirementRefused seq=1") != std::string::npos);
+  }
+  std::remove(path);
+  gw2::Flight m3(path);
+  gw2::flight = &m3;
+  Metal3Submission sub(2, {[] { return WMT::CommandBuffer{1}; }, [] {},
+                           [](uint64_t) { return std::span<WMT::Reference<WMT::CommandBuffer>>{}; },
+                           [] { return false; }, {}});
+  sub.flightFrame(20);
+  sub.begin(8);
+  sub.flightPresent(8);
+  sub.commit(8);
+  status = WMTCommandBufferStatusError;
+  assert(sub.wait(8, 0, false));
+  auto text = readDump(path);
+  assert(text.find("present3 seq=8 frame=20 cb=1") != std::string::npos &&
+         text.find("commit3 seq=8 frame=20 cb=1") != std::string::npos);
+  assert(text.find("error3 seq=8 frame=20 cb=1") != std::string::npos);
+  std::remove(path);
+  gw2::flight = nullptr;
+}
+
+int main(int, char **argv) {
   auto start = std::chrono::steady_clock::now();
   splitFault(1);
   splitFault(2);
@@ -237,5 +334,6 @@ int main() {
     assert(&next == &cb);
     finish(next);
   }
+  errors(argv[1]);
   assert(std::chrono::steady_clock::now() - start < 10s);
 }

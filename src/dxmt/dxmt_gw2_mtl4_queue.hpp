@@ -56,9 +56,15 @@ namespace dxmt::gw2 {
 
 // One Metal 4 command buffer of a chunk and what its commit's feedback handler writes. Its address
 // is stable from begin() until retire() of its chunk.
+struct RunFeedback : WMTMtl4CommitFeedback {
+  RunFeedback *previous = nullptr;
+  uint64_t allocations = 0, bytes = 0, reset = 0;
+  bool used = false;
+};
+
 struct Mtl4Commit {
   WMT::Reference<WMT::MTL4CommandBuffer> cmdbuf;
-  WMTMtl4CommitFeedback feedback{};
+  RunFeedback feedback{};
   uint64_t value = 0; // the queue event's value once the feedback is written; 0 = not committed
 
   bool
@@ -138,13 +144,12 @@ public:
   Mtl4Queue(WMT::Device device, uint32_t slots, bool allocator_pool = false);
   ~Mtl4Queue();
 
-  DeviceLoss *enableDeviceLoss(DeviceLoss::Log log, DeviceLoss::Clock::duration grace = std::chrono::seconds(5)) {
-    assert(!loss_);
-    loss_ = std::make_unique<DeviceLoss>(log, grace);
-    return loss_.get();
-  }
+  DeviceLoss *enableDeviceLoss(DeviceLoss::Log log, DeviceLoss::Clock::duration grace = std::chrono::seconds(5));
+  void setDepth(std::atomic_uint64_t *depth) { depth_ = depth; }
+  void setFrame(uint64_t seq, uint64_t frame) { slot(seq).frame = frame; }
+  bool observing() const { return bool(loss_); }
   bool removed() { return loss_ && loss_->removed(); }
-  DeviceLoss *loss() { return loss_.get(); }
+  DeviceLoss *loss() { return loss_ && !loss_->observe_only ? loss_.get() : nullptr; }
   bool waitCompletion(WMT::SharedEvent event, uint64_t seq, uint64_t value);
   void trackCompletion(WMT::SharedEvent event, uint64_t seq, uint64_t value) {
     completion_ = event;
@@ -207,6 +212,7 @@ public:
   // device set's and the slot set's pending changes are committed and the command buffer uses the
   // slot's set (gw2 #153, DXMT_MTL4_DEVICE_RESIDENCY=1: if it has allocations).
   void commit(uint64_t seq);
+  void flightPresent(uint64_t seq, bool on_metal3);
 
   // gw2 (#375): DXMT_MTL4_RESIDENCY_AUDIT, before the first chunk; null with it off
   void
@@ -292,7 +298,7 @@ public:
   struct Metal3Present {
     WMT::Reference<WMT::CommandBuffer> cmdbuf;
     uint64_t value = 0;
-    std::unique_ptr<WMTMtl4CommitFeedback> observation;
+    RunFeedback *observation;
   };
   // encode thread: chunk `seq` committed `cmdbuf`; the slot holds it until retire(seq)
   void addMetal3Present(uint64_t seq, WMT::CommandBuffer cmdbuf, uint64_t value);
@@ -323,9 +329,15 @@ private:
   struct Allocator {
     WMT::Reference<WMT::MTL4CommandAllocator> ref;
     uint64_t bytes = 0; // its size at its last reset (allocatedSize)
+    uint64_t reset_seq = 0;
     bool used = false;  // gw2 (#375), with the audit: a command buffer began on it since its last reset
   };
   struct Slot {
+    RunFeedback *latest = nullptr;
+    RunFeedback first_present{};
+    std::vector<std::unique_ptr<RunFeedback>> more_presents;
+    WMTResidencyTotals baseline{};
+    uint64_t frame = 0, depth = 0;
     Slot() = default;
     Slot(Slot &&) = default;
     Allocator allocator; // gw2 (#204), with the pool: only from the chunk's first begin() to its retire()
@@ -356,6 +368,10 @@ private:
   void waitCommit(Mtl4Commit *commit, uint64_t seq);
   void waitMetal3(const Metal3Present &present);
 
+  void noteCommit(uint64_t seq, RunFeedback &fb, uint64_t value);
+  void reportRun();
+  std::atomic_uint64_t *depth_ = nullptr;
+  std::once_flag reported_;
   std::unique_ptr<DeviceLoss> loss_;
   WMT::SharedEvent completion_{};
   uint64_t last_seq_ = 0, last_completion_ = 0;

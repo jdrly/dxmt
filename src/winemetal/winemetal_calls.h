@@ -255,6 +255,8 @@ WMT_CALL(203, MTL4Audit_check, _MTL4Audit_check)
 
 WMT_CALL(204, MTL4ObservePresent, _MTL4ObservePresent)
 
+WMT_CALL(205, WMTFlight, _WMTFlight)
+
 /* clang-format on */
 
 #undef WMT_CALL

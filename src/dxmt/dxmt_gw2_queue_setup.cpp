@@ -2,6 +2,7 @@
 // gw2AttachSubmission are dxmt_command_queue.cpp's code, moved here unchanged.
 #include "dxmt_gw2_queue_setup.hpp"
 #include "dxmt_gw2_deps.hpp"
+#include "dxmt_gw2_flight.hpp"
 #include "dxmt_gw2_lifetime.hpp"
 #include "dxmt_gw2_metal4.hpp"
 #include "dxmt_gw2_mtl4_queue.hpp"
@@ -19,6 +20,20 @@
 #include <utility>
 
 namespace dxmt {
+
+sw::Switch<bool> sw::flightSwitch{sw::flightName, false, sw::legacy::exactlyOne};
+
+struct FlightPath {
+  static std::filesystem::path get() {
+    auto &logger = Logger::s_instance;
+    std::lock_guard lock(logger.m_mutex);
+    auto path = logger.getFileName("");
+    if (path.empty())
+      return {};
+    path.pop_back();
+    return str::topath((path + ".flight").c_str());
+  }
+};
 
 namespace {
 
@@ -118,6 +133,12 @@ CommandQueue::gw2AttachSubmission(WMT::Device device) {
   gw2::residencyAttachQueue(device, commandQueue);
   // gw2 (#32): DXMT_METAL4 (on by default), decided once per process; with it =0 this does nothing
   gw2::metal4AttachQueue(device);
+  [[maybe_unused]] static const bool recording = [] {
+    if (!sw::flightSwitch())
+      return false;
+    gw2::flight = new gw2::Flight(FlightPath::get());
+    return true;
+  }();
   if (gw2::metal4Active()) {
     // gw2 (#204): DXMT_MTL4_ALLOCATOR_POOL, read once per queue
     const bool allocator_pool = gw2::mtl4AllocatorPool();
@@ -137,6 +158,7 @@ CommandQueue::gw2AttachSubmission(WMT::Device device) {
       // gw2 (#382, #384): DXMT_MTL4_SERIALIZE's parts, before the first chunk
       const uint32_t serialize_asked = gw2::mtl4SerializeParts();
       const uint32_t serialize_parts = serialize_asked ? mtl4->enableSerialize(serialize_asked) : 0;
+      mtl4->setDepth(&chunk_ongoing);
       if (kDeviceLoss()) {
         monitored_ = mtl4.get();
         monitored_->enableDeviceLoss([](const WMTFailure &f) {

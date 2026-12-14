@@ -17,6 +17,8 @@ Mtl4Encoding::Mtl4Encoding(Mtl4Queue &queue, uint64_t seq, BytesAllocator bytes,
     seq_(seq),
     bytes_(std::move(bytes)),
     frame_(frame) {
+  if (queue_.observing())
+    queue_.setFrame(seq, frame);
   state_.residency_set = queue_.residency(seq_).handle;
   if (auto *audit = queue_.audit()) // gw2 (#375)
     state_.audit.set(audit->log());
@@ -221,11 +223,11 @@ Mtl4Encoding::beginMetal3Present(WMT::CommandBuffer present) {
 void
 Mtl4Encoding::commitMetal3Present(WMT::CommandBuffer present, uint64_t value, bool wait) {
   present.encodeSignalEvent(queue_.shownEvent(), value);
-  if (queue_.loss())
+  if (queue_.observing())
     queue_.addMetal3Present(seq_, present, value);
   if (!queue_.removed())
     present.commit();
-  if (!queue_.loss())
+  if (!queue_.observing())
     queue_.addMetal3Present(seq_, present, value);
   // nothing is open here (the pass went into `present`): this commits nothing
   if (wait) {

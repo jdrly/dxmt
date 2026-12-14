@@ -9,6 +9,18 @@
 
 #include "winemetal.h"
 
+enum { WMTFlightThreads = 32, WMTFlightCapacity = 128 };
+struct WMTFlightRow {
+  uint64_t time_ns, thread, seq, frame, buffer, event;
+};
+struct WMTFlightRequest {
+  struct WMTFlightRow row;
+  struct WMTMemoryPointer rows;
+  uint64_t count;
+};
+STATIC_ASSERT(sizeof(struct WMTFlightRequest) == 64);
+WINEMETAL_API void WMTFlight(struct WMTFlightRequest *request);
+
 /*
  * gw2 (#32): Metal 4 (DXMT_METAL4); its call numbers are in winemetal_calls.h. The unix side is
  * src/winemetal/unix/mtl4.c. DXMT's encoders keep building today's wmtcmd_* packets: the
@@ -148,8 +160,9 @@ struct WMTMtl4CommitFeedback {
   uint64_t done;
   struct WMTMemoryPointer loss;
   uint64_t seq, split, value, shown;
+  double queued;
 };
-STATIC_ASSERT(sizeof(struct WMTMtl4CommitFeedback) == 72);
+STATIC_ASSERT(sizeof(struct WMTMtl4CommitFeedback) == 80);
 WINEMETAL_API void MTL4ObservePresent(obj_handle_t buffer, struct WMTMtl4CommitFeedback *feedback);
 STATIC_ASSERT(sizeof(struct WMTArgTableInfo) == 16);
 

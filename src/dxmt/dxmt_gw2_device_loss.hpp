@@ -3,6 +3,7 @@
 #include "winemetal_device_loss.h"
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <thread>
@@ -13,12 +14,17 @@ class DeviceLoss {
 public:
   using Clock = std::chrono::steady_clock;
   using Log = void (*)(const WMTFailure &);
-  explicit DeviceLoss(Log log, Clock::duration grace = std::chrono::seconds(5)) : log_(log), grace_(grace) {}
+  explicit DeviceLoss(Log log, Clock::duration grace = std::chrono::seconds(5)) : observe_only(!log), log_(log), grace_(grace) {}
 
   WMTDeviceLoss shared{};
+  std::function<void()> diagnostic;
+  const bool observe_only;
 
   bool removed() {
-    if (!published(shared.terminal))
+    bool terminal = !observe_only && published(shared.terminal);
+    if (published(shared.diagnostic) && diagnostic)
+      diagnostic();
+    if (!terminal)
       return false;
     if (!logged_.test_and_set()) {
       log_(shared.terminal.first);
@@ -56,6 +62,8 @@ public:
       uint64_t reached = 0;
       if (poll(reached))
         return !removed();
+      if (observe_only)
+        continue;
       auto now = Clock::now();
       if (reached > last) {
         since = now;

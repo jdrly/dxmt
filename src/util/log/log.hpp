@@ -51,6 +51,7 @@ public:
   static LogLevel logLevel() { return s_instance.m_minLevel; }
 
 private:
+  friend struct FlightPath; // gw2 (#262): use the log directory and executable name
   static Logger s_instance;
 
   const LogLevel m_minLevel;
