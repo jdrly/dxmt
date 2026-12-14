@@ -16,6 +16,7 @@
 #include "../winemetal_thunks.h"
 #include "../airconv_thunks.h"
 #include "visibility_slots.h"
+#include "shared_port.h" /* gw2 (#409) */
 #include "mtl4.h"
 #include "mtl4fx.h" // gw2 (#56)
 

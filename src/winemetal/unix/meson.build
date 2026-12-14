@@ -4,6 +4,7 @@
 winemetal_unix_src = files(
   'winemetal_unix.c',
   'cache.c',
+  'shared_port.c', # gw2 (#409)
   'flight.c', # gw2 (#262)
   'mtl4.c', # gw2 (#32)
   'mtl4fx.c', # gw2 (#56)

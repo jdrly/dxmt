@@ -1191,7 +1191,12 @@ so only the first run after a version change builds LLVM (about 25 minutes per a
   architecture, macOS floor and libraries, every symbol it imports from `winemac.so` and `ntdll.so`, and
   `macdrv_functions`. It also compares `winemetal.dll` with the engine's `ntdll.dll`, per view: every
   name it imports from it, and `__wine_unix_call_dispatcher`, which winecrt0 looks up at the first unix
-  call (#205). An export counts only with an address. `.github/gw2/exclusive-pairs.py` counts the
+  call (#205). An export counts only with an address.
+  For Mach9 0.7.0 I ported Alexander Theißen’s shared port broker and four exports from
+  [athei/dxmt 09606d440c0](https://github.com/athei/dxmt/commit/09606d440c0f10c9d9e2496b05df2d8fb1e8f7a4)
+  (#409). Bridge calls 206–209 publish, open and revoke a shared port and deallocate a send right.
+  The broker starts on first publication. My D3D callers keep using the existing bootstrap calls.
+  I ship both sides of the bridge together. `.github/gw2/exclusive-pairs.py` counts the
   `ldxr`/`ldaxr` and `stxr`/`stlxr` in each ARM64X DLL's ARM64 and ARM64EC code (the CHPE code map's
   ranges, so the x64 thunks aren't read), and the script prints the count per DLL and fails above a
   fixed ceiling: the loops of the static libraries built for ARMv8.0, which aren't rebuilt (libc++ and

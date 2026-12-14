@@ -3984,7 +3984,7 @@ public:
     pSrcResource->GetDesc(&src_desc);
     D3D11_ASSERT(SrcSubresource == 0);
     D3D11_ASSERT(DstSubresource == 0);
-    D3D11_BOX SrcBox;
+    D3D11_BOX SrcBox{}; // gw2 (#409)
     if (pSrcBox) {
       SrcBox = *pSrcBox;
     } else {
