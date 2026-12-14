@@ -63,6 +63,7 @@
 #define WINEMETAL_API
 #include "winemetal_thunks.h"
 #include "mtl4.h"
+#include "mtl4_audit.h"
 
 static int failures;
 #define CHECK(cond, ...)                                                                           \
@@ -183,7 +184,7 @@ begin(struct mtl4 *m) {
 /* ends the command buffer, commits it with feedback and an event, waits; true if it completed */
 static bool
 commit_and_wait(struct mtl4 *m, struct WMTMtl4CommitFeedback *fb, const char *what) {
-  if (m->chunk) {
+  if (m->chunk.allocationCount) {
     [m->chunk commit];
     struct unixcall_generic_obj_obj_noret use = {.handle = m->cmdbuf, .arg = H(m->chunk)};
     _MTL4CommandBuffer_useResidencySet(&use);
@@ -600,6 +601,94 @@ test_replay(struct mtl4 *m) {
   [cs_double release];
   [fence release];
   [lib release];
+}
+
+static void
+test_blit_residency(struct mtl4 *m, unsigned mask, bool enabled) {
+  id<MTLBuffer> input = resident_buffer(m, 64), temp = resident_buffer(m, 64), output = resident_buffer(m, 64);
+  id<MTLTexture> a = resident_texture(m, MTLTextureUsageShaderRead);
+  id<MTLTexture> b = resident_texture(m, MTLTextureUsageShaderRead);
+  id<MTLTexture> view = [b newTextureViewWithPixelFormat:b.pixelFormat];
+  id<MTLAllocation> roots[] = {input, temp, a, b, output};
+  bool marked[5];
+  unsigned adds = 0;
+  for (unsigned i = 0; i < 5; ++i) {
+    marked[i] = mask & (1u << i);
+    if (marked[i])
+      [m->residency addAllocation:roots[i]];
+    if (!enabled || !marked[i])
+      ++adds;
+  }
+  for (unsigned i = 0; i < 64; ++i)
+    ((uint8_t *)input.contents)[i] = i + 1;
+
+  struct chain c = {0};
+  struct wmtcmd_blit_copy_from_buffer_to_buffer *bb =
+      chain_add(&c, sizeof(*bb), WMTBlitCommandCopyFromBufferToBuffer);
+  bb->src = H(input);
+  bb->dst = H(temp);
+  bb->copy_length = 64;
+  bb->reserved[0] = WMTBlitFlags(enabled, marked[0], marked[1]);
+  struct wmtcmd_blit_copy_from_buffer_to_texture *bt =
+      chain_add(&c, sizeof(*bt), WMTBlitCommandCopyFromBufferToTexture);
+  bt->src = H(temp);
+  bt->dst = H(a);
+  bt->size = (struct WMTSize){4, 4, 1};
+  bt->bytes_per_row = 16;
+  bt->bytes_per_image = 64;
+  bt->reserved[0] = WMTBlitFlags(enabled, marked[1], marked[2]);
+  struct wmtcmd_blit_copy_from_texture_to_texture *tt =
+      chain_add(&c, sizeof(*tt), WMTBlitCommandCopyFromTextureToTexture);
+  tt->src = H(a);
+  tt->dst = H(view);
+  tt->src_size = bt->size;
+  tt->reserved[0] = WMTBlitFlags(enabled, marked[2], marked[3]);
+  struct wmtcmd_blit_copy_from_texture_to_buffer *tb =
+      chain_add(&c, sizeof(*tb), WMTBlitCommandCopyFromTextureToBuffer);
+  tb->src = H(view);
+  tb->dst = H(output);
+  tb->size = bt->size;
+  tb->bytes_per_row = 16;
+  tb->bytes_per_image = 64;
+  tb->reserved[0] = WMTBlitFlags(enabled, marked[3], marked[4]);
+
+  struct WMTMtl4AuditLog log = {0};
+  WMTReserveAudit(&log, 8);
+  struct WMTMtl4BindingState state = {.residency_set = H(m->chunk)};
+  state.audit.ptr = &log;
+  begin(m);
+  obj_handle_t enc = compute_encoder(m, &state);
+  replay(_MTL4ComputeCommandEncoder_encodeBlitCommands, enc, &state, &c);
+  [(id<MTL4ComputeCommandEncoder>)enc endEncoding];
+  CHECK(state.blit_barriers == 3 && !state.unsupported && state.residency_adds == adds &&
+            m->chunk.allocationCount == adds, "mask %u enabled %d: adds %u, barriers %u", mask, enabled,
+        state.residency_adds, state.blit_barriers);
+  CHECK(log.count == 5 && !log.dropped, "mask %u: audit count %u dropped %u", mask, log.count, log.dropped);
+  struct WMTMtl4AuditRecord *records = log.records.ptr;
+  obj_handle_t chunk = H(m->chunk);
+  struct unixcall_mtl4_audit_check check = {.set_count = 1, .count = log.count};
+  check.sets.ptr = &chunk;
+  check.records.ptr = records;
+  _MTL4Audit_check(&check);
+  for (unsigned i = 0; i < 5 && i < log.count; ++i) {
+    bool claim = enabled && marked[i];
+    CHECK(records[i].sets == !claim && records[i].root == H(roots[i]) &&
+              records[i].ref == WMTMtl4AuditBlit && !!(records[i].flags & WMT_MTL4_AUDIT_CLAIMED) == claim,
+          "mask %u enabled %d: residency or audit mismatch at operand %u", mask, enabled, i);
+  }
+  struct WMTMtl4CommitFeedback fb;
+  commit_and_wait(m, &fb, "blit residency");
+  CHECK(!memcmp(input.contents, output.contents, 64), "mask %u enabled %d: copy mismatch", mask, enabled);
+  free(log.records.ptr);
+  [view release];
+  [m->chunk removeAllAllocations];
+  [m->chunk commit];
+  for (unsigned i = 0; i < 5; ++i) {
+    if (marked[i])
+      [m->residency removeAllocation:roots[i]];
+    [roots[i] release];
+  }
+  [m->residency commit];
 }
 
 /* --- part 4: a fence across two commits, and a drawable */
@@ -1123,6 +1212,11 @@ main(int argc, char **argv) {
     m.flagged = true;
     test_replay(&m);
     m.flagged = false;
+    test_blit_residency(&m, 31, false);
+    test_blit_residency(&m, 31, true);
+    test_blit_residency(&m, 21, true);
+    test_blit_residency(&m, 10, true);
+    test_blit_residency(&m, 0, true);
     [m.chunk release];
     m.chunk = nil;
     test_cross_commit_fence(&m);

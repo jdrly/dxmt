@@ -82,6 +82,14 @@ bool mtl4DeviceResidencyRequested();
 // this is true and the allocation is in the set (gw2Resident, or the add below returned true).
 bool mtl4DeviceResidency();
 
+bool blitResidentSkip();
+
+template <typename Cmd>
+inline void
+markBlit(Cmd &cmd, bool src, bool dst) {
+  WMT::setPacketFlags(cmd, WMTBlitFlags(blitResidentSkip(), src, dst));
+}
+
 // gw2 (#153): a pipeline state made on `device` enters the set, counted per handle (pipeline objects
 // can share one through the compile service's shared results). False (nothing added) unless
 // mtl4DeviceResidency() and the set is on that device. Every true is matched by one

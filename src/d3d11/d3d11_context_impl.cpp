@@ -995,6 +995,7 @@ public:
         WMT::Texture texture = enc.access(tex, fixedViewId, ResourceAccess::ReadWrite).texture;
         if (texture.mipmapLevelCount() > 1) {
           auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_generate_mipmaps>();
+          gw2::markBlit(cmd, tex->current()->gw2Resident, tex->current()->gw2Resident); // gw2 (#377)
           cmd.type = WMTBlitCommandGenerateMipmaps;
           cmd.texture = texture;
         }
@@ -1190,6 +1191,7 @@ public:
           auto [dst_buffer, dst_offset] = enc.access(dst, DstAlignedByteOffset, 4, ResourceAccess::Write);
           auto [counter_buffer, counter_offset] = enc.access(counter, uav_buffer);
           auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
+          gw2::markBlit(cmd, false, dst_buffer->gw2Resident); // gw2 (#377)
           cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
           cmd.copy_length = 4;
           cmd.src = counter_buffer->buffer();
@@ -1271,6 +1273,7 @@ public:
         EmitOP([staging_buffer, offset, dst = bindable->buffer(), copy_offset, copy_len](ArgumentEncodingContext &enc) {
           auto [dst_buffer, dst_offset] = enc.access(dst, copy_offset, copy_len, ResourceAccess::Write);
           auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
+          gw2::markBlit(cmd, false, dst_buffer->gw2Resident); // gw2 (#377)
           cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
           cmd.copy_length = copy_len;
           cmd.src = staging_buffer;
@@ -4012,6 +4015,7 @@ public:
           auto [src, src_offset] = enc.access(src_, SrcBox.left, SrcBox.right - SrcBox.left, ResourceAccess::Read);
           auto [dst, dst_offset] = enc.access(dst_->buffer(), DstX, SrcBox.right - SrcBox.left, ResourceAccess::Write);
           auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
+          gw2::markBlit(cmd, src->gw2Resident, false); // gw2 (#377)
           cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
           cmd.copy_length = SrcBox.right - SrcBox.left;
           cmd.src = src->buffer();;
@@ -4031,6 +4035,7 @@ public:
           auto [src, src_offset] = enc.access(src_->buffer(), SrcBox.left, SrcBox.right - SrcBox.left, ResourceAccess::Read);
           auto [dst, dst_offset] = enc.access(dst_, DstX, SrcBox.right - SrcBox.left, ResourceAccess::Write);
           auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
+          gw2::markBlit(cmd, false, dst->gw2Resident); // gw2 (#377)
           cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
           cmd.copy_length = SrcBox.right - SrcBox.left;
           cmd.src = src->buffer();
@@ -4046,6 +4051,7 @@ public:
           auto [src, src_offset] = enc.access(src_, SrcBox.left, SrcBox.right - SrcBox.left, ResourceAccess::Read);
           auto [dst, dst_offset] = enc.access(dst_, DstX, SrcBox.right - SrcBox.left, ResourceAccess::Write);
           auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
+          gw2::markBlit(cmd, src->gw2Resident, dst->gw2Resident); // gw2 (#377)
           cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
           cmd.copy_length = SrcBox.right - SrcBox.left;
           cmd.src = src->buffer();;
@@ -4132,6 +4138,7 @@ public:
           auto offset = cmd.DstOrigin.z * dst_->bytesPerImage + cmd.DstOrigin.y * dst_->bytesPerRow +
                         cmd.DstOrigin.x * cmd.DstFormat.BytesPerTexel;
           auto &cmd_cpbuf = enc.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
+          gw2::markBlit(cmd_cpbuf, src_->current()->gw2Resident, false); // gw2 (#377)
           cmd_cpbuf.type = WMTBlitCommandCopyFromTextureToBuffer;
           cmd_cpbuf.src = src;
           cmd_cpbuf.slice = cmd.Src.ArraySlice;
@@ -4177,6 +4184,7 @@ public:
                      cmd.SrcOrigin.x * cmd.SrcFormat.BytesPerTexel;
           }
           auto &cmd_cptex = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
+          gw2::markBlit(cmd_cptex, false, dst_->current()->gw2Resident); // gw2 (#377)
           cmd_cptex.type = WMTBlitCommandCopyFromBufferToTexture;
           cmd_cptex.src = src->buffer();
           cmd_cptex.src_offset = offset + src_offset;
@@ -4211,6 +4219,7 @@ public:
 
             auto [buffer, offset] = enc.allocateTempBuffer(bytes_total, 256);
             auto &cmd_cpbuf = enc.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
+            gw2::markBlit(cmd_cpbuf, src_->current()->gw2Resident, false); // gw2 (#377)
             cmd_cpbuf.type = WMTBlitCommandCopyFromTextureToBuffer;
             cmd_cpbuf.src = src;
             cmd_cpbuf.slice = cmd.Src.ArraySlice;
@@ -4223,6 +4232,7 @@ public:
             cmd_cpbuf.bytes_per_image = bytes_per_image;
   
             auto &cmd_cptex = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
+            gw2::markBlit(cmd_cptex, false, dst_->current()->gw2Resident); // gw2 (#377)
             cmd_cptex.type = WMTBlitCommandCopyFromBufferToTexture;
             cmd_cptex.src = buffer;
             cmd_cptex.src_offset = offset;
@@ -4236,6 +4246,7 @@ public:
             return;
           }
           auto &cmd_cptex = enc.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_texture>();
+          gw2::markBlit(cmd_cptex, src_->current()->gw2Resident, dst_->current()->gw2Resident); // gw2 (#377)
           cmd_cptex.type = WMTBlitCommandCopyFromTextureToTexture;
           cmd_cptex.src = src;
           cmd_cptex.src_slice = cmd.Src.ArraySlice;
@@ -4275,6 +4286,7 @@ public:
           auto bytes_per_image = bytes_per_row * block_h;
           auto [buffer, offset] = enc.allocateTempBuffer(bytes_per_image * cmd.SrcSize.depth, 256);
           auto &cmd_cpbuf = enc.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
+          gw2::markBlit(cmd_cpbuf, src_->current()->gw2Resident, false); // gw2 (#377)
           cmd_cpbuf.type = WMTBlitCommandCopyFromTextureToBuffer;
           cmd_cpbuf.src = src;
           cmd_cpbuf.slice = cmd.Src.ArraySlice;
@@ -4287,6 +4299,7 @@ public:
           cmd_cpbuf.bytes_per_image = bytes_per_image;
 
           auto &cmd_cptex = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
+          gw2::markBlit(cmd_cptex, false, dst_->current()->gw2Resident); // gw2 (#377)
           cmd_cptex.type = WMTBlitCommandCopyFromBufferToTexture;
           cmd_cptex.src = buffer;
           cmd_cptex.src_offset = offset;
@@ -4330,6 +4343,7 @@ public:
               cmd.SrcSize.height << 2, std::max<uint32_t>(dst.height() >> cmd.Dst.MipLevel, 1u) - cmd.DstOrigin.y
           );
           auto &cmd_cpbuf = enc.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
+          gw2::markBlit(cmd_cpbuf, src_->current()->gw2Resident, false); // gw2 (#377)
           cmd_cpbuf.type = WMTBlitCommandCopyFromTextureToBuffer;
           cmd_cpbuf.src = src;
           cmd_cpbuf.slice = cmd.Src.ArraySlice;
@@ -4342,6 +4356,7 @@ public:
           cmd_cpbuf.bytes_per_image = bytes_per_image;
 
           auto &cmd_cptex = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
+          gw2::markBlit(cmd_cptex, false, dst_->current()->gw2Resident); // gw2 (#377)
           cmd_cptex.type = WMTBlitCommandCopyFromBufferToTexture;
           cmd_cptex.src = buffer;
           cmd_cptex.src_offset = offset;
@@ -4393,6 +4408,7 @@ public:
             bytes_per_depth_slice](ArgumentEncodingContext &enc) {
         auto texture = enc.access(dst, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, ResourceAccess::Write);
         auto &cmd_cptex = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
+        gw2::markBlit(cmd_cptex, false, dst->current()->gw2Resident); // gw2 (#377)
         cmd_cptex.type = WMTBlitCommandCopyFromBufferToTexture;
         cmd_cptex.src = staging_buffer;
         cmd_cptex.src_offset = offset;
@@ -4428,6 +4444,7 @@ public:
         auto [src_buffer, src_offset] = enc.access(src, 0, src->length(), ResourceAccess::Read);
         auto texture = enc.access(dst, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, ResourceAccess::Write);
         auto &cmd_cptex = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
+        gw2::markBlit(cmd_cptex, false, dst->current()->gw2Resident); // gw2 (#377)
         cmd_cptex.type = WMTBlitCommandCopyFromBufferToTexture;
         cmd_cptex.src = src_buffer->buffer();
         cmd_cptex.src_offset = src_offset;

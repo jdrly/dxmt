@@ -711,6 +711,30 @@ main() {
             section.c_str());
     }
 
+    {
+      std::vector<wmtcmd_render_useresource> uses(40001);
+      id<MTLTexture> missing = newTexture(16);
+      for (unsigned i = 0; i < uses.size(); ++i) {
+        uses[i] = useResource(i == 40000 ? missing : sampled, WMT_CMD_RESIDENT);
+        if (i)
+          uses[i - 1].next.set(&uses[i]);
+      }
+      text = captureErr([&] {
+        seq++;
+        Mtl4Encoding encoding(queue, seq, bytesAllocator(), seq);
+        auto info = passInfo(resident_target);
+        auto encoder = encoding.renderCommandEncoder(info, WMT_MTL4_NO_ATTACHMENT_RESIDENCY);
+        encoder.encodeCommands((const wmtcmd_render_nop *)uses.data());
+        encoder.endEncoding();
+        encoding.commitOpen();
+        finish(queue, seq);
+      });
+      section = g_audit_section(2000, 120);
+      CHECK(field(section, "refs") >= 40001 && field(section, "dropped") == 0 && field(section, "noset") == 1 &&
+                text.find(hex(missing)) != std::string::npos,
+            "single encoder: missing last root after 40,000 repeats: AUDIT %s\n%s", section.c_str(), text.c_str());
+    }
+
     // --- the cost, before the allocator case (after it, Metal may refuse this queue's work)
     std::vector<id<MTLTexture>> many;
     for (unsigned i = 0; i < 3000; i++) {
