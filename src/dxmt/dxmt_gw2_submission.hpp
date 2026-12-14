@@ -35,6 +35,7 @@
 #include "Metal.hpp"
 #include "dxmt_gw2_commit_record.hpp"
 #include "dxmt_gw2_completion.hpp"
+#include "dxmt_gw2_flight.hpp"
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -71,6 +72,21 @@ public:
 class ChunkSubmission : public gw2::CompletionIssuer {
 public:
   virtual ~ChunkSubmission() = default;
+
+  void flightFrame(uint64_t frame) {
+    if (gw2::flight) {
+      frame_ = frame;
+      buffer_ = 1;
+    }
+  }
+  void flightSplit(uint64_t seq) {
+    if (gw2::flight)
+      gw2::flight->record(gw2::FlightEvent::Commit3, seq, frame_, buffer_++);
+  }
+  void flightPresent(uint64_t seq) {
+    if (gw2::flight)
+      gw2::flight->record(gw2::FlightEvent::Present3, seq, frame_, buffer_);
+  }
 
   // --- encode thread, chunk `seq`
 
@@ -125,6 +141,7 @@ public:
   virtual gw2::DrainedQueue drain() = 0;
 
 protected:
+  uint64_t frame_ = 0, buffer_ = 1;
   // gw2 (#91): an adapter's wait() returns this: the token for chunk `seq`, the one retire() takes back
   CompletedChunk
   issue(uint64_t seq, std::span<const CommitRecord> records, gw2::ReportOrder order) {
@@ -179,6 +196,7 @@ private:
   // per ring slot: the chunk's open, then last command buffer (borrowed: the chunk owns it), null
   // once retired
   std::vector<WMT::CommandBuffer> last_;
+  std::vector<uint64_t> frames_;
   uint64_t encoding_ = 0;                 // encode thread: the chunk being encoded
   std::vector<CommitRecord> records_;     // finish thread: the last wait's
 };

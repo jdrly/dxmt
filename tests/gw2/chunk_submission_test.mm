@@ -765,6 +765,9 @@ scriptedRetireStep() {
 
 int
 main() {
+  gw2::Flight recorder({});
+  if (auto *v = getenv("DXMT_FLIGHT"); v && std::string(v) == "1")
+    gw2::flight = &recorder;
   @autoreleasepool {
     id<MTLDevice> mtl_device = MTLCreateSystemDefaultDevice();
     if (!mtl_device) {

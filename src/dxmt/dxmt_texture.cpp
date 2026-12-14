@@ -197,7 +197,7 @@ TextureAllocation::free(){
   // gw2 (#29): out of the residency set; every chunk that used it has retired (they held references)
   if (gw2Resident) {
     obj_handle_t handles[2] = {obj_.handle, buffer_.handle};
-    gw2::residencyRemove(handles, 2, gw2ResidentBytes);
+    gw2::residencyRemove(handles, 2, gw2ResidentBytes, true); // gw2 (#378): texture removal
   }
   { // gw2 (#375)
     obj_handle_t handles[2] = {obj_.handle, buffer_.handle};

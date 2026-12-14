@@ -74,8 +74,9 @@ main(void) {
   CHECK(WMTReserved_202 == 202); // was #242's call, a hole since #277
   CHECK(WMTCall_MTL4Audit_check == 203); // #375
   CHECK(WMTCall_MTL4ObservePresent == 204);
-  CHECK(WMTCall_Count == 205);
-  CHECK(calls == 181 && reserved == 24 && wow64 == 9);
+  CHECK(WMTCall_WMTFlight == 205);
+  CHECK(WMTCall_Count == 206);
+  CHECK(calls == 182 && reserved == 24 && wow64 == 9);
 
 #ifdef DXMT_NATIVE
   // Through the real table: a handler at every call number, NULL at every reserved one

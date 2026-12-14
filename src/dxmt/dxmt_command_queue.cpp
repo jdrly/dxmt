@@ -226,6 +226,7 @@ CommandQueue::CommitChunkInternal(CommandChunk &chunk, uint64_t seq) {
   // sets' pending changes)
   if (monitored_) // gw2 (#374): including chunks with no command buffer
     monitored_->trackCompletion(event, seq, chunk.chunk_event_id);
+  submission_->flightFrame(chunk.frame_); // gw2 (#262): encode thread
   submission_->begin(seq);
   if (chunk.resource_initializer_event_id) {
     submission_->waitEvent(initializer.event(), chunk.resource_initializer_event_id);
@@ -403,6 +404,7 @@ CommandQueue::RetirementRefused(const char *who, const char *what, uint64_t seq)
   auto n = ledger_refusals_.fetch_add(1, std::memory_order_relaxed) + 1;
   if (n > 8)
     return;
+  if (gw2::flight) gw2::flight->retirement(seq, false); // gw2 (#262): first refusal
   ERR(who, ": refused a ", what, " for chunk ", seq, " (ring slot ", seq % kCommandChunkCount, ", retired up to ",
       ledger_.retired(), ", refusal ", n, "; only the first 8 are logged)");
 }
@@ -415,6 +417,7 @@ CommandQueue::RetireRecovered(uint64_t seq, const gw2::RetireStep &step, const g
   auto n = ledger_refusals_.fetch_add(1, std::memory_order_relaxed) + 1;
   if (n > 8)
     return;
+  if (gw2::flight && diagnostic.line == gw2::RetireLine::Error) gw2::flight->retirement(seq, true); // gw2 (#262)
   const auto &o = step.ledger;
   std::string text;
   if (diagnostic.ledger_part) {

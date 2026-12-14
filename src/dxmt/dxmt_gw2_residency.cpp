@@ -31,6 +31,11 @@ struct ResidencyState {
   std::atomic<uint64_t> adds{0}, removes{0}, commits{0};
 };
 
+void
+increment(uint64_t &total) {
+  __atomic_store_n(&total, __atomic_load_n(&total, __ATOMIC_RELAXED) + 1, __ATOMIC_RELAXED);
+}
+
 ResidencyState &
 state() {
   static ResidencyState *s = new ResidencyState();
@@ -168,6 +173,7 @@ residencyAdd(WMT::Device device, const obj_handle_t *allocations, uint32_t count
   MTLResidencySet_addAllocations(s.set.handle, handles, n);
   residencyAuditDeviceSet(handles, n, true); // gw2 (#375)
   s.resident++;
+  increment(residencyTotals.adds);
   s.dirty.store(true, std::memory_order_release);
   if (statsEnabled()) {
     s.bytes += bytes;
@@ -177,7 +183,7 @@ residencyAdd(WMT::Device device, const obj_handle_t *allocations, uint32_t count
 }
 
 void
-residencyRemove(const obj_handle_t *allocations, uint32_t count, uint64_t bytes) {
+residencyRemove(const obj_handle_t *allocations, uint32_t count, uint64_t bytes, bool texture) {
   auto &s = state();
   obj_handle_t handles[2];
   uint32_t n = 0;
@@ -189,8 +195,11 @@ residencyRemove(const obj_handle_t *allocations, uint32_t count, uint64_t bytes)
     return;
   std::lock_guard lock(s.mutex);
   MTLResidencySet_removeAllocations(s.set.handle, handles, n);
+  if (texture)
+    increment(residencyTotals.textures);
   residencyAuditDeviceSet(handles, n, false); // gw2 (#375)
   s.resident--;
+  increment(residencyTotals.removes);
   s.dirty.store(true, std::memory_order_release);
   if (statsEnabled()) {
     s.bytes -= bytes;
@@ -209,6 +218,7 @@ residencyBeforeCommit() {
   if (!s.dirty.load(std::memory_order_relaxed))
     return;
   MTLResidencySet_commit(s.set.handle);
+  increment(residencyTotals.commits);
   // cleared only after the commit (adds and removes take the mutex, so none came in between): another
   // queue's thread that sees it clear can't commit a command buffer ahead of this set commit
   s.dirty.store(false, std::memory_order_release);
@@ -238,6 +248,7 @@ residencyAddPipeline(WMT::Device device, obj_handle_t pipeline) {
   MTLResidencySet_addAllocations(s.set.handle, &pipeline, 1);
   residencyAuditDeviceSet(&pipeline, 1, true); // gw2 (#375)
   s.resident++;
+  increment(residencyTotals.adds);
   s.dirty.store(true, std::memory_order_release);
   if (statsEnabled())
     s.adds.fetch_add(1, std::memory_order_relaxed);
@@ -255,6 +266,7 @@ residencyRemovePipeline(obj_handle_t pipeline) {
   MTLResidencySet_removeAllocations(s.set.handle, &pipeline, 1);
   residencyAuditDeviceSet(&pipeline, 1, false); // gw2 (#375)
   s.resident--;
+  increment(residencyTotals.removes);
   s.dirty.store(true, std::memory_order_release);
   if (statsEnabled())
     s.removes.fetch_add(1, std::memory_order_relaxed);

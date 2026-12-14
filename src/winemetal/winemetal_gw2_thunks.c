@@ -5,6 +5,11 @@
  * there. A new thunk of that kind goes here; don't add this file to a source list.
  */
 
+WINEMETAL_API void
+WMTFlight(struct WMTFlightRequest *request) {
+  UNIX_CALL(WMTFlight, request);
+}
+
 // gw2 (#31)
 WINEMETAL_API obj_handle_t
 MTLCommandQueue_commandBufferWithUnretainedReferences(obj_handle_t queue) {

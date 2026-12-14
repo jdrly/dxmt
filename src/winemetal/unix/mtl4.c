@@ -140,13 +140,14 @@ _MTL4ObservePresent(void *obj) {
   struct unixcall_generic_obj_ptr_noret *params = obj;
   struct WMTMtl4CommitFeedback *fb = params->arg.ptr;
   [(id<MTLCommandBuffer>)params->handle addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
+    fb->gpu_start = buffer.GPUStartTime;
+    fb->gpu_end = buffer.GPUEndTime;
     if (buffer.status == MTLCommandBufferStatusError) {
-      fb->gpu_start = buffer.GPUStartTime;
-      fb->gpu_end = buffer.GPUEndTime;
       report_failure(fb, buffer.error, true, [(id<MTLSharedEvent>)fb->shown signaledValue]);
     }
     __atomic_store_n(&fb->done, 1, __ATOMIC_RELEASE);
   }];
+  fb->queued = CACurrentMediaTime();
   return STATUS_SUCCESS;
 }
 
@@ -175,6 +176,8 @@ commit_with_feedback(
       os_unfair_lock_unlock(&g_event_lock);
     }
   }];
+  if (feedback->loss.ptr)
+    feedback->queued = CACurrentMediaTime();
   [queue commit:cmdbufs count:count options:options];
   [options release];
 }

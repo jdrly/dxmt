@@ -30,10 +30,13 @@
 // devmb=<MTLDevice currentAllocatedSize>.
 
 #include "Metal4.hpp"
+#include "winemetal_device_loss.h"
 #include "dxmt_gw2_residency_audit.hpp" // gw2 (#375): its hooks, for the files that add, remove and free
 #include <cstdint>
 
 namespace dxmt::gw2 {
+
+inline auto &residencyTotals = *new WMTResidencyTotals{};
 
 // DXMT_RESIDENCY_SET (default on; "0" turns it off)
 bool residencySetRequested();
@@ -63,7 +66,7 @@ bool residencyAttachMtl4Queue(WMT::Device device, WMT::MTL4CommandQueue queue);
 bool residencyAdd(WMT::Device device, const obj_handle_t *allocations, uint32_t count, uint64_t bytes);
 
 // Removes what residencyAdd added (the same handles and bytes), when the DXMT allocation is freed.
-void residencyRemove(const obj_handle_t *allocations, uint32_t count, uint64_t bytes);
+void residencyRemove(const obj_handle_t *allocations, uint32_t count, uint64_t bytes, bool texture = false);
 
 // Commits the set's pending adds and removes, if any. Called right before each command buffer
 // commit on a DXMT queue.

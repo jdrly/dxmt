@@ -12,10 +12,14 @@ struct Metal3Buffer {
   static constexpr auto kScheduled = WMTCommandBufferStatusScheduled;
   static constexpr auto kError = WMTCommandBufferStatusError;
   WMT::CommandBuffer cmdbuf;
+  uint64_t seq = 0, frame = 0, buffer = 0;
 
   WMTCommandBufferStatus
   status() {
-    return cmdbuf.status();
+    auto result = cmdbuf.status();
+    if (gw2::flight && buffer && result > kScheduled)
+      gw2::flight->complete(false, result == kError, seq, frame, buffer);
+    return result;
   }
   void
   waitUntilCompleted() {
@@ -45,7 +49,8 @@ struct Metal3Buffer {
 
 // --- Metal 3
 
-Metal3Submission::Metal3Submission(uint32_t ring_slots, Hooks hooks) : hooks_(std::move(hooks)), last_(ring_slots) {}
+Metal3Submission::Metal3Submission(uint32_t ring_slots, Hooks hooks) : hooks_(std::move(hooks)), last_(ring_slots),
+    frames_(gw2::flight ? ring_slots : 0) {}
 
 void
 Metal3Submission::begin(uint64_t seq) {
@@ -72,6 +77,10 @@ Metal3Submission::encode(uint64_t seq, ChunkEncoder &encoder) {
 void
 Metal3Submission::commit(uint64_t seq) {
   hooks_.before_commit(); // gw2 (#29): the set's pending adds and removes, if any
+  if (gw2::flight) {
+    frames_[seq % frames_.size()] = frame_;
+    flightSplit(seq);
+  }
   slot(seq).commit();
 }
 
@@ -84,7 +93,10 @@ Metal3Submission::wait(uint64_t seq, uint64_t, bool timing) {
   auto splits = hooks_.split_buffers(seq);
   WMT::CommandBuffer last = slot(seq);
   gw2::recordMetal3Chunk(
-      splits.size(), [&](size_t i) { return Metal3Buffer{i < splits.size() ? WMT::CommandBuffer(splits[i]) : last}; },
+      splits.size(), [&](size_t i) {
+        return Metal3Buffer{i < splits.size() ? WMT::CommandBuffer(splits[i]) : last, seq,
+                            gw2::flight ? frames_[seq % frames_.size()] : 0, i + 1};
+      },
       timing, records_
   );
   // upstream's order: the last buffer's error and logs, then the split buffers'
@@ -186,6 +198,7 @@ Metal4Submission::wait(uint64_t seq, uint64_t completion_value, bool timing) {
   } else if (completion_event_.signaledValue() < completion_value) {
     bool warned = false;
     while (!completion_event_.waitUntilSignaledValue(completion_value, 1000)) {
+      queue_->removed();
       if (!warned)
         Logger::warn(str::format("Metal 4: chunk ", seq, "'s completion event not signalled after 1 s; still waiting"));
       warned = true;

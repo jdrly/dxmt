@@ -10,7 +10,12 @@ struct Logger {
       on_info(s);
   }
   static void warn(const std::string &) {}
-  static void err(const std::string &s) { fprintf(stderr, "%s\n", s.c_str()); }
+  static inline void (*on_error)(const std::string &) = nullptr;
+  static void err(const std::string &s) {
+    if (on_error)
+      on_error(s);
+    fprintf(stderr, "%s\n", s.c_str());
+  }
 };
 namespace str {
 template <typename... T>

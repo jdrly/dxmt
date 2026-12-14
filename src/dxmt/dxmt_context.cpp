@@ -1565,6 +1565,7 @@ ArgumentEncodingContext::flushCommandsImpl(CommandBuffer &cmdbuf, uint64_t seqId
           // DXMT_MTL4_PRESENT=mtl3 it is in the Metal 3 buffer, whose record follows every commit (#227)
           readbacks.present_commit = mtl3 ? gw2::kPresentLastCommit : uint32_t(cmdbuf.segments().size() - 1);
         }
+        cmdbuf.queue().flightPresent(seqId, mtl3); // gw2 (#262)
         if (!mtl3)
           cmdbuf.signalDrawable(drawable); // commits the present pass first
         // gw2 (#227): with mtl3 the command buffer presents, as on Metal 3: Metal calls the drawable's
@@ -1614,6 +1615,7 @@ ArgumentEncodingContext::flushCommandsImpl(CommandBuffer &cmdbuf, uint64_t seqId
         // Fences and the queue order keep it behind the frame. DXMT_PRESENT_SPLIT=0 turns it off.
         if (present_split_ && encoder_count - encoder_index > 0) {
           gw2::residencyBeforeCommit(); // gw2 (#29)
+          queue_.flightSubmission().flightSplit(seqId); // gw2 (#262)
           cmdbuf.commit();
           // gw2 (#3, #10): the finish thread checks it for a GPU error; its GPU span counts for the frame
           queue_.HoldSplit(seqId, cmdbuf);
@@ -1655,6 +1657,7 @@ ArgumentEncodingContext::flushCommandsImpl(CommandBuffer &cmdbuf, uint64_t seqId
           gw2::presentTrack(drawable.handle, frame_id_);
           readbacks.present_commit = gw2::kPresentLastCommit;
         }
+        queue_.flightSubmission().flightPresent(seqId); // gw2 (#262)
         if (data->after > 0) {
           cmdbuf.presentDrawableAfterMinimumDuration(drawable, data->after);
           if (stats)

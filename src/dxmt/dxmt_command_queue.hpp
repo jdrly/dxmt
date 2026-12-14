@@ -299,6 +299,8 @@ private:
   CaptureState capture_state;
 
 public:
+  ChunkSubmission &flightSubmission() { return *submission_; } // gw2 (#262): encode thread
+
   // a command buffer on this queue, for work split off a chunk (the present split)
   WMT::CommandBuffer
   CreateCommandBuffer() {
