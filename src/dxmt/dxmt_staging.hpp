@@ -1,6 +1,7 @@
 #pragma once
 #include "Metal.hpp"
 #include "dxmt_buffer.hpp"
+#include "dxmt_gw2_readback.hpp" // gw2 (#409)
 #include "thread.hpp"
 #include <cstdint>
 #include <atomic>
@@ -52,6 +53,7 @@ public:
   readonly
    */
   uint32_t bytesPerRow;
+  gw2::StagingCopy gw2_copy; // gw2 (#409)
   /**
   readonly
    */

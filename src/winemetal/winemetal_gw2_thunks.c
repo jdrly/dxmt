@@ -5,6 +5,50 @@
  * there. A new thunk of that kind goes here; don't add this file to a source list.
  */
 
+WINEMETAL_API bool
+WMTSharedPortPublish(mach_port_t mach_port, char *name, uint32_t name_size) {
+  struct unixcall_bootstrap params = {.mach_port = mach_port};
+  if (!name || !name_size || UNIX_CALL_STATUS(WMTSharedPortPublish, &params))
+    return false;
+  size_t size = strlen(params.name) + 1;
+  if (size > name_size) {
+    UNIX_CALL(WMTSharedPortRevoke, &params);
+    return false;
+  }
+  memcpy(name, params.name, size);
+  return true;
+}
+
+WINEMETAL_API bool
+WMTSharedPortOpen(const char *name, mach_port_t *mach_port) {
+  struct unixcall_bootstrap params = {0};
+  *mach_port = 0;
+  size_t size = strnlen(name, sizeof(params.name));
+  if (size == sizeof(params.name))
+    return false;
+  memcpy(params.name, name, size + 1);
+  if (UNIX_CALL_STATUS(WMTSharedPortOpen, &params))
+    return false;
+  *mach_port = params.mach_port;
+  return true;
+}
+
+WINEMETAL_API void
+WMTSharedPortRevoke(const char *name) {
+  struct unixcall_bootstrap params = {0};
+  size_t size = strnlen(name, sizeof(params.name));
+  if (size == sizeof(params.name))
+    return;
+  memcpy(params.name, name, size + 1);
+  UNIX_CALL(WMTSharedPortRevoke, &params);
+}
+
+WINEMETAL_API void
+WMTMachPortDeallocate(mach_port_t mach_port) {
+  struct unixcall_bootstrap params = {.mach_port = mach_port};
+  UNIX_CALL(WMTMachPortDeallocate, &params);
+}
+
 WINEMETAL_API void
 WMTFlight(struct WMTFlightRequest *request) {
   UNIX_CALL(WMTFlight, request);

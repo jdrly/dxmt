@@ -257,6 +257,11 @@ WMT_CALL(204, MTL4ObservePresent, _MTL4ObservePresent)
 
 WMT_CALL(205, WMTFlight, _WMTFlight)
 
+WMT_CALL(206, WMTSharedPortPublish, _WMTSharedPortPublish)
+WMT_CALL(207, WMTSharedPortOpen, _WMTSharedPortOpen)
+WMT_CALL(208, WMTSharedPortRevoke, _WMTSharedPortRevoke)
+WMT_CALL(209, WMTMachPortDeallocate, _WMTMachPortDeallocate)
+
 /* clang-format on */
 
 #undef WMT_CALL

@@ -131,6 +131,7 @@ public:
     if (scale_)
       t0_ = nowNs();
   }
+  int64_t startNs() const { return shared_ ? api_.startNs() : t0_; }
   ~MapScope() {
     if (!c_.on)
       return;

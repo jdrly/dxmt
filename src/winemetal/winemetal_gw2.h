@@ -21,6 +21,11 @@ WMTBlitFlags(bool enabled, bool src, bool dst) {
   return src ? WMT_CMD_BLIT_SRC_RESIDENT : dst ? WMT_CMD_BLIT_DST_RESIDENT : 0;
 }
 
+WINEMETAL_API bool WMTSharedPortPublish(mach_port_t mach_port, char *name, uint32_t name_size);
+WINEMETAL_API bool WMTSharedPortOpen(const char *name, mach_port_t *mach_port);
+WINEMETAL_API void WMTSharedPortRevoke(const char *name);
+WINEMETAL_API void WMTMachPortDeallocate(mach_port_t mach_port);
+
 enum { WMTFlightThreads = 32, WMTFlightCapacity = 128 };
 struct WMTFlightRow {
   uint64_t time_ns, thread, seq, frame, buffer, event;

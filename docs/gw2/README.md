@@ -618,6 +618,32 @@ game's own `Map(WRITE_DISCARD)` of a dynamic constant buffer; `staging.read` rea
 `STATS`' `sync`. An A/B of `DXMT_MAP_FAST=1` and `=0` compares `MAP`'s `ms` and `PACE`'s `map` per
 call; `renames` falls with growth, `created` should stay near 0 in both.
 
+### READBACK
+
+With `DXMT_STATS` on, the first blocking staging `Map` fence wait after the previous sample
+goes into the next eligible stats report (#409). I keep one pending sample across devices and
+print at most one line every 2 s and 128 per session. `HITCH` and `STATS` still count every wait.
+A `DO_NOT_WAIT` call that returns `DXGI_ERROR_WAS_STILL_DRAWING` records nothing.
+
+```
+READBACK frame=15 kind=tex2d format=28 size=16x8x1 bytes=512 seq=73 map=read flags=0 coherent=70 required=73 flush=map wait.ms=49.125 age.frames=3 age.ms=1.250
+```
+
+- `frame` is the frame of the Map. `kind` (`buf`, `tex1d`, `tex2d`, `tex3d`), numeric DXGI
+  `format`, `size` and `bytes` describe the last GPU copy into that staging subresource. Texture
+  sizes are the source region in texels and bytes exclude row padding, counting whole blocks
+  for compressed formats. Buffers use format 0 and width in bytes, including 4 for a structure count.
+- `seq` is the copy's chunk sequence. `age.frames` and `age.ms` run from queuing the copy to
+  entering Map, before its flush and wait. Deferred copies start at command list execution.
+  Each list retains source descriptions for its last 32 staging writes. Earlier ones report
+  `kind=unknown` and zero format, size and bytes while keeping their sequence and timing.
+- `map` is `read`, `write` or `readwrite`. `flags` is the effective decimal mask.
+  `coherent` is the completed sequence seen by Map and `required` its fence target, which can
+  be later than `seq` for a write. `flush=map` means Map committed a chunk, `none` that Flush
+  left the sequence unchanged. `wait.ms` times only the fence wait counted in `sync`.
+
+With `DXMT_STATS=0` the cached switch skips source inspection, timestamps, sample capture and logging.
+
 ### REBIND
 
 `REBIND skip= binds= same= samepct= skipped=` (jdrly/dxmt #30). The D3D11 draw path's pipeline
@@ -1149,13 +1175,13 @@ so only the first run after a version change builds LLVM (about 25 minutes per a
   x86_64 also runs the meson `gw2` suite, `bridge-native-smoke` included, on the runner's Metal 3
   device. `.github/gw2/unix-call.py` preprocesses `winemetal_thunks.c` with the build's own command
   and requires `NSObject_retain`'s call to go through `__wine_unix_call_dispatcher` (#205).
-- **Build arm64** (#182, #215): the build for GW2 on Mac 0.2's engine, Mach9 0.4.0, made the way
+- **Build arm64** (#182, #215): the build for GW2 on Mac 0.3.0's engine, Mach9 0.7.0, made the way
   Mach9's `bin/build-dxmt.sh` makes its own DXMT. One meson tree with `build-arm64ec.txt` builds the
   ARM64X DLLs and the arm64 `winemetal.so`, a second with `build-win32.txt` the i386 DLLs, both with
-  llvm-mingw 20261104 (Mach9's pin). `build-arm64ec.txt` compiles for `-march=armv8.4-a` (#200). An M1
+  llvm-mingw 20261117 (Mach9's pin). `build-arm64ec.txt` compiles for `-march=armv8.4-a` (#200). An M1
   has every instruction that allows, and the ARM64X DLLs' atomics become LSE instructions (`ldadd`,
   `cas`, `swp`) instead of load-exclusive/store-exclusive loops. `-mcpu=apple-m1` would be the exact
-  target, but llvm-mingw 20261104's clang stops with "Failed to evaluate function length in SEH unwind
+  target, but the previous llvm-mingw's clang stopped with "Failed to evaluate function length in SEH unwind
   info" on any Windows ARM64 target with Apple's tuning. `winemetal.so` is built by Apple's clang,
   which targets Apple's cores already. They link against the engine's own `winemac.so`, `ntdll.so` and
   import libraries, taken from its release tarball (pinned by SHA-256). `winebuild` comes from 3Shain's
@@ -1165,7 +1191,12 @@ so only the first run after a version change builds LLVM (about 25 minutes per a
   architecture, macOS floor and libraries, every symbol it imports from `winemac.so` and `ntdll.so`, and
   `macdrv_functions`. It also compares `winemetal.dll` with the engine's `ntdll.dll`, per view: every
   name it imports from it, and `__wine_unix_call_dispatcher`, which winecrt0 looks up at the first unix
-  call (#205). An export counts only with an address. `.github/gw2/exclusive-pairs.py` counts the
+  call (#205). An export counts only with an address.
+  For Mach9 0.7.0 I ported Alexander Theißen’s shared port broker and four exports from
+  [athei/dxmt 09606d440c0](https://github.com/athei/dxmt/commit/09606d440c0f10c9d9e2496b05df2d8fb1e8f7a4)
+  (#409). Bridge calls 206–209 publish, open and revoke a shared port and deallocate a send right.
+  The broker starts on first publication. My D3D callers keep using the existing bootstrap calls.
+  I ship both sides of the bridge together. `.github/gw2/exclusive-pairs.py` counts the
   `ldxr`/`ldaxr` and `stxr`/`stlxr` in each ARM64X DLL's ARM64 and ARM64EC code (the CHPE code map's
   ranges, so the x64 thunks aren't read), and the script prints the count per DLL and fails above a
   fixed ceiling: the loops of the static libraries built for ARMv8.0, which aren't rebuilt (libc++ and
@@ -1193,7 +1224,7 @@ so only the first run after a version change builds LLVM (about 25 minutes per a
   the image's CHPE code map puts it in an ARM64EC range (a native function of the same name would sit
   in an ARM64 one), and the routine ends in winecrt0's `br x16`. The
   i386 tree keeps `__wine_unix_call_dispatcher`. The engine's table has the 10 entries in the order `winemetal_unix.c` declares,
-  and its window data the same first four fields (athei/wine `501796b0ed`,
+  and its window data the same first four fields (athei/wine `af7a71d3524`,
   `dlls/winemac.drv/window.c`, which asserts both). No warnings list for this job yet: llvm-mingw's clang
   warns differently from GCC.
 - **Native tests**: `zsh -n` on the zsh scripts and a self-check of `.github/gw2/warnings.zsh`, then
@@ -1293,11 +1324,11 @@ items here need.
   `-mcpu=apple-m1` without the SEH unwind error.
 - The `macdrv_functions` table and the window data that `winemetal_unix.c` declares. The check sees
   only the name, so I read the new Wine commit's `dlls/winemac.drv/window.c` by hand and move the
-  commit named in "Build arm64" above (athei/wine `501796b0ed`).
+  commit named in "Build arm64" above (athei/wine `af7a71d3524`).
 - The broken-copy step's old build (`UNFLAGGED`, the published 2483559 build in `mach9-builds`).
   It stays valid as long as that release exists. The step requires exactly nine failures, so if the
   new engine's exports make the old `dxgi.dll` fail another check too, the count moves.
-- The text of "Build arm64" above: Mach9 0.4.0, llvm-mingw 20261104 (twice), the four ceilings and
+- The text of "Build arm64" above: Mach9 0.7.0, llvm-mingw 20261117, the four ceilings and
   the Wine commit.
 - Outside this fork, in the same evening: the same Mach9 and llvm-mingw pins in my Wine fork's and
   my FEX fork's workflows (both in that list), and the engine pin in my app on its `arm64` branch:
@@ -1310,10 +1341,9 @@ touch it. ccache's key holds the llvm-mingw pin and each cross compiler's resolv
 line, read on the runner: a new llvm-mingw pin starts new caches for all three builds, and a new
 Homebrew GCC for the two GCC builds, by themselves. The Mach9 version isn't in the key.
 
-The macOS floors differ: 26.0 here, one value for all three builds, where `check-mach9.zsh` only
-requires `winemetal.so` to need no newer macOS than the engine's own, and 26.4 in my Wine fork,
-which is Mach9's `MACOS_FLOOR` because its files replace the engine's. A move is the time to decide
-whether the arm64 build should take the engine's floor too.
+I keep the shared deployment target at macOS 26.0. `check-mach9.zsh` requires my
+`winemetal.so` to need no newer macOS than the engine's own. Mach9 0.7.0's library needs 27.0,
+so the lower target passes that check.
 
 ## Native tests
 
@@ -1501,6 +1531,8 @@ staging `Map` alongside 1,000 sampled fast-path maps in the same presenting-thre
 stays within 10% of the real total and matches `MAP`, with two clock reads for the staging call),
 `UpdateScope::beginCopy()`'s separate map and `dcb.copy` timing (three clock reads per timed update,
 `MAP` `calls=` unchanged, `MAP` `ms=` equal to `PACE` `map=`), and `Api::Set`'s 1 in 64 sampling.
+For #409 it checks the READBACK fields, block rounding and both log limits. With `DXMT_STATS=0`
+the copy must leave its record untouched without querying the source or reading the clock.
 
 `create_line_test.cpp` (pure, #202) checks the `CREATE` line's counting: the size classes at their
 edges, the buffer usage split, the render and depth targets, and the texture bytes estimate (mip

@@ -75,8 +75,12 @@ main(void) {
   CHECK(WMTCall_MTL4Audit_check == 203); // #375
   CHECK(WMTCall_MTL4ObservePresent == 204);
   CHECK(WMTCall_WMTFlight == 205);
-  CHECK(WMTCall_Count == 206);
-  CHECK(calls == 182 && reserved == 24 && wow64 == 9);
+  CHECK(WMTCall_WMTSharedPortPublish == 206);
+  CHECK(WMTCall_WMTSharedPortOpen == 207);
+  CHECK(WMTCall_WMTSharedPortRevoke == 208);
+  CHECK(WMTCall_WMTMachPortDeallocate == 209);
+  CHECK(WMTCall_Count == 210);
+  CHECK(calls == 186 && reserved == 24 && wow64 == 9);
 
 #ifdef DXMT_NATIVE
   // Through the real table: a handler at every call number, NULL at every reserved one
