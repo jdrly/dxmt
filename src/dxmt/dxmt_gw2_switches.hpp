@@ -177,6 +177,7 @@ strtoul32(const std::string &raw, const uint32_t &fallback) {
 } // namespace legacy
 
 inline constexpr char blitResidentSkipName[] = "DXMT_MTL4_BLIT_RESIDENT_SKIP";
+inline constexpr char elideUnusedDSName[] = "DXMT_ELIDE_UNUSED_DS";
 inline constexpr char flightName[] = "DXMT_FLIGHT";
 
 } // namespace dxmt::sw

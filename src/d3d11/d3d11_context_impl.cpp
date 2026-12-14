@@ -36,6 +36,7 @@
 #include "d3d11_context_state.hpp"
 #include "d3d11_device.hpp"
 #include "d3d11_pipeline.hpp"
+#include "d3d11_gw2_ds.hpp" // gw2 (#412)
 #include "d3d11_query.hpp"
 #include "dxmt_buffer.hpp"
 #include "dxmt_context.hpp"
@@ -5097,12 +5098,16 @@ public:
       auto allocated_encoder_argbuf_size = std::make_unique<uint64_t>(0);
       allocated_encoder_argbuf_size_ = allocated_encoder_argbuf_size.get();
 
-      EmitST([rtvs = std::move(rtvs), dsv = std::move(dsv_info), effective_render_target, uav_only,
+      auto policy = gw2::dsPolicy(*this, device, gw2_front_.on); // gw2 (#412)
+      bool matching = policy.elide && gw2::matchingTargets(state_.OutputMerger);
+      gw2_ds_candidate_ = matching && effective_render_target;
+      EmitST([policy, matching, rtvs = std::move(rtvs), dsv = std::move(dsv_info), effective_render_target, uav_only,
             render_target_height, render_target_width, sample_count,
             render_target_array, encoder_argbuf_size = std::move(allocated_encoder_argbuf_size)](ArgumentEncodingContext &ctx) {
         auto pool = WMT::MakeAutoreleasePool();
         uint32_t dsv_planar_flags = DepthStencilPlanarFlags(dsv.PixelFormat);
         auto& info = *ctx.startRenderPass(dsv_planar_flags, dsv.ReadOnlyFlags, rtvs.size(), *encoder_argbuf_size.get());
+        info.gw2_ds.begin(policy, matching, effective_render_target, dsv_planar_flags); // gw2 (#412)
         info.gw2_ds_used = 0; // gw2 (#389): PreDraw marks each plane a draw's depth-stencil state uses
 
         for (auto &rtv : rtvs.span()) {
@@ -5318,6 +5323,7 @@ public:
 
     EmitST([pso = std::move(pipeline)](ArgumentEncodingContext &enc) {
       auto render_encoder = enc.currentRenderEncoder();
+      render_encoder->gw2_ds_used |= 3; // gw2 (#412): mesh pipeline
       render_encoder->use_tessellation = 1;
       MTL_COMPILED_TESSELLATION_MESH_PIPELINE GraphicsPipeline{};
       pso->GetPipeline(&GraphicsPipeline); // may block
@@ -5363,6 +5369,7 @@ public:
     device->CreateGeometryPipeline(&pipelineDesc, &pipeline);
     EmitST([pso = std::move(pipeline)](ArgumentEncodingContext& enc) {
       auto render_encoder = enc.currentRenderEncoder();
+      render_encoder->gw2_ds_used |= 3; // gw2 (#412): mesh pipeline
       render_encoder->use_geometry = 1;
       MTL_COMPILED_GRAPHICS_PIPELINE GraphicsPipeline{};
       pso->GetPipeline(&GraphicsPipeline); // may block
@@ -5423,13 +5430,16 @@ public:
       if (pso_mru_enabled_)
         InsertPipelineMru(pipelineDesc, pipeline);
     }
-    EmitST([pso = std::move(pipeline)](ArgumentEncodingContext& enc) {
+    auto ds = gw2::prepareDS(pipelineDesc, device, gw2_ds_candidate_, state_.OutputMerger.DepthStencilState); // gw2 (#412)
+    EmitST([pso = std::move(pipeline), ds](ArgumentEncodingContext& enc) {
       MTL_COMPILED_GRAPHICS_PIPELINE GraphicsPipeline{};
       pso->GetPipeline(&GraphicsPipeline); // may block
-      if (!GraphicsPipeline.PipelineState)
+      if (!GraphicsPipeline.PipelineState) {
+        enc.currentRenderEncoder()->gw2_ds_used |= 3; // gw2 (#412)
         return;
+      }
       // gw2 (#30): skips a rebind; gw2 (#153): Resident marks the bind for Metal 4's replay
-      enc.bindDrawPipeline(GraphicsPipeline.PipelineState, GraphicsPipeline.Resident);
+      ds.bind(enc, GraphicsPipeline); // gw2 (#412)
     });
 
     cmdbuf_state = CommandBufferState::RenderPipelineReady;
@@ -5468,11 +5478,7 @@ public:
         cmd.type = WMTRenderCommandSetDSSO;
         cmd.dsso = state->GetDepthStencilState(encoder->dsv_planar_flags);
         cmd.stencil_ref = stencil_ref;
-        if (enc.gw2StatsEnabled()) { // gw2 (#389)
-          D3D11_DEPTH_STENCIL_DESC desc;
-          state->GetDesc(&desc);
-          encoder->gw2_ds_used |= gw2::depthStencilPlanesUsed(desc);
-        }
+        gw2::recordDS(enc, state, cmd); // gw2 (#389, #412)
       });
     }
     if (dirty_state.any(DirtyState::RasterizerState)) {
@@ -5752,6 +5758,7 @@ protected:
   PsoMruEntry pso_mru_[kPsoMruSize] = {};
   uint32_t pso_mru_count_ = 0;
   uint32_t pso_mru_next_ = 0;
+  bool gw2_ds_candidate_ = false; // gw2 (#412)
   bool pso_mru_enabled_ = gw2::psoSettings().mru;
   const bool gw2_skip_same_state_ = gw2::skipSameState(); // gw2 (#146): DXMT_SKIP_SAME_STATE, cached
   const bool gw2_skip_same_srv_ = gw2::skipSameSrv();     // gw2 (#147): DXMT_SKIP_SAME_SRV, cached
