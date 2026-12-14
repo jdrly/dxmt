@@ -125,12 +125,14 @@ report_failure(struct WMTMtl4CommitFeedback *fb, NSError *error, bool present, u
     return;
   }
   NSString *text = error.description;
-  bool page_fault = [text containsString:@"PageFault"] || (present && error.code == MTLCommandBufferErrorPageFault);
+  bool command_error = present && [error.domain isEqualToString:MTLCommandBufferErrorDomain];
+  bool page_fault = [text containsString:@"PageFault"] || (command_error && error.code == MTLCommandBufferErrorPageFault);
   bool ignored = [text containsString:@"SubmissionsIgnored"];
   struct WMTFailure failure = {error.code, fb->seq, fb->split, fb->value, reached,
                                fb->gpu_start, fb->gpu_end, present, 0, page_fault, ignored};
   WMTReportFailure(fb->loss.ptr, failure, [text containsString:@"InnocentVictim"],
-                   error.code == MTLCommandBufferErrorDeviceRemoved || error.code == MTLCommandBufferErrorAccessRevoked);
+                   command_error && (error.code == MTLCommandBufferErrorDeviceRemoved ||
+                                     error.code == MTLCommandBufferErrorAccessRevoked));
 }
 
 NTSTATUS

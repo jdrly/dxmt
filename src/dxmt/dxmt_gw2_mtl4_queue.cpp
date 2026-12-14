@@ -289,6 +289,7 @@ void
 Mtl4Queue::recycle(Mtl4Commit *commit) {
   if (loss_ && commit->feedback.error) {
     WMT::Object{commit->feedback.error}.release();
+    commit->feedback.error = NULL_OBJECT_HANDLE;
     commit->cmdbuf = WMT::Reference<WMT::MTL4CommandBuffer>{};
     return;
   }

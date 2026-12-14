@@ -136,7 +136,8 @@ CommandQueue::CommitCurrentChunk() {
   if (monitored_) {
     t0 = clock::now();
     ring_full = chunk_ongoing.load(std::memory_order_acquire) >= ring_limit;
-    if (!deviceLoss()->until(chunk_id, ring_limit, [&](uint64_t &reached) {
+    const auto needed = chunk_id > ring_limit ? chunk_id - ring_limit : 0;
+    if (!deviceLoss()->until(chunk_id, needed, [&](uint64_t &reached) {
           reached = cpu_coherent.signaledValue();
           return chunk_ongoing.load(std::memory_order_acquire) < ring_limit;
         }))

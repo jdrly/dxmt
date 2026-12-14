@@ -980,7 +980,9 @@ public:
       gw2::CommitWhyScope gw2_why(device_->GetDXMTDevice().queue().gw2_commit_why, gw2::CommitWhy::Present); // gw2 (#4)
       device_context_->Commit();
       PresentEnd(gw2_present_t0, 0);
-      return device_->GetDXMTDevice().queue().removed() ? DXGI_ERROR_DEVICE_REMOVED : hr; // gw2 (#374)
+      if (device_->GetDXMTDevice().queue().removed()) // gw2 (#374)
+        return DXGI_ERROR_DEVICE_REMOVED;
+      return hr;
     }
 
     double vsync_duration = pacing.vsync_duration;
@@ -1048,7 +1050,9 @@ public:
     cmd_queue.PresentBoundary();
     PresentEnd(gw2_present_t0, gw2_wait_t0);
 
-    return cmd_queue.removed() ? DXGI_ERROR_DEVICE_REMOVED : hr; // gw2 (#374)
+    if (cmd_queue.removed()) // gw2 (#374)
+      return DXGI_ERROR_DEVICE_REMOVED;
+    return hr;
   };
 
   // gw2 (#3): Present's time, counted at its end so that its call and its time fall into the same

@@ -731,7 +731,9 @@ public:
       gw2::CommitWhyScope gw2_why(cmd_queue.gw2_commit_why, gw2::CommitWhy::GetData);
       Flush();
     }
-    return cmd_queue.removed() ? DXGI_ERROR_DEVICE_REMOVED : hr; // gw2 (#374)
+    if (cmd_queue.removed()) // gw2 (#374)
+      return DXGI_ERROR_DEVICE_REMOVED;
+    return hr;
   }
 
   void
@@ -894,7 +896,9 @@ public:
     gw2::CommitWhyScope gw2_why(cmd_queue.gw2_commit_why, gw2::CommitWhy::Fence); // gw2 (#4)
     Flush();
 
-    return cmd_queue.removed() ? DXGI_ERROR_DEVICE_REMOVED : S_OK; // gw2 (#374)
+    if (cmd_queue.removed()) // gw2 (#374)
+      return DXGI_ERROR_DEVICE_REMOVED;
+    return S_OK;
   }
 
   HRESULT STDMETHODCALLTYPE Wait(ID3D11Fence *pFence, UINT64 Value) override {
