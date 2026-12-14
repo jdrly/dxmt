@@ -6,9 +6,10 @@ The workspace's ADR 0015 makes each of my forks such a series. DXMT moves by mer
 `main` ([upstream-sync.md](../agents/upstream-sync.md)), so the series branch is the inventory by
 commit, not a rebase tool.
 
-- **Base:** `faa73e4a0686e432ce5d3bb99a02b5363d76885c`, 3Shain's `main` at my last sync (#355).
-  The base is `git merge-base gw2-on-mac upstream/main`, and each sync moves it (moves to
-  `0060b56` at the next series build, #391). Upstream's commits below it belong to no topic.
+- **Base:** I built the published series on `faa73e4a0686e432ce5d3bb99a02b5363d76885c` (#355).
+  Each sync moves the base for the next build (`git merge-base gw2-on-mac upstream/main`).
+  After `0060b56` (#391), #405 takes it to `ca4f7fb1` (v0.81). Upstream's commits through
+  that base belong to no topic.
 - **Head of the topic table:** `795f0f9` (#359's merge). The commit that adds this file is placed
   by the `docs` rule.
 - **Series branch:** `series/2026-11-26`. Its tree equals `gw2-on-mac`'s at the commit after
@@ -98,7 +99,7 @@ commit, not a rebase tool.
 | `gone-sparse-buffer-tier` | 2 | #342 and its revert #345 | none | not in play | no | The M2 crash was KosmicKrisp's, fixed in my Mesa fork | **keep as history.** It squashes to nothing |
 | `cache-dir` | 1 | `DXMT_CACHE_DIR` gives a setup its own cache folder (#135) | `DXMT_CACHE_DIR` (unset) | set, to the app's own cache folder | Release: `DXMT_CACHE_DIR` | It keeps the app's caches apart from 0.1.x's and the engine's DXMT's | **keep.** The app's release writes it |
 | `dependency-compression` | 1 | On Metal 4, encoder fences follow a checkpoint chain in place of the per-encoder window (#133, after GameSir `3170d0349a`) | `DXMT_DEPENDENCY_COMPRESSION` (off) | `=1` set in every build, in the session's environment | Release: `DXMT_DEPENDENCY_COMPRESSION` | In the oracle test, 4.80 to 1.31 fence waits a stage with 0 missed dependencies (`mix-2026-11-04.md`). Played since the mix of 2026-11-04, with no A/B of its own | **keep.** The app's release writes it, so it is a default in all but the fork's own value |
-| `upstream-sync` | 8 | The three merges of 3Shain's `main` (`adca1fd` at `647b002`, `fe0beb9` at `0df8610`, `886d698` at `faa73e4`), their three pull request merges, and two commits that write the sync's steps down. After the table's head (#391): merge of 3Shain's `main` at `0060b56` | none | shipped | no | n/a | **keep.** See [Merges](#merges) |
+| `upstream-sync` | 8 | The three merges of 3Shain's `main` (`adca1fd` at `647b002`, `fe0beb9` at `0df8610`, `886d698` at `faa73e4`), their three pull request merges, and two commits that write the sync's steps down. Since the table's head I merged `0060b56` (#391) and `ca4f7fb1` (#405). Both swap chains now use #256's shared resize body for the initial resize too | none | shipped | no | n/a | **keep.** See [Merges](#merges) |
 | `build-lists` | 0 | Added by the rules: every `meson.build` line of the topics above | none | shipped | no | n/a | **keep.** Build lists |
 
 Sum: 9 + 4 + 1 + 7 + 6 + 3 + 2 + 1 + 4 + 4 + 4 + 1 + 10 + 10 + 5 + 3 + 0 + 0 + 0 + 0 + 1 + 10 + 8 + 2 + 7 +
