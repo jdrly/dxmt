@@ -1185,15 +1185,8 @@ _MTL4ComputeCommandEncoder_encodeCommands(void *obj) {
   return STATUS_SUCCESS;
 }
 
-static inline bool
-blit_src(const struct wmtcmd_base *cmd) {
-  return cmd->flags & (WMT_CMD_RESIDENT | WMT_CMD_BLIT_SRC_RESIDENT);
-}
-
-static inline bool
-blit_dst(const struct wmtcmd_base *cmd) {
-  return cmd->flags & (WMT_CMD_RESIDENT | WMT_CMD_BLIT_DST_RESIDENT);
-}
+#define BLIT_SRC_MASK (WMT_CMD_RESIDENT | WMT_CMD_BLIT_SRC_RESIDENT)
+#define BLIT_DST_MASK (WMT_CMD_RESIDENT | WMT_CMD_BLIT_DST_RESIDENT)
 
 static inline void
 blit_buffer(struct replay *r, obj_handle_t handle, bool claimed) {
@@ -1239,8 +1232,8 @@ _MTL4ComputeCommandEncoder_encodeBlitCommands(void *obj) {
     case WMTBlitCommandCopyFromBufferToBuffer: {
       struct wmtcmd_blit_copy_from_buffer_to_buffer *body = (struct wmtcmd_blit_copy_from_buffer_to_buffer *)next;
       BLIT_ORDER();
-      blit_buffer(r, body->src, blit_src(next));
-      blit_buffer(r, body->dst, blit_dst(next));
+      blit_buffer(r, body->src, next->flags & BLIT_SRC_MASK);
+      blit_buffer(r, body->dst, next->flags & BLIT_DST_MASK);
       [encoder copyFromBuffer:(id<MTLBuffer>)body->src
                  sourceOffset:body->src_offset
                      toBuffer:(id<MTLBuffer>)body->dst
@@ -1251,8 +1244,8 @@ _MTL4ComputeCommandEncoder_encodeBlitCommands(void *obj) {
     case WMTBlitCommandCopyFromBufferToTexture: {
       struct wmtcmd_blit_copy_from_buffer_to_texture *body = (struct wmtcmd_blit_copy_from_buffer_to_texture *)next;
       BLIT_ORDER();
-      blit_buffer(r, body->src, blit_src(next));
-      blit_texture(r, body->dst, blit_dst(next));
+      blit_buffer(r, body->src, next->flags & BLIT_SRC_MASK);
+      blit_texture(r, body->dst, next->flags & BLIT_DST_MASK);
       [encoder copyFromBuffer:(id<MTLBuffer>)body->src
                  sourceOffset:body->src_offset
             sourceBytesPerRow:body->bytes_per_row
@@ -1268,8 +1261,8 @@ _MTL4ComputeCommandEncoder_encodeBlitCommands(void *obj) {
       struct wmtcmd_blit_copy_from_buffer_to_texture_withblitoption *body =
           (struct wmtcmd_blit_copy_from_buffer_to_texture_withblitoption *)next;
       BLIT_ORDER();
-      blit_buffer(r, body->src, blit_src(next));
-      blit_texture(r, body->dst, blit_dst(next));
+      blit_buffer(r, body->src, next->flags & BLIT_SRC_MASK);
+      blit_texture(r, body->dst, next->flags & BLIT_DST_MASK);
       [encoder copyFromBuffer:(id<MTLBuffer>)body->src
                  sourceOffset:body->src_offset
             sourceBytesPerRow:body->bytes_per_row
@@ -1285,8 +1278,8 @@ _MTL4ComputeCommandEncoder_encodeBlitCommands(void *obj) {
     case WMTBlitCommandCopyFromTextureToBuffer: {
       struct wmtcmd_blit_copy_from_texture_to_buffer *body = (struct wmtcmd_blit_copy_from_texture_to_buffer *)next;
       BLIT_ORDER();
-      blit_texture(r, body->src, blit_src(next));
-      blit_buffer(r, body->dst, blit_dst(next));
+      blit_texture(r, body->src, next->flags & BLIT_SRC_MASK);
+      blit_buffer(r, body->dst, next->flags & BLIT_DST_MASK);
       [encoder copyFromTexture:(id<MTLTexture>)body->src
                        sourceSlice:body->slice
                        sourceLevel:body->level
@@ -1302,8 +1295,8 @@ _MTL4ComputeCommandEncoder_encodeBlitCommands(void *obj) {
       struct wmtcmd_blit_copy_from_texture_to_buffer_withblitoption *body =
           (struct wmtcmd_blit_copy_from_texture_to_buffer_withblitoption *)next;
       BLIT_ORDER();
-      blit_texture(r, body->src, blit_src(next));
-      blit_buffer(r, body->dst, blit_dst(next));
+      blit_texture(r, body->src, next->flags & BLIT_SRC_MASK);
+      blit_buffer(r, body->dst, next->flags & BLIT_DST_MASK);
       [encoder copyFromTexture:(id<MTLTexture>)body->src
                        sourceSlice:body->slice
                        sourceLevel:body->level
@@ -1319,8 +1312,8 @@ _MTL4ComputeCommandEncoder_encodeBlitCommands(void *obj) {
     case WMTBlitCommandCopyFromTextureToTexture: {
       struct wmtcmd_blit_copy_from_texture_to_texture *body = (struct wmtcmd_blit_copy_from_texture_to_texture *)next;
       BLIT_ORDER();
-      blit_texture(r, body->src, blit_src(next));
-      blit_texture(r, body->dst, blit_dst(next));
+      blit_texture(r, body->src, next->flags & BLIT_SRC_MASK);
+      blit_texture(r, body->dst, next->flags & BLIT_DST_MASK);
       [encoder copyFromTexture:(id<MTLTexture>)body->src
                    sourceSlice:body->src_slice
                    sourceLevel:body->src_level
@@ -1367,8 +1360,8 @@ _MTL4ComputeCommandEncoder_encodeBlitCommands(void *obj) {
     case WMTBlitCommandCopyTexture: {
       struct wmtcmd_blit_copy_texture *body = (struct wmtcmd_blit_copy_texture *)next;
       BLIT_ORDER();
-      blit_texture(r, body->src, blit_src(next));
-      blit_texture(r, body->dst, blit_dst(next));
+      blit_texture(r, body->src, next->flags & BLIT_SRC_MASK);
+      blit_texture(r, body->dst, next->flags & BLIT_DST_MASK);
       [encoder copyFromTexture:(id<MTLTexture>)body->src toTexture:(id<MTLTexture>)body->dst];
       break;
     }

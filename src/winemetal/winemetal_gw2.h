@@ -296,8 +296,9 @@ struct WMTMtl4AuditRecord {
   uint8_t kind;      /* enum WMTMtl4AuditKind */
   uint8_t flags;     /* WMT_MTL4_AUDIT_* */
   uint8_t sets;      /* out (MTL4Audit_check): bit i: sets[i] is the first set that contains root */
+  uint64_t accesses;
 };
-STATIC_ASSERT(sizeof(struct WMTMtl4AuditRecord) == 40);
+STATIC_ASSERT(sizeof(struct WMTMtl4AuditRecord) == 48);
 struct WMTMtl4AuditLog {
   uint64_t refs;
   struct WMTMemoryPointer records;

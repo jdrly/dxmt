@@ -4,6 +4,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define WMT_AUDIT_INITIAL_CAPACITY 32768u
+
 static inline uint32_t *
 WMTAuditSlots(struct WMTMtl4AuditLog *log) {
   return (uint32_t *)((struct WMTMtl4AuditRecord *)log->records.ptr + log->capacity);
@@ -41,6 +43,7 @@ WMTNoteAudit(struct WMTMtl4AuditLog *log, obj_handle_t root, uint64_t clock, uin
   r->clock = clock;
   r->encoder = log->encoder;
   r->ref = ref;
+  r->accesses = UINT64_C(1) << ref;
   r->kind = kind;
   r->flags = flags;
   return r;
@@ -50,7 +53,7 @@ static inline void
 WMTReserveAudit(struct WMTMtl4AuditLog *log, uint64_t extra) {
   if (extra <= log->capacity - log->count)
     return;
-  uint32_t capacity = log->capacity ? log->capacity : 32768;
+  uint32_t capacity = log->capacity ? log->capacity : WMT_AUDIT_INITIAL_CAPACITY;
   while (extra > capacity - log->count) {
     if (capacity >= (1u << 30))
       return;

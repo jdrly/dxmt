@@ -3,6 +3,7 @@
 #include "dxmt_gw2_stats.hpp"
 #include "dxmt_gw2_switches.hpp"
 #include "log/log.hpp"
+#include <algorithm>
 #include <chrono>
 #include <deque>
 #include <format>
@@ -40,6 +41,7 @@ struct Entry {
   uint64_t seq = 0, frame = 0;
   uint64_t bytes = 0;
   uint32_t format = 0, usage = 0, encoder = 0;
+  uint64_t accesses = 0;
   uint8_t ref = 0, kind = 0, encoder_kind = 0;
   uint16_t buffer = 0;
   bool claimed = false;       // that commit left it to another set (the device's)
@@ -148,13 +150,18 @@ line(Violation v, const std::string &text) {
 // commit), `chunk_frame` (the frame whose chunk's set the replay added it to, unless claimed)
 std::string
 allocationText(obj_handle_t root, const Entry &e, const WMTMtl4AuditRecord &record, bool claimed, uint64_t chunk_frame) {
+  std::string also;
+  for (uint8_t ref = 1; ref <= WMTMtl4AuditObject; ++ref) {
+    if (ref != record.ref && (record.accesses & (uint64_t{1} << ref)))
+      also += std::format(", also {}", refName(ref));
+  }
   std::string created = e.created_frame != kNone ? std::format("created in frame {}", e.created_frame)
                         : e.first_frame != kNone ? std::format("created before frame {} (first used then)", e.first_frame)
                                                  : std::string("created in frame -");
   return std::format(
-      "{} {:#x} ({}{}, {} bytes, format {}, usage {:#x}), {}, last added to the device's set in frame {}, last "
+      "{} {:#x}{} ({}{}, {} bytes, format {}, usage {:#x}), {}, last added to the device's set in frame {}, last "
       "removed from it in frame {}{}",
-      refName(record.ref), root, kindName(record.kind), claimed ? ", left to another set" : "", record.bytes,
+      refName(record.ref), root, also, kindName(record.kind), claimed ? ", left to another set" : "", record.bytes,
       record.format, record.usage, created, frameText(e.add_frame), frameText(e.remove_frame),
       claimed ? std::string() : std::format(", added to the chunk's set in frame {}", chunk_frame)
   );
@@ -195,6 +202,7 @@ pendingText(const char *what, obj_handle_t handle, const Entry &e, uint64_t valu
   record.format = e.format;
   record.usage = e.usage;
   record.ref = e.ref;
+  record.accesses = e.accesses;
   record.kind = e.kind;
   return std::format(
       "{} while a commit that uses it may still run: {}; committed at {}, the queue's event at {}; last used by {} "
@@ -269,6 +277,25 @@ public:
   }
 
 private:
+  // one record per allocation, its first note (the earliest encoder); returns how many remain
+  uint32_t
+  merge(WMTMtl4AuditRecord *records) {
+    uint32_t n = log_.count;
+    if (n < 2)
+      return n;
+    std::stable_sort(records, records + n, [](auto &a, auto &b) { return a.root < b.root; });
+    uint32_t m = 0;
+    for (uint32_t i = 0; i < n; i++) {
+      if (!m || records[m - 1].root != records[i].root)
+        records[m++] = records[i];
+      else {
+        records[m - 1].accesses |= records[i].accesses;
+        records[m - 1].flags &= records[i].flags;
+      }
+    }
+    return m;
+  }
+
   // the kind of the chunk's encoder `index`
   uint8_t
   encoderKind(uint32_t index) const {
@@ -296,7 +323,7 @@ ResidencyAudit::beforeCommit(
   auto start = std::chrono::steady_clock::now();
   event_ = event;
   auto *records = static_cast<WMTMtl4AuditRecord *>(log_.records.ptr);
-  uint32_t m = log_.count;
+  uint32_t m = merge(records);
   found_.clear();
   auto &r = registry();
   {
@@ -336,6 +363,7 @@ ResidencyAudit::beforeCommit(
       e.format = record.format;
       e.usage = record.usage;
       e.ref = record.ref;
+      e.accesses = record.accesses;
       e.kind = record.kind;
       e.encoder = record.encoder;
       e.encoder_kind = encoderKind(record.encoder);
@@ -392,7 +420,11 @@ ResidencyAudit::beforeCommit(
   log_.count = 0;
   log_.dropped = 0;
   log_.refs = 0;
-  if (log_.capacity)
+  if (log_.capacity > WMT_AUDIT_INITIAL_CAPACITY) {
+    free(log_.records.ptr);
+    log_.records.set(nullptr);
+    log_.capacity = 0;
+  } else if (log_.capacity)
     memset(WMTAuditSlots(&log_), 0, 2 * log_.capacity * sizeof(uint32_t));
 }
 

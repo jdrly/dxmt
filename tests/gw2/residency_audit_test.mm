@@ -416,6 +416,8 @@ main() {
       auto info = passInfo(resident_target);
       auto encoder = encoding.renderCommandEncoder(info, WMT_MTL4_NO_ATTACHMENT_RESIDENCY);
       auto bind = setFragmentBuffer(leaving, 0, WMT_CMD_RESIDENT);
+      auto use = useResource(leaving, WMT_CMD_RESIDENT);
+      bind.next.set(&use);
       encoder.encodeCommands((const wmtcmd_render_nop *)&bind);
       encoder.endEncoding();
       deviceRemove(leaving);
@@ -425,7 +427,7 @@ main() {
     std::printf("removed: %s", text.c_str());
     CHECK(countLines(text, "AUDIT: in no residency set at the commit: it left the device's set after it was encoded: "
                            "bound buffer") == 1 &&
-              text.find(hex(leaving)) != std::string::npos,
+              text.find(hex(leaving)) != std::string::npos && text.find("also argument buffer entry") != std::string::npos,
           "removed: want one AUDIT line for the bound buffer %s:\n%s", hex(leaving).c_str(), text.c_str());
 
     // --- released: freed by DXMT after it was encoded

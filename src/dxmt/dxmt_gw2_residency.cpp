@@ -63,6 +63,9 @@ residencySection(double, uint32_t) {
 SectionRegistrar s_residency("RESIDENCY", &residencySection);
 
 sw::Switch<bool> kBlitResidentSkip{sw::blitResidentSkipName, false, sw::legacy::exactlyOne};
+sw::Effective kBlitResidentSkipLine{sw::blitResidentSkipName, [] {
+  return std::string(blitResidentSkip() ? "1" : kBlitResidentSkip() ? "unused" : "0");
+}};
 
 // gw2 (#153): on unless exactly "0" (the default since #301)
 sw::Switch<bool> kMtl4DeviceResidency{"DXMT_MTL4_DEVICE_RESIDENCY", true, sw::legacy::notZero};
