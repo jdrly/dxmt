@@ -70,8 +70,8 @@ int main() {
     [set addAllocation:(id<MTLAllocation>)pso];
     [set commit];
     [q addResidencySet:set];
-    __attribute__((objc_precise_lifetime)) auto allocator = [device newCommandAllocator];
-    __attribute__((objc_precise_lifetime)) auto cmd = [device newCommandBuffer];
+    __attribute__((objc_precise_lifetime)) id<MTL4CommandAllocator> allocator = [device newCommandAllocator];
+    __attribute__((objc_precise_lifetime)) id<MTL4CommandBuffer> cmd = [device newCommandBuffer];
     [cmd beginCommandBufferWithAllocator:allocator];
     auto pass = [MTL4RenderPassDescriptor new];
     pass.renderTargetWidth = width;
@@ -83,7 +83,7 @@ int main() {
       pass.depthAttachment.texture = pass.stencilAttachment.texture = ds;
     auto enc = [cmd renderCommandEncoderWithDescriptor:pass];
     [enc setRenderPipelineState:pso];
-    __attribute__((objc_precise_lifetime)) auto disabled = [device newDepthStencilStateWithDescriptor:[MTLDepthStencilDescriptor new]];
+    __attribute__((objc_precise_lifetime)) id<MTLDepthStencilState> disabled = [device newDepthStencilStateWithDescriptor:[MTLDepthStencilDescriptor new]];
     assert(disabled);
     [enc setDepthStencilState:disabled];
     [enc setStencilReferenceValue:37];
