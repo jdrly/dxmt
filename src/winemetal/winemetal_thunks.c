@@ -894,6 +894,8 @@ MTLLibrary_newFunctionWithConstants(
 WINEMETAL_API bool
 WMTQueryDisplaySetting(uint32_t display_id, enum WMTColorSpace *colorspace, struct WMTHDRMetadata *metadata) {
   struct unixcall_query_display_setting params;
+  params.colorspace = WMTColorSpaceSRGB; /* gw2 (#191): no display setting */
+  params.ret = false;
   params.display_id = display_id;
   WMT_MEMPTR_SET(params.hdr_metadata, metadata);
   UNIX_CALL(WMTQueryDisplaySetting, &params);
@@ -916,6 +918,10 @@ WMTQueryDisplaySettingForLayer(
     struct WMTEDRValue *edr_value
 ) {
   struct unixcall_query_display_setting_for_layer params;
+  /* gw2 (#191): SDR until the layer has a view, window and screen */
+  params.version = 0;
+  params.colorspace = WMTColorSpaceSRGB;
+  params.edr_value = (struct WMTEDRValue){1.0f, 1.0f};
   params.layer = layer;
   WMT_MEMPTR_SET(params.hdr_metadata, metadata);
   UNIX_CALL(WMTQueryDisplaySettingForLayer, &params);

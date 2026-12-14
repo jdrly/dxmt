@@ -113,6 +113,8 @@ logDepthView(const Texture *base, const TextureViewDescriptor &descriptor, bool 
 uint64_t
 gw2TextureBytes(const WMTTextureInfo &info) {
   uint64_t texel = MTLGetTexelSize(info.pixel_format);
+  if (!texel)
+    texel = gw2DepthTexelSize(info.pixel_format); // gw2 (#217)
   bool bc = IsBlockCompressionFormat(info.pixel_format);
   uint64_t layers = uint64_t(std::max(info.array_length, 1u)) * std::max<uint32_t>(info.sample_count, 1) *
                     ((info.type == WMTTextureTypeCube || info.type == WMTTextureTypeCubeArray) ? 6 : 1);
