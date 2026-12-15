@@ -2,7 +2,7 @@
 
 #include "dxmt_gw2_cmds.hpp"
 #include "dxmt_gw2_switches.hpp"
-#include <cstring>
+#include <strings.h>
 
 namespace dxmt::gw2 {
 

@@ -61,21 +61,21 @@ struct DsDraw {
 };
 
 inline DsDraw
-prepareDS(const MTL_GRAPHICS_PIPELINE_DESC &key, MTLD3D11Device *device, bool candidate,
+prepareDS(const MTL_GRAPHICS_PIPELINE_DESC &key, MTLD3D11Device *device, DsPolicy candidate,
           IMTLD3D11DepthStencilState *state) {
   DsDraw draw;
   if (key.DepthStencilFormat == WMTPixelFormatInvalid)
     return draw;
   draw.exports = drawPlanes(key);
-  if (!candidate || (draw.exports & kStencilPlane))
+  if ((!candidate.elide && !candidate.stencil) || (draw.exports & kStencilPlane))
     return draw;
-  if (elideUnusedStencil() && key.DepthStencilFormat == WMTPixelFormatDepth32Float_Stencil8 &&
+  if (candidate.stencil && key.DepthStencilFormat == WMTPixelFormatDepth32Float_Stencil8 &&
       (!state || !state->Gw2StencilEnabled())) {
     auto alt = key;
     alt.gw2_no_stencil = true;
     device->CreateGraphicsPipeline(&alt, &draw.depth_only);
   }
-  if (elideUnusedDS() && !draw.exports && state && !state->Gw2PlanesUsed()) {
+  if (candidate.elide && !draw.exports && state && !state->Gw2PlanesUsed()) {
     auto alt = withoutDS(key, WMTPixelFormatInvalid);
     alt.gw2_no_ds = true;
     device->CreateGraphicsPipeline(&alt, &draw.variant);
