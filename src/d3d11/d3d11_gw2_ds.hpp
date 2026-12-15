@@ -8,9 +8,10 @@ namespace dxmt::gw2 {
 
 inline DsPolicy
 dsPolicy(ID3D11DeviceContext &context, MTLD3D11Device *device, bool stats) {
-  bool requested = elideUnusedDS();
-  return DsPolicy::make(stats, requested, requested && device->GetDXMTDevice().queue().Metal4(),
-                        requested && context.GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE);
+  bool ds = elideUnusedDS(), stencil = elideUnusedStencil();
+  bool requested = ds || stencil;
+  return DsPolicy::make(stats, ds, requested && device->GetDXMTDevice().queue().Metal4(),
+                        requested && context.GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE, stencil);
 }
 
 inline uint8_t
@@ -24,21 +25,14 @@ shaderPlanes(const void *bytecode) {
   uint8_t used = 0;
   for (unsigned i = 0; i < count; ++i) {
     auto name = params[i].SemanticName;
-    if (!name)
-      return kDepthPlane | kStencilPlane;
-    if (!strcasecmp(name, "SV_Depth") || !strcasecmp(name, "SV_DepthGreaterEqual") ||
-        !strcasecmp(name, "SV_DepthLessEqual"))
-      used |= kDepthPlane;
-    else if (!strcasecmp(name, "SV_StencilRef"))
-      used |= kStencilPlane;
-    else if (strcasecmp(name, "SV_Target") && strcasecmp(name, "SV_Coverage"))
-      return kDepthPlane | kStencilPlane;
+    used |= outputPlanes(name);
   }
   return used;
 }
 
 struct DsDraw {
   MTLCompiledGraphicsPipeline *variant = nullptr;
+  MTLCompiledGraphicsPipeline *depth_only = nullptr;
   uint8_t exports = 0;
 
   template <typename Encoder>
@@ -50,22 +44,17 @@ struct DsDraw {
     enc.bindDrawPipeline(pipeline.PipelineState, pipeline.Resident);
     render->gw2_ds_used |= exports;
     pass.pipeline_seen = true;
-    if (!pass.enabled || render->gw2_ds_used || tail == render->cmd_tail)
+    if (tail == render->cmd_tail || (!pass.enabled && !pass.stencil))
       return;
-    if (!variant) {
-      pass.variants = false;
+    pass.variants &= variant != nullptr;
+    pass.stencil &= depth_only != nullptr;
+    if (!(pass.enabled && pass.variants && !render->gw2_ds_used) && !pass.stencil)
       return;
-    }
     auto p = enc.template allocate<DsPatch>();
     p->bind = reinterpret_cast<wmtcmd_render_setpso *>(render->cmd_tail);
     p->variant = variant;
-    p->resolve = [](DsPatch &patch) {
-      MTL_COMPILED_GRAPHICS_PIPELINE alt{};
-      patch.variant->GetPipeline(&alt);
-      patch.replacement = alt.PipelineState;
-      patch.resident = alt.Resident;
-      return patch.replacement != 0;
-    };
+    p->depth_only = depth_only;
+    p->resolve = resolveDS<MTL_COMPILED_GRAPHICS_PIPELINE>;
     p->next = pass.patches;
     pass.patches = p;
   }
@@ -77,10 +66,16 @@ prepareDS(const MTL_GRAPHICS_PIPELINE_DESC &key, MTLD3D11Device *device, bool ca
   DsDraw draw;
   if (key.DepthStencilFormat == WMTPixelFormatInvalid)
     return draw;
-  draw.exports = key.PixelShader ? key.PixelShader->gw2_exports : 0;
-  if (key.GeometryShader || key.SOLayout)
-    draw.exports = kDepthPlane | kStencilPlane;
-  if (candidate && !draw.exports && state && !state->Gw2PlanesUsed()) {
+  draw.exports = drawPlanes(key);
+  if (!candidate || (draw.exports & kStencilPlane))
+    return draw;
+  if (elideUnusedStencil() && key.DepthStencilFormat == WMTPixelFormatDepth32Float_Stencil8 &&
+      (!state || !state->Gw2StencilEnabled())) {
+    auto alt = key;
+    alt.gw2_no_stencil = true;
+    device->CreateGraphicsPipeline(&alt, &draw.depth_only);
+  }
+  if (elideUnusedDS() && !draw.exports && state && !state->Gw2PlanesUsed()) {
     auto alt = withoutDS(key, WMTPixelFormatInvalid);
     alt.gw2_no_ds = true;
     device->CreateGraphicsPipeline(&alt, &draw.variant);

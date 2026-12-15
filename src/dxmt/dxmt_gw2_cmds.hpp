@@ -262,10 +262,12 @@ markDeadColorStoreByRender(Render *r0, const Render *r1, StoresFn &&stores, Clea
 
 // The encode thread's counters (ArgumentEncodingContext).
 void noDsPipelineBuilt();
+void noStencilPipelineBuilt();
 
 struct EncodeCounters {
   uint64_t elided_bytes[kAspectCount] = {};
   uint32_t elided_passes = 0;
+  uint32_t no_stencil_passes = 0, no_stencil_fallback = 0;
   bool on = statsEnabled(); // DXMT_STATS, cached: off, nothing is counted
   uint32_t draws = 0;      // draw commands of every kind, internal ones included
   uint32_t dispatches = 0; // compute dispatches, internal ones included

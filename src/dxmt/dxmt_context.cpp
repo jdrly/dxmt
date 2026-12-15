@@ -1249,11 +1249,19 @@ ArgumentEncodingContext::flushCommandsImpl(CommandBuffer &cmdbuf, uint64_t seqId
       auto data = static_cast<RenderEncoderData *>(current);
       if constexpr (kMetal4) { // gw2 (#412)
         if (gw2::finishDS(*data, encoders + encoder_count - encoder_index + 1, encoders + encoder_count, gw2_enc_)) {
-          static const bool logged = [] {
-            Logger::info("Metal 4: elided unused depth/stencil (DXMT_ELIDE_UNUSED_DS=1)");
-            return true;
-          }();
-          (void)logged;
+          if (data->depth.attachment && !data->stencil.attachment && data->gw2_ds_used == gw2::kDepthPlane) { // gw2 (#414)
+            static const bool logged = [] {
+              Logger::info("Metal 4: elided unused stencil (DXMT_ELIDE_UNUSED_STENCIL=1)");
+              return true;
+            }();
+            (void)logged;
+          } else {
+            static const bool logged = [] {
+              Logger::info("Metal 4: elided unused depth/stencil (DXMT_ELIDE_UNUSED_DS=1)");
+              return true;
+            }();
+            (void)logged;
+          }
         }
       }
       WMTRenderPassInfo render_pass_info;

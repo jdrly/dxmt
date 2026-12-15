@@ -575,6 +575,7 @@ public:
     }
   }
 
+  bool Gw2StencilEnabled() const final { return desc_.StencilEnable; } // gw2 (#414)
   uint8_t Gw2PlanesUsed() const final { return gw2_used_; } // gw2 (#412)
   virtual bool IsEnabled() {
     return desc_.DepthEnable || desc_.StencilEnable;

@@ -5099,8 +5099,8 @@ public:
       allocated_encoder_argbuf_size_ = allocated_encoder_argbuf_size.get();
 
       auto policy = gw2::dsPolicy(*this, device, gw2_front_.on); // gw2 (#412)
-      bool matching = policy.elide && gw2::matchingTargets(state_.OutputMerger);
-      gw2_ds_candidate_ = matching && effective_render_target;
+      bool matching = (policy.elide || policy.stencil) && gw2::matchingTargets(state_.OutputMerger);
+      gw2_ds_candidate_ = matching && (effective_render_target || policy.stencil); // gw2 (#414)
       EmitST([policy, matching, rtvs = std::move(rtvs), dsv = std::move(dsv_info), effective_render_target, uav_only,
             render_target_height, render_target_width, sample_count,
             render_target_array, encoder_argbuf_size = std::move(allocated_encoder_argbuf_size)](ArgumentEncodingContext &ctx) {

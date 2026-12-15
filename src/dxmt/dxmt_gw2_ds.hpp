@@ -2,6 +2,7 @@
 
 #include "dxmt_gw2_cmds.hpp"
 #include "dxmt_gw2_switches.hpp"
+#include <cstring>
 
 namespace dxmt::gw2 {
 
@@ -13,15 +14,44 @@ elideUnusedDS() {
   return enabled;
 }
 
+inline sw::Switch<bool> kElideUnusedStencil{"DXMT_ELIDE_UNUSED_STENCIL", false, sw::legacy::exactlyOne};
+
+inline bool
+elideUnusedStencil() {
+  static const bool enabled = kElideUnusedStencil();
+  return enabled;
+}
+
 struct DsPolicy {
   bool track;
   bool elide;
+  bool stencil;
 
   static constexpr DsPolicy
-  make(bool stats, bool requested, bool metal4, bool immediate) {
-    return {stats || requested, requested && metal4 && immediate};
+  make(bool stats, bool requested, bool metal4, bool immediate, bool stencil = false) {
+    return {stats || requested || stencil, requested && metal4 && immediate, stencil && metal4 && immediate};
   }
 };
+
+inline uint8_t
+outputPlanes(const char *name) {
+  if (!name)
+    return kDepthPlane | kStencilPlane;
+  if (!strcasecmp(name, "SV_Depth") || !strcasecmp(name, "SV_DepthGreaterEqual") ||
+      !strcasecmp(name, "SV_DepthLessEqual"))
+    return kDepthPlane;
+  if (!strcasecmp(name, "SV_StencilRef"))
+    return kStencilPlane;
+  return !strcasecmp(name, "SV_Target") || !strcasecmp(name, "SV_Coverage") ? 0 : kDepthPlane | kStencilPlane;
+}
+
+template <typename Key>
+uint8_t
+drawPlanes(const Key &key) {
+  if (key.GeometryShader || key.SOLayout)
+    return kDepthPlane | kStencilPlane;
+  return key.PixelShader ? key.PixelShader->gw2_exports : 0;
+}
 
 template <typename Key, typename Format>
 Key
@@ -31,18 +61,22 @@ withoutDS(Key key, Format invalid) {
 }
 
 struct DsPlan {
-  bool omit = false;
+  uint8_t omit = 0;
   uint8_t discard = 0;
 };
 
 constexpr DsPlan
 planDS(bool enabled, uint8_t attached, uint8_t used, uint8_t folded, uint8_t overwritten,
-       bool matching, unsigned samples, bool resolve, bool color, bool variants) {
-  if (!enabled || !matching || samples != 1 || resolve)
+       bool matching, unsigned samples, bool resolve, bool color, bool variants, bool stencil = false) {
+  if (!matching || samples != 1 || resolve)
+    return {};
+  if (stencil && attached == (kDepthPlane | kStencilPlane) && used == kDepthPlane && !(folded & kStencilPlane))
+    return {kStencilPlane, 0};
+  if (!enabled)
     return {};
   if (attached && !used && !folded && color && variants)
-    return {true, 0};
-  return {false, uint8_t(attached & overwritten & ~(used | folded))};
+    return {attached, 0};
+  return {0, uint8_t(attached & overwritten & ~(used | folded))};
 }
 
 template <typename Render, typename Clear>

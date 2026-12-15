@@ -22,6 +22,7 @@ struct MTL_GRAPHICS_PIPELINE_DESC {
   UINT NumColorAttachments;
   WMTPixelFormat ColorAttachmentFormats[8];
   WMTPixelFormat DepthStencilFormat;
+  bool gw2_no_stencil = false; // gw2 (#414)
   bool gw2_no_ds = false; // gw2 (#412): build attribution only
   WMTPrimitiveTopologyClass TopologyClass;
   bool RasterizationEnabled;
@@ -170,6 +171,7 @@ template <> struct hash<MTL_GRAPHICS_PIPELINE_DESC> {
       state.add((size_t)v.RasterizationEnabled);
     }
     state.add((size_t)v.DepthStencilFormat);
+    if (v.gw2_no_stencil) state.add(1); // gw2 (#414)
     state.add((size_t)v.TopologyClass);
     state.add((size_t)v.IndexBufferFormat);
     state.add((size_t)v.GSStripTopology);
@@ -243,6 +245,7 @@ template <> struct equal_to<MTL_GRAPHICS_PIPELINE_DESC> {
            (x.GeometryShader == y.GeometryShader) &&
            (x.InputLayout == y.InputLayout) &&
            (x.DepthStencilFormat == y.DepthStencilFormat) &&
+           (x.gw2_no_stencil == y.gw2_no_stencil) && // gw2 (#414)
            (x.TopologyClass == y.TopologyClass) &&
            (x.RasterizationEnabled == y.RasterizationEnabled) &&
            (x.GSStripTopology == y.GSStripTopology) &&
@@ -262,6 +265,7 @@ public:
   NOTE: the current thread is blocked if it's not ready
    */
   virtual void GetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pGraphicsPipeline) = 0;
+  virtual bool TryGetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pipeline) = 0; // gw2 (#414)
   // gw2 (#88): when it is created: true if its pipeline was already done in the shared results (then
   // it is complete and isn't submitted)
   virtual bool CompleteFromShared() { return false; }
