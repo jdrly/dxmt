@@ -1,6 +1,7 @@
 // gw2-test: metal
 // gw2-build: clang++ -std=c++20 -DGW2_TEST_REAL_ENV -fobjc-arc -Wall -Wextra -mmacosx-version-min=26.0 -Itests/gw2/shim -Isrc/dxmt tests/gw2/elide_ds_metal_test.mm src/dxmt/dxmt_gw2_switches.cpp -framework Metal -framework Foundation -o $OUT
-// gw2-run: DXMT_ELIDE_UNUSED_DS=1 MTL_DEBUG_LAYER=1 "$OUT"
+// gw2-run: DXMT_ELIDE_UNUSED_DS=1 DXMT_ELIDE_UNUSED_STENCIL=0 MTL_DEBUG_LAYER=1 "$OUT"
+// gw2-run: DXMT_ELIDE_UNUSED_DS=1 DXMT_ELIDE_UNUSED_STENCIL=1 MTL_DEBUG_LAYER=1 "$OUT"
 
 #import <Metal/Metal.h>
 #include "dxmt_gw2_ds.hpp"
@@ -14,9 +15,10 @@ int main() {
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     if (![device supportsFamily:MTLGPUFamilyMetal4])
       return 77;
-    auto policy = DsPolicy::make(false, elideUnusedDS(), true, true);
-    auto plan = planDS(policy.elide, 3, 0, 0, 0, true, 1, false, true, true);
-    assert(plan.omit);
+    bool depth = elideUnusedStencil();
+    auto policy = DsPolicy::make(false, elideUnusedDS(), true, true, depth);
+    auto plan = planDS(policy.elide, 3, depth ? kDepthPlane : 0, 0, 0, true, 1, false, true, true, policy.stencil);
+    assert(plan.omit == (depth ? kStencilPlane : 3));
     constexpr unsigned width = 64, stride = 256;
     auto texture = [&](MTLPixelFormat format) {
       auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:width height:1 mipmapped:NO];
@@ -49,24 +51,26 @@ int main() {
 
     NSError *error = nil;
     auto lib = [device newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
-        "vertex float4 vs(uint i [[vertex_id]]) { return float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, 0, 1); }"
+        "vertex float4 vs(uint i [[vertex_id]]) { return float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, 0.75, 1); }"
         "fragment float4 ps() { return float4(1,0,1,1); }" options:nil error:&error];
     assert(lib && !error);
     struct Key { MTLPixelFormat DepthStencilFormat; };
     Key key{ds.pixelFormat};
-    if (plan.omit)
+    if (plan.omit & kDepthPlane)
       key = withoutDS(key, MTLPixelFormatInvalid);
     auto desc = [MTLRenderPipelineDescriptor new];
     desc.vertexFunction = [lib newFunctionWithName:@"vs"];
     desc.fragmentFunction = [lib newFunctionWithName:@"ps"];
     desc.colorAttachments[0].pixelFormat = color.pixelFormat;
-    desc.depthAttachmentPixelFormat = desc.stencilAttachmentPixelFormat = key.DepthStencilFormat;
+    desc.depthAttachmentPixelFormat = key.DepthStencilFormat;
+    desc.stencilAttachmentPixelFormat = MTLPixelFormatInvalid;
     auto pso = [device newRenderPipelineStateWithDescriptor:desc error:&error];
     assert(pso && !error);
     auto q = [device newMTL4CommandQueue];
     auto set = [device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&error];
     assert(set && !error);
     [set addAllocation:color];
+    if (depth) [set addAllocation:ds];
     [set addAllocation:(id<MTLAllocation>)pso];
     [set commit];
     [q addResidencySet:set];
@@ -79,13 +83,21 @@ int main() {
     pass.colorAttachments[0].texture = color;
     pass.colorAttachments[0].loadAction = MTLLoadActionClear;
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-    if (!plan.omit)
-      pass.depthAttachment.texture = pass.stencilAttachment.texture = ds;
+    if (depth) {
+      pass.depthAttachment.texture = ds;
+      pass.depthAttachment.loadAction = MTLLoadActionLoad;
+      pass.depthAttachment.storeAction = MTLStoreActionStore;
+    }
+    assert(!pass.stencilAttachment.texture);
     auto enc = [cmd renderCommandEncoderWithDescriptor:pass];
     [enc setRenderPipelineState:pso];
-    __attribute__((objc_precise_lifetime)) id<MTLDepthStencilState> disabled = [device newDepthStencilStateWithDescriptor:[MTLDepthStencilDescriptor new]];
-    assert(disabled);
-    [enc setDepthStencilState:disabled];
+    auto state = [MTLDepthStencilDescriptor new];
+    state.depthWriteEnabled = depth;
+    state.depthCompareFunction = depth ? MTLCompareFunctionGreater : MTLCompareFunctionAlways;
+    state.frontFaceStencil = state.backFaceStencil = nil;
+    __attribute__((objc_precise_lifetime)) id<MTLDepthStencilState> depthState = [device newDepthStencilStateWithDescriptor:state];
+    assert(depthState);
+    [enc setDepthStencilState:depthState];
     [enc setStencilReferenceValue:37];
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 instanceCount:1 baseInstance:0];
     [enc endEncoding];
@@ -109,6 +121,9 @@ int main() {
     [download commit];
     [download waitUntilCompleted];
     assert(download.status == MTLCommandBufferStatusCompleted);
+    if (depth)
+      for (unsigned i = 0; i < width; ++i)
+        static_cast<float *>(seed.contents)[i] = 0.75f;
     assert(!memcmp(bytes, out.contents, stride + width));
     for (unsigned i = 0; i < width; ++i)
       assert(static_cast<uint32_t *>(out.contents)[2 * width + i] == 0xffff00ff);

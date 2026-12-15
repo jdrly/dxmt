@@ -24,6 +24,7 @@ public:
         shared_(pDesc->VertexShader->shared_results()), pBlendState(pDesc->BlendState),
         RasterizationEnabled(pDesc->RasterizationEnabled),
         SampleCount(pDesc->SampleCount) {
+    gw2_no_stencil_ = pDesc->gw2_no_stencil; // gw2 (#414)
     gw2_no_ds_ = pDesc->gw2_no_ds; // gw2 (#412)
     uint32_t unorm_output_reg_mask = 0;
     for (unsigned i = 0; i < num_rtvs; i++) {
@@ -64,6 +65,13 @@ public:
     *pPipeline = {state_, resident_};
   }
 
+  bool TryGetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pipeline) final { // gw2 (#414)
+    if (!ready_.load(std::memory_order_acquire))
+      return false;
+    *pipeline = {state_, resident_};
+    return true;
+  }
+
   // gw2 (C2): what RunThreadpoolWork probes, in its order (the declared policy waits for them)
   void GetDependencies(std::vector<ThreadpoolWork *> &deps) final {
     if (VertexShader)
@@ -91,6 +99,7 @@ public:
       info.stencil_pixel_format = depth_stencil_format;
     }
 
+    if (gw2_no_stencil_) info.stencil_pixel_format = WMTPixelFormatInvalid; // gw2 (#414)
     if (pBlendState) {
       pBlendState->SetupMetalPipelineDescriptor((WMTRenderPipelineBlendInfo *)&info, num_rtvs, ps_valid_render_targets);
     }
@@ -134,7 +143,7 @@ public:
     state_ = state;
     EnterResidencySet();
     compile::completedWithoutRun(compile_job);
-    gw2::warmPipelineHit(key); // gw2 (#124): the live hit, and the recipe's use (it never reaches recipePipeline)
+    if (!gw2_no_stencil_) gw2::warmPipelineHit(key); // gw2 (#124, #414): the live hit, and the recipe's use (it never reaches recipePipeline)
     SetIsDone(true);
     return true;
   }
@@ -162,7 +171,7 @@ public:
     // what the builder builds (applied to a fresh descriptor, it gives this one back)
     auto recipe = compile::recipeFromInfo(info);
     recipe.metal_version = device_->GetDXMTDevice().metalVersion();
-    if (gw2::recipeRecording()) {
+    if (!gw2_no_stencil_ && gw2::recipeRecording()) { // gw2 (#414)
       // gw2 (#57): only when every shader variant's inputs were recorded (a stream-output vertex
       // variant's never are)
       Sha1Digest vs_sha1, vs_variant, ps_sha1, ps_variant;
@@ -189,7 +198,7 @@ public:
         case decltype(shared_->pipelines)::Claim::Done:
           state_ = state;
           EnterResidencySet();
-          gw2::warmPipelineHit(key); // gw2 (#124)
+          if (!gw2_no_stencil_) gw2::warmPipelineHit(key); // gw2 (#124, #414)
           return this;
         case decltype(shared_->pipelines)::Claim::Busy:
           gw2::warmCount(gw2::WarmCounter::LiveJoin);
@@ -201,6 +210,7 @@ public:
     }
 
     compile::building(compile_job); // gw2 (#46, C1)
+    if (gw2_no_stencil_) gw2::noStencilPipelineBuilt(); // gw2 (#414)
     if (gw2_no_ds_) gw2::noDsPipelineBuilt(); // gw2 (#412)
     auto t0 = gw2::compileClock(); // gw2 (#5)
     state_ = compile::Metal3PipelineBuilder(device_->GetMTLDevice())
@@ -251,6 +261,7 @@ private:
   IMTLD3D11BlendState *pBlendState;
   WMT::Reference<WMT::RenderPipelineState> state_;
   bool resident_ = false; // gw2 (#153)
+  bool gw2_no_stencil_; // gw2 (#414)
   bool gw2_no_ds_; // gw2 (#412)
   bool RasterizationEnabled;
   UINT SampleCount;

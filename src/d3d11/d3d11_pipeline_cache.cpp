@@ -627,7 +627,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       return nullptr;
     }
     auto shader = std::make_unique<CachedSM50Shader>(this, sm50, sha1, reflection);
-    if (gw2::statsEnabled() || gw2::elideUnusedDS()) // gw2 (#412)
+    if (gw2::statsEnabled() || gw2::elideUnusedDS() || gw2::elideUnusedStencil()) // gw2 (#412, #414)
       shader->gw2_exports = gw2::shaderPlanes(pBytecode);
     {
       std::unique_lock<std::shared_mutex> lock(mutex_shares);

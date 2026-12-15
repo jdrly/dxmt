@@ -5099,8 +5099,8 @@ public:
       allocated_encoder_argbuf_size_ = allocated_encoder_argbuf_size.get();
 
       auto policy = gw2::dsPolicy(*this, device, gw2_front_.on); // gw2 (#412)
-      bool matching = policy.elide && gw2::matchingTargets(state_.OutputMerger);
-      gw2_ds_candidate_ = matching && effective_render_target;
+      bool matching = (policy.elide || policy.stencil) && gw2::matchingTargets(state_.OutputMerger);
+      gw2_ds_candidate_ = {policy.track, matching && policy.elide && effective_render_target, matching && policy.stencil}; // gw2 (#414)
       EmitST([policy, matching, rtvs = std::move(rtvs), dsv = std::move(dsv_info), effective_render_target, uav_only,
             render_target_height, render_target_width, sample_count,
             render_target_array, encoder_argbuf_size = std::move(allocated_encoder_argbuf_size)](ArgumentEncodingContext &ctx) {
@@ -5758,7 +5758,7 @@ protected:
   PsoMruEntry pso_mru_[kPsoMruSize] = {};
   uint32_t pso_mru_count_ = 0;
   uint32_t pso_mru_next_ = 0;
-  bool gw2_ds_candidate_ = false; // gw2 (#412)
+  gw2::DsPolicy gw2_ds_candidate_{}; // gw2 (#412, #414)
   bool pso_mru_enabled_ = gw2::psoSettings().mru;
   const bool gw2_skip_same_state_ = gw2::skipSameState(); // gw2 (#146): DXMT_SKIP_SAME_STATE, cached
   const bool gw2_skip_same_srv_ = gw2::skipSameSrv();     // gw2 (#147): DXMT_SKIP_SAME_SRV, cached

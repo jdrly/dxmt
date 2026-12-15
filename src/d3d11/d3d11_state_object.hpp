@@ -23,6 +23,7 @@ DEFINE_COM_INTERFACE("b01aaffa-b4d3-478a-91be-6195f215aaba",
                      IMTLD3D11DepthStencilState)
     : public ID3D11DepthStencilState {
   virtual WMT::DepthStencilState GetDepthStencilState(uint32_t planar_flags) = 0;
+  virtual bool Gw2StencilEnabled() const = 0; // gw2 (#414)
   virtual uint8_t Gw2PlanesUsed() const = 0; // gw2 (#412)
   virtual bool IsEnabled() = 0;
 };

@@ -15,14 +15,33 @@ struct DsPatch {
   obj_handle_t replacement{};
   wmtcmd_render_setpso *bind{};
   MTLCompiledGraphicsPipeline *variant{};
+  MTLCompiledGraphicsPipeline *depth_only{};
   bool resident{};
-  bool (*resolve)(DsPatch &){};
+  bool (*resolve)(DsPatch &, bool){};
 };
+
+template <typename Result, typename Pipeline = MTLCompiledGraphicsPipeline>
+bool
+resolveDS(DsPatch &patch, bool depth_only) {
+  Result alt{};
+  if (depth_only) {
+    Pipeline *pipeline = patch.depth_only;
+    if (!pipeline->TryGetPipeline(&alt))
+      return false;
+  } else {
+    Pipeline *pipeline = patch.variant;
+    pipeline->GetPipeline(&alt);
+  }
+  patch.replacement = alt.PipelineState;
+  patch.resident = alt.Resident;
+  return patch.replacement != 0;
+}
 
 struct DsPass {
   DsPatch *patches = nullptr;
   bool track = false;
   bool enabled = false;
+  bool stencil = false;
   bool matching = false;
   bool state_seen = false;
   bool pipeline_seen = false;
@@ -33,6 +52,7 @@ struct DsPass {
   begin(DsPolicy policy, bool targets_match, unsigned colors, unsigned planes) {
     track = policy.track;
     enabled = policy.elide && planes;
+    stencil = policy.stencil && targets_match && planes == (kDepthPlane | kStencilPlane);
     matching = targets_match;
     color = colors != 0;
   }
@@ -40,12 +60,13 @@ struct DsPass {
   void
   merge(DsPass &earlier) {
     enabled &= earlier.enabled;
+    stencil &= earlier.stencil;
     variants &= earlier.variants;
     matching &= earlier.matching;
     state_seen &= earlier.state_seen;
     pipeline_seen &= earlier.pipeline_seen;
     color &= earlier.color;
-    if (enabled && earlier.patches) {
+    if ((enabled || stencil) && earlier.patches) {
       auto tail = earlier.patches;
       while (tail->next)
         tail = tail->next;
@@ -55,15 +76,15 @@ struct DsPass {
   }
 
   bool
-  apply() {
+  apply(bool depth_only) {
     for (auto p = patches; p; p = p->next)
-      if (p->bind && !p->resolve(*p))
+      if (p->bind && !p->resolve(*p, depth_only))
         return false;
     for (auto p = patches; p; p = p->next) {
       if (p->bind) {
         p->bind->pso = p->replacement;
         WMT::setPacketFlags(*p->bind, p->resident ? WMT_CMD_RESIDENT : 0);
-      } else {
+      } else if (!depth_only) {
         p->state->dsso = p->replacement;
       }
     }
@@ -79,6 +100,8 @@ recordDS(Encoder &enc, State *state, wmtcmd_render_setdsso &cmd) {
   if (pass.track)
     render->gw2_ds_used |= state->Gw2PlanesUsed();
   pass.state_seen = true;
+  if (pass.stencil && state->Gw2StencilEnabled())
+    pass.stencil = false;
   if (pass.enabled && pass.matching && pass.color && !render->gw2_ds_used) {
     auto p = enc.template allocate<DsPatch>();
     p->state = &cmd;
@@ -93,7 +116,7 @@ template <typename Render, typename Encoder>
 bool
 finishDS(Render &r, Encoder **next, Encoder **end, EncodeCounters &stats) {
   auto &pass = r.gw2_ds;
-  if (!pass.enabled)
+  if (!pass.enabled && !pass.stencil)
     return false;
   using Type = decltype(r.type);
   while (next != end && (*next)->type == Type::Null)
@@ -126,16 +149,24 @@ finishDS(Render &r, Encoder **next, Encoder **end, EncodeCounters &stats) {
       resolve = true;
   uint8_t folded = (d.load_action == WMTLoadActionClear ? kDepthPlane : 0) |
                    (s.load_action == WMTLoadActionClear ? kStencilPlane : 0);
-  auto plan = planDS(pass.state_seen && pass.pipeline_seen, r.dsv_planar_flags, r.gw2_ds_used, folded, dead,
-                     pass.matching, r.tile_barrier_pso_key.raster_sample_count, resolve, pass.color, pass.variants && pass.patches);
-  if (plan.omit && !pass.apply())
+  bool seen = pass.state_seen && pass.pipeline_seen;
+  auto plan = planDS(pass.enabled && seen, r.dsv_planar_flags, r.gw2_ds_used, folded, dead,
+                     pass.matching, r.tile_barrier_pso_key.raster_sample_count, resolve, pass.color,
+                     pass.variants && pass.patches, pass.stencil && seen && pass.patches);
+  bool depth_only = plan.omit && r.gw2_ds_used == kDepthPlane;
+  if (plan.omit && !pass.apply(depth_only)) {
+    if (depth_only && stats.on)
+      stats.no_stencil_fallback++;
     return false;
+  }
   if (!plan.omit && !plan.discard)
     return false;
   if (stats.on)
     stats.elided_passes++;
+  if (stats.on && depth_only)
+    stats.no_stencil_passes++;
   auto change = [&](auto &plane, uint8_t bit, Aspect aspect) {
-    if (!plane.attachment || (!plan.omit && !(plan.discard & bit)))
+    if (!plane.attachment || !((plan.omit | plan.discard) & bit))
       return;
     if (stats.on) {
       auto bytes = uint64_t(r.render_target_width) * r.render_target_height *
