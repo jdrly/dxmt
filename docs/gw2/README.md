@@ -1294,7 +1294,10 @@ so only the first run after a version change builds LLVM (about 25 minutes per a
   its SHA-256 and the Wine version its `ntdll.so` carries) and `toolchain:`. Kept 7 days. In the engine
   the tree's `aarch64-unix/winemetal.so` is a link to `lib/wine/aarch64-unix/winemetal.so`, which serves
   the i386 DLLs too.
-- **Publish** (#194): after every other job is green, packs `dxmt-arm64-<commit>` into
+- **Publish** (#194, #416) waits for **Build arm64**, **Lint** and **Native tests** to pass.
+  On a push, **Native tests** may be skipped only when **Tested tree** confirms that a green
+  pull request run tested the same tree. Publish runs independently of **Build x86_64**,
+  **Build i386** and **Artifact**. It packs `dxmt-arm64-<commit>` into
   `dxmt-arm64-<commit>.tar.xz` (the same files at the archive's root, owner 0, directories and `.so`
   755, the rest 644), checks that it unpacks to the artifact's files sha256 for sha256, and prints the
   list and the archive's sha256. For a push to `gw2-on-mac` it adds the archive to the pre-release
@@ -1304,10 +1307,9 @@ so only the first run after a version change builds LLVM (about 25 minutes per a
   full sha. GitHub reports each asset's sha256 as its `digest`
   (`gh release view arm64-builds -R jdrly/dxmt --json assets`). One release, one asset per commit, the 30
   newest kept. An asset that's there already is never replaced. The release is never marked latest, and
-  its tag is a lightweight one, which `git describe` and so `VERSION` skip. A run with a red job
-  publishes nothing. Native tests may be skipped on a push, and only when a
-  green pull request run tested the same tree. GW2 on Mac's dev build (jdrly/gw2-on-mac) takes its DXMT from this asset. Builds
-  from before #215 stay in the pre-release `mach9-builds`, which this workflow no longer touches.
+  its tag is a lightweight one, which `git describe` and so `VERSION` skip. GW2 on Mac's dev build
+  (jdrly/gw2-on-mac) takes its DXMT from this asset. Builds from before #215 stay in the pre-release
+  `mach9-builds`, which this workflow no longer touches.
 
 ### Moving to a new Mach9
 
