@@ -41,8 +41,8 @@ parseJobs(const std::string &raw, const uint32_t &fallback) {
 }
 
 sw::Switch<std::string> kWarm{"DXMT_WARM", "off", rawText};
-// gw2 (#124): 8192 (about two sessions of GW2's 2,700-4,800 pipelines); #88's was 2048
-sw::Switch<uint32_t> kWarmMax{"DXMT_WARM_MAX", 8192, parseMax};
+// gw2 (#124, #418): 16384 headroom for multi-session recipes and gw2_no_stencil variants
+sw::Switch<uint32_t> kWarmMax{"DXMT_WARM_MAX", 16384, parseMax};
 // gw2 (#159): speculative jobs at once while the warm builds are slow; 1 (default): one at a time
 sw::Switch<uint32_t> kWarmJobs{"DXMT_WARM_JOBS", 1, parseJobs};
 // the startup line shows the effective mode by name (off for anything not understood)
@@ -144,9 +144,16 @@ warmMax() {
 
 namespace {
 
+// gw2 (#418): a recorded gw2_no_stencil pipeline recipe (D32FS8 depth with stencil omitted)
+bool
+isNoStencilRecipe(const compile::PipelineRecipe &recipe) {
+  return recipe.depth_pixel_format == WMTPixelFormatDepth32Float_Stencil8 &&
+         recipe.stencil_pixel_format == WMTPixelFormatInvalid;
+}
+
 // the plan's part of a recipe: its variants once each, and (W3) the pipeline
 void
-planRecipe(WarmPlan &plan, const compile::PipelineRecipe &recipe, WarmMode mode) {
+planRecipe(WarmPlan &plan, const compile::PipelineRecipe &recipe, WarmMode mode, bool warm_no_stencil) {
   plan.recipes++;
   auto variant = [&](const compile::VariantKey &k, bool pixel) {
     std::string key(reinterpret_cast<const char *>(k.shader.data), sizeof(k.shader.data));
@@ -160,8 +167,23 @@ planRecipe(WarmPlan &plan, const compile::PipelineRecipe &recipe, WarmMode mode)
   int vs = variant(*recipe.vs, false);
   int ps = recipe.ps ? variant(*recipe.ps, true) : -1;
   if (mode == WarmMode::All) {
-    plan.pipelines.push_back(recipe);
-    plan.pipeline_variants.push_back({vs, ps});
+    auto addPipeline = [&](const compile::PipelineRecipe &r) {
+      if (warm_no_stencil) {
+        auto digest = compile::recipeKey(r);
+        std::string key(reinterpret_cast<const char *>(digest.data), sizeof(digest.data));
+        if (!plan.pipeline_keys.insert(std::move(key)).second)
+          return;
+      }
+      plan.pipelines.push_back(r);
+      plan.pipeline_variants.push_back({vs, ps});
+    };
+    addPipeline(recipe);
+    if (warm_no_stencil && recipe.depth_pixel_format == WMTPixelFormatDepth32Float_Stencil8 &&
+        recipe.stencil_pixel_format == WMTPixelFormatDepth32Float_Stencil8) {
+      auto alt = recipe;
+      alt.stencil_pixel_format = WMTPixelFormatInvalid;
+      addPipeline(alt);
+    }
   }
 }
 
@@ -240,7 +262,8 @@ readRows(const WarmEnumerate &enumerate, const std::atomic<bool> &stop, uint64_t
 } // namespace
 
 void
-warmPlanAdd(WarmPlan &plan, const uint8_t *data, size_t length, uint32_t metal_version, WarmMode mode, uint32_t max) {
+warmPlanAdd(WarmPlan &plan, const uint8_t *data, size_t length, uint32_t metal_version, WarmMode mode, uint32_t max,
+            bool warm_no_stencil) {
   compile::PipelineRecipe recipe;
   if (!compile::deserialize(data, length, recipe)) {
     plan.malformed++;
@@ -250,22 +273,24 @@ warmPlanAdd(WarmPlan &plan, const uint8_t *data, size_t length, uint32_t metal_v
     plan.other_target++;
     return;
   }
+  if (!warm_no_stencil && isNoStencilRecipe(recipe)) // gw2 (#418)
+    return;
   if (plan.recipes >= max) {
     plan.capped++;
     return;
   }
-  planRecipe(plan, recipe, mode);
+  planRecipe(plan, recipe, mode, warm_no_stencil);
 }
 
 void
 warmRead(WarmPlan &plan, const WarmEnumerate &enumerate, uint32_t metal_version, WarmMode mode, uint32_t max,
-         const std::atomic<bool> &stop, uint64_t row_max, const WarmUseTable *use) {
+         const std::atomic<bool> &stop, uint64_t row_max, const WarmUseTable *use, bool warm_no_stencil) {
   ReadStatus status;
   if (!use) {
     // rowid order (#88): the oldest recipes first, streamed. Only tests read this way; the warm
     // thread always passes the use table
     readRows(enumerate, stop, row_max, status, [&](const uint8_t *, uint32_t, const uint8_t *value, uint32_t length) {
-      warmPlanAdd(plan, value, length, metal_version, mode, max);
+      warmPlanAdd(plan, value, length, metal_version, mode, max, warm_no_stencil);
     });
   } else {
     // gw2 (#124): every recipe of the target, then the plan by use
@@ -286,6 +311,8 @@ warmRead(WarmPlan &plan, const WarmEnumerate &enumerate, uint32_t metal_version,
                  plan.other_target++;
                  return;
                }
+               if (!warm_no_stencil && isNoStencilRecipe(recipe)) // gw2 (#418)
+                 return;
                const RecipeUse *u = nullptr;
                if (key_length == 21) {
                  auto it = use->recipes.find(std::string(reinterpret_cast<const char *>(key) + 1, 20));
@@ -323,7 +350,7 @@ warmRead(WarmPlan &plan, const WarmEnumerate &enumerate, uint32_t metal_version,
     });
     uint64_t oldest_session = UINT64_MAX;
     for (auto *c : ranked) {
-      planRecipe(plan, c->recipe, mode);
+      planRecipe(plan, c->recipe, mode, warm_no_stencil);
       if (c->use) {
         plan.used_planned++;
         oldest_session = std::min<uint64_t>(oldest_session, c->use->last_session);

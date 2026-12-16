@@ -26,6 +26,7 @@
 #include <functional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace dxmt::gw2 {
@@ -38,7 +39,7 @@ const char *warmModeName(WarmMode mode);
 // gw2 (#159) DXMT_WARM_JOBS: speculative jobs the compile service runs at once while the warm builds
 // are slow (1 to 8, default 1: one at a time). Parsed once per process.
 uint32_t warmJobs();
-// DXMT_WARM_MAX: recipes planned at most (default 8192 since #124). Parsed once per process.
+// DXMT_WARM_MAX: recipes planned at most (default 16384 since #418). Parsed once per process.
 uint32_t warmMax();
 
 struct WarmVariant {
@@ -53,6 +54,7 @@ struct WarmPlan {
   std::vector<std::pair<int, int>> pipeline_variants; // per pipeline: indices into variants (ps: -1 if none)
   uint64_t recipes = 0, other_target = 0, malformed = 0, capped = 0;
   std::unordered_map<std::string, int> variant_index; // shader + variant + kind -> index
+  std::unordered_set<std::string> pipeline_keys; // gw2 (#418): dedup when synthesizing no-stencil variants
   // gw2 (#114): how the read went (warmRead)
   uint32_t read_error = 0;   // SQLite's code when a batch failed (the read stopped there), else 0
   uint64_t busy = 0;         // SQLITE_BUSY retries the bridge made
@@ -94,7 +96,8 @@ constexpr uint64_t kWarmRowMax = 16ull << 20; // a larger row is skipped (a reci
 // (recorded before #124, or never used since) after them in rowid order. The warm thread always passes
 // it; without it the read is #88's, which only tests use.
 void warmRead(WarmPlan &plan, const WarmEnumerate &enumerate, uint32_t metal_version, WarmMode mode, uint32_t max,
-              const std::atomic<bool> &stop, uint64_t row_max = kWarmRowMax, const WarmUseTable *use = nullptr);
+              const std::atomic<bool> &stop, uint64_t row_max = kWarmRowMax, const WarmUseTable *use = nullptr,
+              bool warm_no_stencil = false);
 
 // gw2 (#124): reads the use rows ('U') into `table`.
 void warmReadUses(WarmUseTable &table, const WarmEnumerate &enumerate, const std::atomic<bool> &stop,
@@ -119,7 +122,7 @@ void warmPipelineHit(const Sha1Digest &recipe_key);
 // Adds one recorded recipe (an R row's value). Recipes for another Metal target are skipped, and past
 // `max` recipes everything is counted as capped.
 void warmPlanAdd(WarmPlan &plan, const uint8_t *data, size_t length, uint32_t metal_version, WarmMode mode,
-                 uint32_t max);
+                 uint32_t max, bool warm_no_stencil = false);
 
 // The function name DXMT gives the variant (GeneralShaderCompileTask's func_name).
 std::string warmFunctionName(const WarmVariant &v);

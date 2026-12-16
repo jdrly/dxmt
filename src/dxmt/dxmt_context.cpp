@@ -503,6 +503,7 @@ ArgumentEncodingContext::clearColor(Rc<Texture> &&texture, uint64_t viewId, unsi
   encoder_current = encoder_info;
 
   encoder_info->attachment = access(texture, viewId, ResourceAccess::Write);
+  encoder_info->gw2_last_read_encoder = encoder_info->attachment->allocation->gw2LastReadEncoder; // gw2 (#418)
 
   currentFrameStatistics().clear_pass_count++;
 
@@ -527,6 +528,7 @@ ArgumentEncodingContext::clearDepthStencil(
   encoder_current = encoder_info;
 
   encoder_info->attachment = access(texture, viewId, ResourceAccess::Write);
+  encoder_info->gw2_last_read_encoder = encoder_info->attachment->allocation->gw2LastReadEncoder; // gw2 (#418)
 
   currentFrameStatistics().clear_pass_count++;
   
@@ -846,7 +848,7 @@ ArgumentEncodingContext::endPass() {
   encoder_count_++;
 }
 
-std::pair<WMT::Buffer, size_t>
+std::tuple<WMT::Buffer, size_t, bool>
 ArgumentEncodingContext::allocateTempBuffer(size_t size, size_t alignment) {
   return queue_.AllocateTempBuffer(seq_id_, size, alignment);
 };
@@ -1247,9 +1249,9 @@ ArgumentEncodingContext::flushCommandsImpl(CommandBuffer &cmdbuf, uint64_t seqId
     switch (current->type) {
     case EncoderType::Render: {
       auto data = static_cast<RenderEncoderData *>(current);
-      if constexpr (kMetal4) { // gw2 (#412)
-        if (gw2::finishDS(*data, encoders + encoder_count - encoder_index + 1, encoders + encoder_count, gw2_enc_)) {
-          if (data->depth.attachment && !data->stencil.attachment && data->gw2_ds_used == gw2::kDepthPlane) { // gw2 (#414)
+      if constexpr (kMetal4) { // gw2 (#412, #418)
+        if (gw2::finishDS(*data, gw2_enc_)) {
+          if (data->depth.attachment && !data->stencil.attachment) { // gw2 (#414, #418)
             static const bool logged = [] {
               Logger::info("Metal 4: elided unused stencil (DXMT_ELIDE_UNUSED_STENCIL=1)");
               return true;
@@ -1749,7 +1751,18 @@ ArgumentEncodingContext::flushCommandsImpl(CommandBuffer &cmdbuf, uint64_t seqId
             gw2_enc_.store_bytes[(unsigned)gw2::Aspect::Color] +=
                 area * gw2PixelBytes(data->attachment.ptr(), gw2::Aspect::Color);
         }
-        auto encoder = cmdbuf.renderCommandEncoder(info);
+        auto encoder = [&] {
+          if constexpr (kMetal4) // gw2 (#418): resident clear attachment stays out of the chunk's set
+            return cmdbuf.renderCommandEncoder(
+                info,
+                gw2::mtl4DeviceResidency() &&
+                        (!data->attachment || (data->attachment->allocation && data->attachment->allocation->gw2Resident))
+                    ? WMT_MTL4_NO_ATTACHMENT_RESIDENCY
+                    : 0
+            );
+          else
+            return cmdbuf.renderCommandEncoder(info);
+        }();
         encoder.setLabel(WMT::String::string("ClearPass", WMTUTF8StringEncoding));
         data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id], WMTRenderStageFragment); });
         data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id], WMTRenderStageFragment); });
@@ -1785,7 +1798,21 @@ ArgumentEncodingContext::flushCommandsImpl(CommandBuffer &cmdbuf, uint64_t seqId
                               gw2PixelBytes(data->dst.ptr(), gw2::Aspect::Color);
         }
 
-        auto encoder = cmdbuf.renderCommandEncoder(info);
+        auto encoder = [&] {
+          if constexpr (kMetal4) { // gw2 (#418): resident resolve attachments stay out of the chunk's set
+            auto resident = [](const TextureViewRef &view) {
+              return !view || (view->allocation && view->allocation->gw2Resident);
+            };
+            return cmdbuf.renderCommandEncoder(
+                info,
+                gw2::mtl4DeviceResidency() && resident(data->src) && resident(data->dst)
+                    ? WMT_MTL4_NO_ATTACHMENT_RESIDENCY
+                    : 0
+            );
+          } else {
+            return cmdbuf.renderCommandEncoder(info);
+          }
+        }();
         encoder.setLabel(WMT::String::string("ResolvePass", WMTUTF8StringEncoding));
         data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id], WMTRenderStageFragment); });
         data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id], WMTRenderStageFragment); });
@@ -2026,6 +2053,7 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
           if (depth_attachment->load_action == WMTLoadActionLoad) {
             depth_attachment->clear_depth = clear->depth_stencil.first;
             depth_attachment->load_action = WMTLoadActionClear;
+            render->gw2_clear_depth_last_read = clear->gw2_last_read_encoder; // gw2 (#418)
           }
           clear->clear_dsv &= ~1;
         }
@@ -2033,6 +2061,7 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
           if (stencil_attachment->load_action == WMTLoadActionLoad) {
             stencil_attachment->clear_stencil = clear->depth_stencil.second;
             stencil_attachment->load_action = WMTLoadActionClear;
+            render->gw2_clear_stencil_last_read = clear->gw2_last_read_encoder; // gw2 (#418)
           }
           clear->clear_dsv &= ~2;
         }
@@ -2074,10 +2103,16 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
 
       // DontCare can be used because it's going to be cleared anyway
       // just keep in mind DontCare != DontStore
-      if (clear->clear_dsv & 1 && render->depth.attachment == clear->attachment)
+      // gw2 (#418): a read-only DSV pass has no Write fence, so an intervening reader may sit before clear
+      bool ro_live = clear->gw2_last_read_encoder > render->id;
+      if (clear->clear_dsv & 1 && render->depth.attachment == clear->attachment &&
+          !(ro_live && (render->dsv_readonly_flags & 1)))
         render->depth.store_action = WMTStoreActionDontCare;
-      if (clear->clear_dsv & 2 && render->stencil.attachment == clear->attachment)
+      if (clear->clear_dsv & 2 && render->stencil.attachment == clear->attachment &&
+          !(ro_live && (render->dsv_readonly_flags & 2)))
         render->stencil.store_action = WMTStoreActionDontCare;
+      if ((render->gw2_ds.enabled || render->gw2_ds.stencil) && clear->clear_dsv)
+        gw2::markDeadDsByClear(*render, *clear); // gw2 (#418)
       if (gw2_enc_.on && !clear->clear_dsv)
         gw2::markDeadColorStoreByClear(render, clear, gw2StoresAttachment); // gw2 (#389)
     }
@@ -2134,6 +2169,8 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
       r1->stencil.load_action = r0->stencil.load_action;
       r1->stencil.clear_stencil = r0->stencil.clear_stencil;
       r1->stencil.store_action = r0->stencil.store_action;
+      r1->gw2_clear_depth_last_read = r0->gw2_clear_depth_last_read;     // gw2 (#418)
+      r1->gw2_clear_stencil_last_read = r0->gw2_clear_stencil_last_read; // gw2 (#418)
 
       if ((void *)r0->cmd_tail != &r0->cmd_head) {
         r0->cmd_tail->next.set(r1->cmd_head.next.get());
@@ -2179,6 +2216,8 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
       gw2::markDeadColorStoreByRender( // gw2 (#389)
           r0, r1, gw2StoresAttachment, [](WMTLoadAction l) { return l == WMTLoadActionClear; }
       );
+    if (r0->gw2_ds.enabled || r0->gw2_ds.stencil)
+      gw2::markDeadDsByRender(*r0, *r1); // gw2 (#418)
   }
 
   if (hasDataDependency(latter, former)) {

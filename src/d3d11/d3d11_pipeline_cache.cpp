@@ -541,7 +541,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       gw2::WarmUseTable use;
       gw2::warmReadUses(use, gw2::warmEnumerateUses(path), warm_stop_);
       gw2::warmRead(plan, gw2::warmEnumerateRecipes(path), metal_version, mode, max, warm_stop_, gw2::kWarmRowMax,
-                    &use);
+                    &use, gw2::elideUnusedStencil() && device->GetDXMTDevice().queue().Metal4()); // gw2 (#418)
     }
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     gw2::warmPlanned(plan, ms);

@@ -116,6 +116,7 @@ public:
   // gw2 (#29): in the device's residency set (set once, at creation): makeResident skips it
   bool gw2Resident = false;
   uint64_t gw2ResidentBytes = 0;
+  uint64_t gw2LastReadEncoder = 0; // gw2 (#418): last encoder id that read this allocation (encode thread)
 
 private:
   TextureAllocation(

@@ -261,6 +261,8 @@ namespace dxmt {
 
 class MTLCompiledGraphicsPipeline : public ThreadpoolWork {
 public:
+  std::atomic<MTLCompiledGraphicsPipeline *> gw2_no_stencil_variant_{nullptr}; // gw2 (#418)
+  std::atomic<MTLCompiledGraphicsPipeline *> gw2_no_ds_variant_{nullptr}; // gw2 (#418)
   /**
   NOTE: the current thread is blocked if it's not ready
    */

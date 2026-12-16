@@ -1181,7 +1181,7 @@ public:
           auto [dst_buffer, dst_offset] = enc.access(dst_->buffer(), DstAlignedByteOffset, 4, ResourceAccess::Write);
           auto [counter_buffer, counter_offset] = enc.access(counter, uav_buffer);
           auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
-          gw2::markBlit(cmd, counter_buffer->gw2Resident, false); // gw2 (#377)
+          gw2::markBlit(cmd, counter_buffer->gw2Resident, dst_buffer->gw2Resident); // gw2 (#377, #418)
           cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
           cmd.copy_length = 4;
           cmd.src = counter_buffer->buffer();
@@ -1272,13 +1272,13 @@ public:
         // So it's legal?
         UNIMPLEMENTED("update buffer: staging");
       } else if (auto bindable = GetResourceCommon(pDstResource)) {
-        auto [staging_buffer, offset] = AllocateStagingBuffer(copy_len, 16);
+        auto [staging_buffer, offset, staging_resident] = AllocateStagingBuffer(copy_len, 16); // gw2 (#418)
         staging_buffer.updateContents(offset, pSrcData, copy_len);
         SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
-        EmitOP([staging_buffer, offset, dst = bindable->buffer(), copy_offset, copy_len](ArgumentEncodingContext &enc) {
+        EmitOP([staging_buffer, offset, staging_resident, dst = bindable->buffer(), copy_offset, copy_len](ArgumentEncodingContext &enc) {
           auto [dst_buffer, dst_offset] = enc.access(dst, copy_offset, copy_len, ResourceAccess::Write);
           auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
-          gw2::markBlit(cmd, false, dst_buffer->gw2Resident); // gw2 (#377)
+          gw2::markBlit(cmd, staging_resident, dst_buffer->gw2Resident); // gw2 (#377, #418)
           cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
           cmd.copy_length = copy_len;
           cmd.src = staging_buffer;
@@ -3368,7 +3368,7 @@ public:
 
   template <typename T> moveonly_list<T> AllocateCommandData(size_t n = 1);
 
-  std::tuple<WMT::Buffer, uint64_t> AllocateStagingBuffer(size_t size, size_t alignment);
+  std::tuple<WMT::Buffer, uint64_t, bool> AllocateStagingBuffer(size_t size, size_t alignment); // gw2 (#418)
   void UseCopyDestination(Rc<StagingResource> &);
   void UseCopySource(Rc<StagingResource> &);
 
@@ -4008,6 +4008,7 @@ public:
           auto [src, src_offset] = enc.access(src_->buffer(), SrcX, Size, ResourceAccess::Read);
           auto [dst, dst_offset] = enc.access(dst_->buffer(), DstX, Size, ResourceAccess::Write);
           auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
+          gw2::markBlit(cmd, src->gw2Resident, dst->gw2Resident); // gw2 (#418)
           cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
           cmd.copy_length = Size;
           cmd.src = src->buffer();
@@ -4025,7 +4026,7 @@ public:
           auto [src, src_offset] = enc.access(src_, SrcBox.left, SrcBox.right - SrcBox.left, ResourceAccess::Read);
           auto [dst, dst_offset] = enc.access(dst_->buffer(), DstX, SrcBox.right - SrcBox.left, ResourceAccess::Write);
           auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
-          gw2::markBlit(cmd, src->gw2Resident, false); // gw2 (#377)
+          gw2::markBlit(cmd, src->gw2Resident, dst->gw2Resident); // gw2 (#377, #418)
           cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
           cmd.copy_length = SrcBox.right - SrcBox.left;
           cmd.src = src->buffer();;
@@ -4045,7 +4046,7 @@ public:
           auto [src, src_offset] = enc.access(src_->buffer(), SrcBox.left, SrcBox.right - SrcBox.left, ResourceAccess::Read);
           auto [dst, dst_offset] = enc.access(dst_, DstX, SrcBox.right - SrcBox.left, ResourceAccess::Write);
           auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
-          gw2::markBlit(cmd, false, dst->gw2Resident); // gw2 (#377)
+          gw2::markBlit(cmd, src->gw2Resident, dst->gw2Resident); // gw2 (#377, #418)
           cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
           cmd.copy_length = SrcBox.right - SrcBox.left;
           cmd.src = src->buffer();
@@ -4119,6 +4120,7 @@ public:
                                 (cmd.DstOrigin.y + offset_y) * dst_->bytesPerRow +
                                 cmd.DstOrigin.x * cmd.DstFormat.BytesPerTexel;
               auto &cmdcp = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
+              gw2::markBlit(cmdcp, src->gw2Resident, dst->gw2Resident); // gw2 (#418)
               cmdcp.type = WMTBlitCommandCopyFromBufferToBuffer;
               cmdcp.copy_length = cmd.SrcSize.width * cmd.DstFormat.BytesPerTexel;
               cmdcp.src = src->buffer();
@@ -4154,7 +4156,7 @@ public:
           auto offset = cmd.DstOrigin.z * dst_->bytesPerImage + cmd.DstOrigin.y * dst_->bytesPerRow +
                         cmd.DstOrigin.x * cmd.DstFormat.BytesPerTexel;
           auto &cmd_cpbuf = enc.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
-          gw2::markBlit(cmd_cpbuf, src_->current()->gw2Resident, false); // gw2 (#377)
+          gw2::markBlit(cmd_cpbuf, src_->current()->gw2Resident, dst->gw2Resident); // gw2 (#377, #418)
           cmd_cpbuf.type = WMTBlitCommandCopyFromTextureToBuffer;
           cmd_cpbuf.src = src;
           cmd_cpbuf.slice = cmd.Src.ArraySlice;
@@ -4200,7 +4202,7 @@ public:
                      cmd.SrcOrigin.x * cmd.SrcFormat.BytesPerTexel;
           }
           auto &cmd_cptex = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
-          gw2::markBlit(cmd_cptex, false, dst_->current()->gw2Resident); // gw2 (#377)
+          gw2::markBlit(cmd_cptex, src->gw2Resident, dst_->current()->gw2Resident); // gw2 (#377, #418)
           cmd_cptex.type = WMTBlitCommandCopyFromBufferToTexture;
           cmd_cptex.src = src->buffer();
           cmd_cptex.src_offset = offset + src_offset;
@@ -4233,9 +4235,9 @@ public:
             }
             bytes_total = bytes_per_image * cmd.SrcSize.depth;
 
-            auto [buffer, offset] = enc.allocateTempBuffer(bytes_total, 256);
+            auto [buffer, offset, temp_resident] = enc.allocateTempBuffer(bytes_total, 256); // gw2 (#418)
             auto &cmd_cpbuf = enc.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
-            gw2::markBlit(cmd_cpbuf, src_->current()->gw2Resident, false); // gw2 (#377)
+            gw2::markBlit(cmd_cpbuf, src_->current()->gw2Resident, temp_resident); // gw2 (#377, #418)
             cmd_cpbuf.type = WMTBlitCommandCopyFromTextureToBuffer;
             cmd_cpbuf.src = src;
             cmd_cpbuf.slice = cmd.Src.ArraySlice;
@@ -4248,7 +4250,7 @@ public:
             cmd_cpbuf.bytes_per_image = bytes_per_image;
   
             auto &cmd_cptex = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
-            gw2::markBlit(cmd_cptex, false, dst_->current()->gw2Resident); // gw2 (#377)
+            gw2::markBlit(cmd_cptex, temp_resident, dst_->current()->gw2Resident); // gw2 (#377, #418)
             cmd_cptex.type = WMTBlitCommandCopyFromBufferToTexture;
             cmd_cptex.src = buffer;
             cmd_cptex.src_offset = offset;
@@ -4300,9 +4302,9 @@ public:
           auto block_h = (align(cmd.SrcSize.height, 4u) >> 2);
           auto bytes_per_row = block_w * cmd.SrcFormat.BytesPerTexel;
           auto bytes_per_image = bytes_per_row * block_h;
-          auto [buffer, offset] = enc.allocateTempBuffer(bytes_per_image * cmd.SrcSize.depth, 256);
+          auto [buffer, offset, temp_resident] = enc.allocateTempBuffer(bytes_per_image * cmd.SrcSize.depth, 256); // gw2 (#418)
           auto &cmd_cpbuf = enc.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
-          gw2::markBlit(cmd_cpbuf, src_->current()->gw2Resident, false); // gw2 (#377)
+          gw2::markBlit(cmd_cpbuf, src_->current()->gw2Resident, temp_resident); // gw2 (#377, #418)
           cmd_cpbuf.type = WMTBlitCommandCopyFromTextureToBuffer;
           cmd_cpbuf.src = src;
           cmd_cpbuf.slice = cmd.Src.ArraySlice;
@@ -4315,7 +4317,7 @@ public:
           cmd_cpbuf.bytes_per_image = bytes_per_image;
 
           auto &cmd_cptex = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
-          gw2::markBlit(cmd_cptex, false, dst_->current()->gw2Resident); // gw2 (#377)
+          gw2::markBlit(cmd_cptex, temp_resident, dst_->current()->gw2Resident); // gw2 (#377, #418)
           cmd_cptex.type = WMTBlitCommandCopyFromBufferToTexture;
           cmd_cptex.src = buffer;
           cmd_cptex.src_offset = offset;
@@ -4351,7 +4353,7 @@ public:
           auto dst = enc.access(dst_, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, ResourceAccess::Write);
           auto bytes_per_row = cmd.SrcSize.width * cmd.SrcFormat.BytesPerTexel;
           auto bytes_per_image = cmd.SrcSize.height * bytes_per_row;
-          auto [buffer, offset] = enc.allocateTempBuffer(bytes_per_image * cmd.SrcSize.depth, 256);
+          auto [buffer, offset, temp_resident] = enc.allocateTempBuffer(bytes_per_image * cmd.SrcSize.depth, 256); // gw2 (#418)
           auto clamped_src_width = std::min(
               cmd.SrcSize.width << 2, std::max<uint32_t>(dst.width() >> cmd.Dst.MipLevel, 1u) - cmd.DstOrigin.x
           );
@@ -4359,7 +4361,7 @@ public:
               cmd.SrcSize.height << 2, std::max<uint32_t>(dst.height() >> cmd.Dst.MipLevel, 1u) - cmd.DstOrigin.y
           );
           auto &cmd_cpbuf = enc.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
-          gw2::markBlit(cmd_cpbuf, src_->current()->gw2Resident, false); // gw2 (#377)
+          gw2::markBlit(cmd_cpbuf, src_->current()->gw2Resident, temp_resident); // gw2 (#377, #418)
           cmd_cpbuf.type = WMTBlitCommandCopyFromTextureToBuffer;
           cmd_cpbuf.src = src;
           cmd_cpbuf.slice = cmd.Src.ArraySlice;
@@ -4372,7 +4374,7 @@ public:
           cmd_cpbuf.bytes_per_image = bytes_per_image;
 
           auto &cmd_cptex = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
-          gw2::markBlit(cmd_cptex, false, dst_->current()->gw2Resident); // gw2 (#377)
+          gw2::markBlit(cmd_cptex, temp_resident, dst_->current()->gw2Resident); // gw2 (#377, #418)
           cmd_cptex.type = WMTBlitCommandCopyFromBufferToTexture;
           cmd_cptex.src = buffer;
           cmd_cptex.src_offset = offset;
@@ -4403,7 +4405,7 @@ public:
 
     if (auto dst = GetTexture(cmd.pDst)) {
       auto bytes_per_depth_slice = cmd.EffectiveRows * cmd.EffectiveBytesPerRow;
-      auto [staging_buffer, offset] = AllocateStagingBuffer(bytes_per_depth_slice * cmd.DstSize.depth, 16);
+      auto [staging_buffer, offset, staging_resident] = AllocateStagingBuffer(bytes_per_depth_slice * cmd.DstSize.depth, 16); // gw2 (#418)
       if (cmd.EffectiveBytesPerRow == SrcRowPitch) {
         for (unsigned depthSlice = 0; depthSlice < cmd.DstSize.depth; depthSlice++) {
           auto dst_offset = offset + depthSlice * bytes_per_depth_slice;
@@ -4420,11 +4422,11 @@ public:
         }
       }
       SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
-      EmitOP([staging_buffer, offset, dst = std::move(dst), cmd = std::move(cmd),
+      EmitOP([staging_buffer, offset, staging_resident, dst = std::move(dst), cmd = std::move(cmd),
             bytes_per_depth_slice](ArgumentEncodingContext &enc) {
         auto texture = enc.access(dst, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, ResourceAccess::Write);
         auto &cmd_cptex = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
-        gw2::markBlit(cmd_cptex, false, dst->current()->gw2Resident); // gw2 (#377)
+        gw2::markBlit(cmd_cptex, staging_resident, dst->current()->gw2Resident); // gw2 (#377, #418)
         cmd_cptex.type = WMTBlitCommandCopyFromBufferToTexture;
         cmd_cptex.src = staging_buffer;
         cmd_cptex.src_offset = offset;
@@ -5099,15 +5101,21 @@ public:
       allocated_encoder_argbuf_size_ = allocated_encoder_argbuf_size.get();
 
       auto policy = gw2::dsPolicy(*this, device, gw2_front_.on); // gw2 (#412)
-      bool matching = (policy.elide || policy.stencil) && gw2::matchingTargets(state_.OutputMerger);
-      gw2_ds_candidate_ = {policy.track, matching && policy.elide && effective_render_target, matching && policy.stencil}; // gw2 (#414)
-      EmitST([policy, matching, rtvs = std::move(rtvs), dsv = std::move(dsv_info), effective_render_target, uav_only,
+      bool has_dsv = state_.OutputMerger.DSV != nullptr; // gw2 (#418)
+      bool dsv_full = (policy.elide || policy.stencil) && gw2::dsvCoversTarget(state_.OutputMerger); // gw2 (#418)
+      gw2_ds_candidate_ = {
+          policy.track,
+          has_dsv && policy.elide && effective_render_target,
+          has_dsv && policy.stencil && state_.OutputMerger.DSV->pixelFormat() == WMTPixelFormatDepth32Float_Stencil8,
+          has_dsv && policy.elide && !effective_render_target,
+      }; // gw2 (#414, #418)
+      EmitST([policy, has_dsv, dsv_full, rtvs = std::move(rtvs), dsv = std::move(dsv_info), effective_render_target, uav_only,
             render_target_height, render_target_width, sample_count,
             render_target_array, encoder_argbuf_size = std::move(allocated_encoder_argbuf_size)](ArgumentEncodingContext &ctx) {
         auto pool = WMT::MakeAutoreleasePool();
         uint32_t dsv_planar_flags = DepthStencilPlanarFlags(dsv.PixelFormat);
         auto& info = *ctx.startRenderPass(dsv_planar_flags, dsv.ReadOnlyFlags, rtvs.size(), *encoder_argbuf_size.get());
-        info.gw2_ds.begin(policy, matching, effective_render_target, dsv_planar_flags); // gw2 (#412)
+        info.gw2_ds.begin(policy, has_dsv, dsv_full, effective_render_target, dsv_planar_flags); // gw2 (#412, #418)
         info.gw2_ds_used = 0; // gw2 (#389): PreDraw marks each plane a draw's depth-stencil state uses
 
         for (auto &rtv : rtvs.span()) {
@@ -5430,17 +5438,41 @@ public:
       if (pso_mru_enabled_)
         InsertPipelineMru(pipelineDesc, pipeline);
     }
-    auto ds = gw2::prepareDS(pipelineDesc, device, gw2_ds_candidate_, state_.OutputMerger.DepthStencilState); // gw2 (#412)
-    EmitST([pso = std::move(pipeline), ds](ArgumentEncodingContext& enc) {
-      MTL_COMPILED_GRAPHICS_PIPELINE GraphicsPipeline{};
-      pso->GetPipeline(&GraphicsPipeline); // may block
-      if (!GraphicsPipeline.PipelineState) {
-        enc.currentRenderEncoder()->gw2_ds_used |= 3; // gw2 (#412)
-        return;
+    if (!gw2_ds_candidate_.elide && !gw2_ds_candidate_.stencil && !gw2_ds_candidate_.discard) { // gw2 (#418): zero-overhead off path
+      uint8_t exports = (gw2_ds_candidate_.track && pipelineDesc.DepthStencilFormat != WMTPixelFormatInvalid)
+                            ? gw2::drawPlanes(pipelineDesc) : 0;
+      if (!exports) {
+        EmitST([pso = std::move(pipeline)](ArgumentEncodingContext &enc) {
+          MTL_COMPILED_GRAPHICS_PIPELINE GraphicsPipeline{};
+          pso->GetPipeline(&GraphicsPipeline); // may block
+          if (!GraphicsPipeline.PipelineState)
+            return;
+          // gw2 (#30): skips a rebind; gw2 (#153): Resident marks the bind for Metal 4's replay
+          enc.bindDrawPipeline(GraphicsPipeline.PipelineState, GraphicsPipeline.Resident);
+        });
+      } else {
+        EmitST([pso = std::move(pipeline), exports](ArgumentEncodingContext &enc) {
+          MTL_COMPILED_GRAPHICS_PIPELINE GraphicsPipeline{};
+          pso->GetPipeline(&GraphicsPipeline); // may block
+          if (!GraphicsPipeline.PipelineState)
+            return;
+          enc.currentRenderEncoder()->gw2_ds_used |= exports;
+          enc.bindDrawPipeline(GraphicsPipeline.PipelineState, GraphicsPipeline.Resident);
+        });
       }
-      // gw2 (#30): skips a rebind; gw2 (#153): Resident marks the bind for Metal 4's replay
-      ds.bind(enc, GraphicsPipeline); // gw2 (#412)
-    });
+    } else {
+      auto ds = gw2::prepareDS(pipeline, pipelineDesc, device, gw2_ds_candidate_, state_.OutputMerger.DepthStencilState); // gw2 (#412, #418)
+      EmitST([pso = std::move(pipeline), ds](ArgumentEncodingContext &enc) {
+        MTL_COMPILED_GRAPHICS_PIPELINE GraphicsPipeline{};
+        pso->GetPipeline(&GraphicsPipeline); // may block
+        if (!GraphicsPipeline.PipelineState) {
+          enc.currentRenderEncoder()->gw2_ds_used |= 3; // gw2 (#412)
+          return;
+        }
+        // gw2 (#30): skips a rebind; gw2 (#153): Resident marks the bind for Metal 4's replay
+        ds.bind(enc, GraphicsPipeline); // gw2 (#412)
+      });
+    }
 
     cmdbuf_state = CommandBufferState::RenderPipelineReady;
 
@@ -6062,7 +6094,7 @@ public:
       context_flag(context_flag),
       cmdlist_pool(pPool),
       staging_allocator({pDevice->GetMTLDevice(), WMTResourceOptionCPUCacheModeWriteCombined |
-                                       WMTResourceHazardTrackingModeUntracked | WMTResourceStorageModeManaged, false
+                                       WMTResourceHazardTrackingModeUntracked | WMTResourceStorageModeManaged, false, true // gw2 (#418)
       }),
       cpu_command_allocator({}) {};
 
@@ -6135,10 +6167,10 @@ public:
     return moveonly_list<T>((T *)allocate_cpu_heap(sizeof(T) * n, alignof(T)), n);
   }
 
-  std::tuple<WMT::Buffer, uint64_t>
+  std::tuple<WMT::Buffer, uint64_t, bool>
   AllocateStagingBuffer(size_t size, size_t alignment) {
     auto [block, offset] = staging_allocator.allocate(1, 0, size, alignment);
-    return {block.buffer, offset};
+    return {block.buffer, offset, block.gw2_resident_bytes != 0}; // gw2 (#418)
   }
 
   void *

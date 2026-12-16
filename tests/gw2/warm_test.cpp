@@ -309,11 +309,14 @@ demandNotDelayed() {
 // --- the plan
 
 static std::vector<uint8_t>
-recordedRecipe(uint32_t target, int vs, int ps) {
+recordedRecipe(uint32_t target, int vs, int ps, WMTPixelFormat depth = WMTPixelFormatInvalid,
+               WMTPixelFormat stencil = WMTPixelFormatInvalid) {
   compile::PipelineRecipe r;
   WMTRenderPipelineInfo info{};
   WMT::InitializeRenderPipelineInfo(info);
   info.colors[0].pixel_format = WMTPixelFormat(70 + vs % 3);
+  info.depth_pixel_format = depth;
+  info.stencil_pixel_format = stencil;
   r = compile::recipeFromInfo(info);
   r.metal_version = target;
   uint32_t a = vs, b = vs + 1000, c = ps, d = ps + 2000;
@@ -651,6 +654,71 @@ warmReadCapped() {
               counted ? "ok  " : "FAIL", (unsigned long long)p.recipes, (unsigned long long)p.capped);
 }
 
+// gw2 (#418): default DXMT_WARM_MAX headroom, no-stencil skip when off, and synthesis + deduplication when on.
+static void
+warmNoStencil() {
+  CHECK(gw2::warmMax() == 16384, "default warmMax=%u (want 16384)", gw2::warmMax());
+  auto d32s8_0 = recordedRecipe(320, 1, 2, WMTPixelFormatDepth32Float_Stencil8, WMTPixelFormatDepth32Float_Stencil8);
+  auto d32s8_0_ns = recordedRecipe(320, 1, 2, WMTPixelFormatDepth32Float_Stencil8, WMTPixelFormatInvalid);
+  auto d32s8_1 = recordedRecipe(320, 3, 4, WMTPixelFormatDepth32Float_Stencil8, WMTPixelFormatDepth32Float_Stencil8);
+  auto d32 = recordedRecipe(320, 5, 6, WMTPixelFormatDepth32Float, WMTPixelFormatInvalid);
+  auto color = recordedRecipe(320, 7, 8);
+
+  // Off: no synthesized variants, and recorded no-stencil recipes are skipped in both warmPlanAdd and warmRead.
+  gw2::WarmPlan off;
+  gw2::warmPlanAdd(off, d32s8_0.data(), d32s8_0.size(), 320, gw2::WarmMode::All, 100, false);
+  gw2::warmPlanAdd(off, d32s8_0_ns.data(), d32s8_0_ns.size(), 320, gw2::WarmMode::All, 100, false);
+  gw2::warmPlanAdd(off, d32.data(), d32.size(), 320, gw2::WarmMode::All, 100, false);
+  gw2::warmPlanAdd(off, color.data(), color.size(), 320, gw2::WarmMode::All, 100, false);
+  CHECK(off.recipes == 3 && off.pipelines.size() == 3,
+        "warm_no_stencil=false (warmPlanAdd): recipes=%llu pipelines=%zu",
+        (unsigned long long)off.recipes, off.pipelines.size());
+
+  std::vector<FakeRow> rows = {
+      {1, d32s8_0},
+      {2, d32s8_0_ns},
+      {3, d32},
+  };
+  gw2::WarmUseTable use_tbl;
+  std::atomic<bool> stop{false};
+  gw2::WarmPlan off_read;
+  gw2::warmRead(
+      off_read,
+      [&](uint64_t after, uint8_t *buffer, uint64_t capacity) {
+        return fakeEnumerate(rows, after, buffer, capacity, ~0ull, 0);
+      },
+      320, gw2::WarmMode::All, 100, stop, 100, &use_tbl, false
+  );
+  CHECK(off_read.recipes == 2 && off_read.pipelines.size() == 2,
+        "warm_no_stencil=false (warmRead): recipes=%llu pipelines=%zu",
+        (unsigned long long)off_read.recipes, off_read.pipelines.size());
+
+  // On: Depth32Float_Stencil8 adds stencil=Invalid sharing {vs, ps}; existing no-stencil recipe deduplicates in both orders.
+  gw2::WarmPlan on;
+  gw2::warmPlanAdd(on, d32s8_0.data(), d32s8_0.size(), 320, gw2::WarmMode::All, 100, true);
+  gw2::warmPlanAdd(on, d32s8_0_ns.data(), d32s8_0_ns.size(), 320, gw2::WarmMode::All, 100, true);
+  gw2::warmPlanAdd(on, d32.data(), d32.size(), 320, gw2::WarmMode::All, 100, true);
+  gw2::warmPlanAdd(on, color.data(), color.size(), 320, gw2::WarmMode::All, 100, true);
+  CHECK(on.recipes == 4 && on.pipelines.size() == 4 && on.variants.size() == 6,
+        "warm_no_stencil=true (base first): recipes=%llu pipelines=%zu variants=%zu",
+        (unsigned long long)on.recipes, on.pipelines.size(), on.variants.size());
+  CHECK(on.pipelines[0].stencil_pixel_format == WMTPixelFormatDepth32Float_Stencil8 &&
+            on.pipelines[1].stencil_pixel_format == WMTPixelFormatInvalid &&
+            on.pipeline_variants[0] == on.pipeline_variants[1],
+        "synthesized no-stencil variant shares vs/ps indices");
+
+  // Reverse order: recorded no-stencil before base also deduplicates cleanly.
+  gw2::WarmPlan rev;
+  gw2::warmPlanAdd(rev, d32s8_0_ns.data(), d32s8_0_ns.size(), 320, gw2::WarmMode::All, 100, true);
+  gw2::warmPlanAdd(rev, d32s8_0.data(), d32s8_0.size(), 320, gw2::WarmMode::All, 100, true);
+  gw2::warmPlanAdd(rev, d32s8_1.data(), d32s8_1.size(), 320, gw2::WarmMode::All, 100, true);
+  CHECK(rev.recipes == 3 && rev.pipelines.size() == 4 && rev.variants.size() == 4,
+        "warm_no_stencil=true (no-stencil first): recipes=%llu pipelines=%zu variants=%zu",
+        (unsigned long long)rev.recipes, rev.pipelines.size(), rev.variants.size());
+  std::printf("%s warm no-stencil (#418): warmMax=%u, Depth32Float_Stencil8 skips when off, synthesizes stencil=Invalid and deduplicates when on\n",
+              failures ? "FAIL" : "ok  ", gw2::warmMax());
+}
+
 // gw2 (#297): a row whose lengths overrun what its batch used (or the buffer) is not handed on, and the
 // read ends with read_error. Each case is one batch with more = false, so a missing check can't loop.
 // The key overrun comes last: without the check it reads 2 GiB past the 1 MiB buffer (AddressSanitizer).
@@ -741,6 +809,7 @@ main() {
   joinAndDemand();
   demandNotDelayed();
   plan();
+  warmNoStencil();
   warmReadErrors();
   warmReadCapped();
   warmReadRowBounds();

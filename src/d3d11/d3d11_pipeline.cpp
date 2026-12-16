@@ -143,7 +143,7 @@ public:
     state_ = state;
     EnterResidencySet();
     compile::completedWithoutRun(compile_job);
-    if (!gw2_no_stencil_) gw2::warmPipelineHit(key); // gw2 (#124, #414): the live hit, and the recipe's use (it never reaches recipePipeline)
+    gw2::warmPipelineHit(key); // gw2 (#124, #418): the live hit, and the recipe's use (it never reaches recipePipeline)
     SetIsDone(true);
     return true;
   }
@@ -171,7 +171,7 @@ public:
     // what the builder builds (applied to a fresh descriptor, it gives this one back)
     auto recipe = compile::recipeFromInfo(info);
     recipe.metal_version = device_->GetDXMTDevice().metalVersion();
-    if (!gw2_no_stencil_ && gw2::recipeRecording()) { // gw2 (#414)
+    if (gw2::recipeRecording()) { // gw2 (#418)
       // gw2 (#57): only when every shader variant's inputs were recorded (a stream-output vertex
       // variant's never are)
       Sha1Digest vs_sha1, vs_variant, ps_sha1, ps_variant;
@@ -198,7 +198,7 @@ public:
         case decltype(shared_->pipelines)::Claim::Done:
           state_ = state;
           EnterResidencySet();
-          if (!gw2_no_stencil_) gw2::warmPipelineHit(key); // gw2 (#124, #414)
+          gw2::warmPipelineHit(key); // gw2 (#124, #418)
           return this;
         case decltype(shared_->pipelines)::Claim::Busy:
           gw2::warmCount(gw2::WarmCounter::LiveJoin);

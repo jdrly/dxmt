@@ -50,35 +50,44 @@ struct DsDraw {
     pass.stencil &= depth_only != nullptr;
     if (!(pass.enabled && pass.variants && !render->gw2_ds_used) && !pass.stencil)
       return;
-    auto p = enc.template allocate<DsPatch>();
+    auto *p = enc.template allocate<DsPsoPatch>();
     p->bind = reinterpret_cast<wmtcmd_render_setpso *>(render->cmd_tail);
     p->variant = variant;
     p->depth_only = depth_only;
-    p->resolve = resolveDS<MTL_COMPILED_GRAPHICS_PIPELINE>;
-    p->next = pass.patches;
-    pass.patches = p;
+    p->next = pass.pso_patches;
+    pass.pso_patches = p;
+    pass.resolve = resolveDS<MTL_COMPILED_GRAPHICS_PIPELINE>;
   }
 };
 
 inline DsDraw
-prepareDS(const MTL_GRAPHICS_PIPELINE_DESC &key, MTLD3D11Device *device, DsPolicy candidate,
-          IMTLD3D11DepthStencilState *state) {
+prepareDS(MTLCompiledGraphicsPipeline *base, const MTL_GRAPHICS_PIPELINE_DESC &key, MTLD3D11Device *device,
+          DsPolicy candidate, IMTLD3D11DepthStencilState *state) {
   DsDraw draw;
   if (key.DepthStencilFormat == WMTPixelFormatInvalid)
     return draw;
   draw.exports = drawPlanes(key);
   if ((!candidate.elide && !candidate.stencil) || (draw.exports & kStencilPlane))
     return draw;
+  uint8_t state_planes = state ? state->Gw2PlanesUsed() : kDepthPlane;
   if (candidate.stencil && key.DepthStencilFormat == WMTPixelFormatDepth32Float_Stencil8 &&
-      (!state || !state->Gw2StencilEnabled())) {
-    auto alt = key;
-    alt.gw2_no_stencil = true;
-    device->CreateGraphicsPipeline(&alt, &draw.depth_only);
+      !(state_planes & kStencilPlane)) {
+    draw.depth_only = cachedDsVariant(base->gw2_no_stencil_variant_, [&] {
+      auto alt = key;
+      alt.gw2_no_stencil = true;
+      MTLCompiledGraphicsPipeline *v = nullptr;
+      device->CreateGraphicsPipeline(&alt, &v);
+      return v;
+    });
   }
-  if (candidate.elide && !draw.exports && state && !state->Gw2PlanesUsed()) {
-    auto alt = withoutDS(key, WMTPixelFormatInvalid);
-    alt.gw2_no_ds = true;
-    device->CreateGraphicsPipeline(&alt, &draw.variant);
+  if (candidate.elide && !draw.exports && state_planes == 0) {
+    draw.variant = cachedDsVariant(base->gw2_no_ds_variant_, [&] {
+      auto alt = withoutDS(key, WMTPixelFormatInvalid);
+      alt.gw2_no_ds = true;
+      MTLCompiledGraphicsPipeline *v = nullptr;
+      device->CreateGraphicsPipeline(&alt, &v);
+      return v;
+    });
   }
   return draw;
 }

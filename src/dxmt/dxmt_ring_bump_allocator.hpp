@@ -52,21 +52,34 @@ private:
 
 class GpuPrivateBufferBlockAllocator {
 public:
-  GpuPrivateBufferBlockAllocator(WMT::Device device, WMTResourceOptions block_options) {
+  // gw2 (#418): gw2_resident: on Metal 4 (gw2::mtl4DeviceResidency), each block enters the device's
+  // residency set when it is made and leaves it when it is freed
+  GpuPrivateBufferBlockAllocator(WMT::Device device, WMTResourceOptions block_options, bool gw2_resident = false) {
     device_ = device;
     buffer_info_.memory.set(nullptr);
     buffer_info_.options = block_options;
+    gw2_resident_ = gw2_resident;
   }
 
   class Block {
   public:
     WMT::Reference<WMT::Buffer> buffer;
     uint64_t gpu_address;
+    uint64_t gw2_resident_bytes = 0; // gw2 (#418)
 
     Block() = default;
     Block(const Block &copy) = delete;
-    Block(Block &&move) = default;
+    Block(Block &&move) noexcept {
+      buffer = std::move(move.buffer);
+      gpu_address = move.gpu_address;
+      gw2_resident_bytes = move.gw2_resident_bytes;
+      move.gw2_resident_bytes = 0;
+    }
     ~Block() {
+      if (gw2_resident_bytes) { // gw2 (#418)
+        obj_handle_t handle = buffer.handle;
+        gw2::residencyRemove(&handle, 1, gw2_resident_bytes);
+      }
       if (buffer.handle) // gw2 (#375): the residency audit sees the block go
         gw2::residencyAuditFreed(&buffer.handle, 1);
     }
@@ -78,12 +91,16 @@ public:
     buffer_info_.length = block_size;
     block.buffer = device_.newBuffer(buffer_info_);
     block.gpu_address = buffer_info_.gpu_address;
+    obj_handle_t handle = block.buffer.handle;
+    if (gw2_resident_ && handle && gw2::mtl4DeviceResidency() && gw2::residencyAdd(device_, &handle, 1, block_size))
+      block.gw2_resident_bytes = block_size; // gw2 (#418)
     return block;
   };
 
 private:
   WMT::Device device_;
   WMTBufferInfo buffer_info_;
+  bool gw2_resident_; // gw2 (#418)
 };
 
 class StagingBufferBlockAllocator {

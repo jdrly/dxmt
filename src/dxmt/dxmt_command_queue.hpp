@@ -469,16 +469,16 @@ public:
     gw2::DeviceLoss::waitFence(deviceLoss(), cpu_coherent, seq); // gw2 (#374)
   };
 
-  std::tuple<WMT::Buffer, uint64_t>
+  std::tuple<WMT::Buffer, uint64_t, bool>
   AllocateStagingBuffer(size_t size, size_t alignment) {
     auto [block, offset] = staging_allocator.allocate(ready_for_encode, cpu_coherent.signaledValue(), size, alignment);
-    return {block.buffer, offset};
+    return {block.buffer, offset, block.gw2_resident_bytes != 0}; // gw2 (#418)
   }
 
-  std::pair<WMT::Buffer, uint64_t>
+  std::tuple<WMT::Buffer, uint64_t, bool>
   AllocateTempBuffer(uint64_t seq, size_t size, size_t alignment) {
     auto [block, offset] = copy_temp_allocator.allocate(seq, cpu_coherent.signaledValue(), size, alignment);
-    return {block.buffer, offset};
+    return {block.buffer, offset, block.gw2_resident_bytes != 0}; // gw2 (#418)
   }
 
   AllocatedTempBufferSlice
