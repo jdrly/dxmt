@@ -224,7 +224,10 @@ struct RenderEncoderData : EncoderData {
   bool use_emulated_so = 0;
   gw2::DsPass gw2_ds; // gw2 (#412)
   uint8_t gw2_ds_used = 0;          // gw2 (#389): depth (1) / stencil (2) planes used by a draw in this pass
+  uint8_t gw2_dead_ds = 0;          // gw2 (#418): depth (1) / stencil (2) planes overwritten by a later full clear
   uint8_t gw2_dead_color_store = 0; // gw2 (#389): colour slots whose store is overwritten by a later clear
+  uint64_t gw2_clear_depth_last_read = ~0ull;   // gw2 (#418): last reader id before a folded depth clear
+  uint64_t gw2_clear_stencil_last_read = ~0ull; // gw2 (#418): last reader id before a folded stencil clear
   TileBarrierPSOKey tile_barrier_pso_key = {};
   WMT::RenderPipelineState last_pso = {};
   // gw2 (#30): the pipeline this encoder's command list has bound last through bindDrawPipeline, or
@@ -256,6 +259,7 @@ struct ClearEncoderData : EncoderData {
   unsigned array_length;
   unsigned width;
   unsigned height;
+  uint64_t gw2_last_read_encoder = ~0ull; // gw2 (#418): last reader id of attachment before this clear
 
   ClearEncoderData() {}
 };
@@ -397,6 +401,8 @@ public:
     auto allocation = texture->current();
     retainAllocation(allocation);
     gw2NoteShownWrite(allocation, flags); // gw2 (#271)
+    if (flags & ResourceAccess::Read) // gw2 (#418): track last reader across all encoder types
+      allocation->gw2LastReadEncoder = encoder_current->id;
     if (!allocation->flags().test(TextureAllocationFlag::GpuReadonly)) {
       if (likely(allocation->flags().test(TextureAllocationFlag::ShaderReadonly))) {
         track<stage>(allocation->fenceTrackers[0], flags);
@@ -415,6 +421,8 @@ public:
     auto allocation = texture->current();
     retainAllocation(allocation);
     gw2NoteShownWrite(allocation, flags); // gw2 (#271)
+    if (flags & ResourceAccess::Read) // gw2 (#418): track last reader across all encoder types
+      allocation->gw2LastReadEncoder = encoder_current->id;
     auto &view = texture->view(viewId, allocation);
     if (!allocation->flags().test(TextureAllocationFlag::GpuReadonly)) {
       if (likely(allocation->flags().test(TextureAllocationFlag::ShaderReadonly))) {
@@ -919,7 +927,7 @@ public:
     return static_cast<RenderEncoderData *>(encoder_current)->allocated_argbuf;
   }
 
-  std::pair<WMT::Buffer , size_t> allocateTempBuffer(size_t size, size_t alignment);
+  std::tuple<WMT::Buffer, size_t, bool> allocateTempBuffer(size_t size, size_t alignment); // gw2 (#418)
   
   AllocatedTempBufferSlice allocateTempBuffer1(size_t size, size_t alignment);
 

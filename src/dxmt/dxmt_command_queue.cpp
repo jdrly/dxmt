@@ -65,9 +65,9 @@ CommandQueue::CommandQueue(WMT::Device device) :
     event_listener_thread([this]() { SharedEventListener_start(this->shared_event_listener); }),
     staging_allocator({
         device, WMTResourceOptionCPUCacheModeWriteCombined | WMTResourceHazardTrackingModeUntracked |
-                    WMTResourceStorageModeManaged, false
+                    WMTResourceStorageModeManaged, false, true // gw2 (#418): resident on Metal 4
     }),
-    copy_temp_allocator({device, WMTResourceHazardTrackingModeUntracked | WMTResourceStorageModePrivate}),
+    copy_temp_allocator({device, WMTResourceHazardTrackingModeUntracked | WMTResourceStorageModePrivate, true}), // gw2 (#418)
     argbuf_allocator({
         device,
         WMTResourceHazardTrackingModeUntracked | WMTResourceCPUCacheModeWriteCombined | WMTResourceStorageModeShared,

@@ -17,7 +17,7 @@ int main() {
       return 77;
     bool depth = elideUnusedStencil();
     auto policy = DsPolicy::make(false, elideUnusedDS(), true, true, depth);
-    auto plan = planDS(policy.elide, 3, depth ? kDepthPlane : 0, 0, 0, true, 1, false, true, true, policy.stencil);
+    auto plan = planDS(policy.elide, 3, depth ? kDepthPlane : 0, 0, 0, true, true, policy.stencil);
     assert(plan.omit == (depth ? kStencilPlane : 3));
     constexpr unsigned width = 64, stride = 256;
     auto texture = [&](MTLPixelFormat format) {
@@ -127,5 +127,73 @@ int main() {
     assert(!memcmp(bytes, out.contents, stride + width));
     for (unsigned i = 0; i < width; ++i)
       assert(static_cast<uint32_t *>(out.contents)[2 * width + i] == 0xffff00ff);
+
+    // gw2 (#418): MSAA (4x) + color resolve with stencil omitted (or full DS omitted).
+    if ([device supportsTextureSampleCount:4]) {
+      auto msaa_desc = [&](MTLPixelFormat fmt) {
+        auto d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:width height:1 mipmapped:NO];
+        d.textureType = MTLTextureType2DMultisample;
+        d.sampleCount = 4;
+        d.storageMode = MTLStorageModePrivate;
+        d.usage = MTLTextureUsageRenderTarget;
+        return [device newTextureWithDescriptor:d];
+      };
+      auto msaa_color = msaa_desc(MTLPixelFormatRGBA8Unorm);
+      auto msaa_ds = msaa_desc(MTLPixelFormatDepth32Float_Stencil8);
+      auto resolved = texture(MTLPixelFormatRGBA8Unorm);
+      auto mdesc = [MTLRenderPipelineDescriptor new];
+      mdesc.vertexFunction = [lib newFunctionWithName:@"vs"];
+      mdesc.fragmentFunction = [lib newFunctionWithName:@"ps"];
+      mdesc.rasterSampleCount = 4;
+      mdesc.colorAttachments[0].pixelFormat = msaa_color.pixelFormat;
+      mdesc.depthAttachmentPixelFormat = depth ? msaa_ds.pixelFormat : MTLPixelFormatInvalid;
+      mdesc.stencilAttachmentPixelFormat = MTLPixelFormatInvalid;
+      auto mpso = [device newRenderPipelineStateWithDescriptor:mdesc error:&error];
+      assert(mpso && !error);
+      [set addAllocation:msaa_color];
+      [set addAllocation:resolved];
+      if (depth) [set addAllocation:msaa_ds];
+      [set addAllocation:(id<MTLAllocation>)mpso];
+      [set commit];
+      [allocator reset];
+      [cmd beginCommandBufferWithAllocator:allocator];
+      auto mpass = [MTL4RenderPassDescriptor new];
+      mpass.renderTargetWidth = width;
+      mpass.renderTargetHeight = 1;
+      mpass.colorAttachments[0].texture = msaa_color;
+      mpass.colorAttachments[0].resolveTexture = resolved;
+      mpass.colorAttachments[0].loadAction = MTLLoadActionClear;
+      mpass.colorAttachments[0].storeAction = MTLStoreActionStoreAndMultisampleResolve;
+      if (depth) {
+        mpass.depthAttachment.texture = msaa_ds;
+        mpass.depthAttachment.loadAction = MTLLoadActionClear;
+        mpass.depthAttachment.clearDepth = 0.25;
+        mpass.depthAttachment.storeAction = MTLStoreActionStore;
+      }
+      auto menc = [cmd renderCommandEncoderWithDescriptor:mpass];
+      [menc setRenderPipelineState:mpso];
+      [menc setDepthStencilState:depthState];
+      [menc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 instanceCount:1 baseInstance:0];
+      [menc endEncoding];
+      [cmd endCommandBuffer];
+      auto mdone = dispatch_semaphore_create(0);
+      auto mopt = [MTL4CommitOptions new];
+      [mopt addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+        assert(!feedback.error);
+        dispatch_semaphore_signal(mdone);
+      }];
+      [q commit:&cmd count:1 options:mopt];
+      assert(!dispatch_semaphore_wait(mdone, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)));
+      auto mdown = [queue commandBuffer];
+      auto mblit = [mdown blitCommandEncoder];
+      [mblit copyFromTexture:resolved sourceSlice:0 sourceLevel:0 sourceOrigin:origin sourceSize:size
+                    toBuffer:out destinationOffset:2 * stride destinationBytesPerRow:stride destinationBytesPerImage:stride];
+      [mblit endEncoding];
+      [mdown commit];
+      [mdown waitUntilCompleted];
+      assert(mdown.status == MTLCommandBufferStatusCompleted);
+      for (unsigned i = 0; i < width; ++i)
+        assert(static_cast<uint32_t *>(out.contents)[2 * width + i] == 0xffff00ff);
+    }
   }
 }

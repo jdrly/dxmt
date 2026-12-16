@@ -2,6 +2,7 @@
 
 #include "dxmt_gw2_cmds.hpp"
 #include "dxmt_gw2_switches.hpp"
+#include <atomic>
 #include <strings.h>
 
 namespace dxmt::gw2 {
@@ -26,10 +27,11 @@ struct DsPolicy {
   bool track;
   bool elide;
   bool stencil;
+  bool discard = false;
 
   static constexpr DsPolicy
   make(bool stats, bool requested, bool metal4, bool immediate, bool stencil = false) {
-    return {stats || requested || stencil, requested && metal4 && immediate, stencil && metal4 && immediate};
+    return {stats || requested || stencil, requested && metal4 && immediate, stencil && metal4 && immediate, false};
   }
 };
 
@@ -60,6 +62,18 @@ withoutDS(Key key, Format invalid) {
   return key;
 }
 
+template <typename Slot, typename MakeFn>
+auto *
+cachedDsVariant(Slot &slot, MakeFn &&make) {
+  auto *v = slot.load(std::memory_order_acquire);
+  if (!v) {
+    v = make();
+    if (v)
+      slot.store(v, std::memory_order_release);
+  }
+  return v;
+}
+
 struct DsPlan {
   uint8_t omit = 0;
   uint8_t discard = 0;
@@ -67,23 +81,24 @@ struct DsPlan {
 
 constexpr DsPlan
 planDS(bool enabled, uint8_t attached, uint8_t used, uint8_t folded, uint8_t overwritten,
-       bool matching, unsigned samples, bool resolve, bool color, bool variants, bool stencil = false) {
-  if (!matching || samples != 1 || resolve)
-    return {};
-  if (stencil && attached == (kDepthPlane | kStencilPlane) && used == kDepthPlane && !(folded & kStencilPlane))
+       bool color, bool variants, bool stencil = false) {
+  if (enabled && attached && !used && !folded && color && variants)
+    return {attached, 0};
+  if (stencil && attached == (kDepthPlane | kStencilPlane) && !(used & kStencilPlane) && !(folded & kStencilPlane))
     return {kStencilPlane, 0};
   if (!enabled)
     return {};
-  if (attached && !used && !folded && color && variants)
-    return {attached, 0};
   return {0, uint8_t(attached & overwritten & ~(used | folded))};
 }
 
 template <typename Render, typename Clear>
 uint8_t
 overwrittenDS(const Render &render, const Clear &clear) {
-  if (!clear.attachment || render.render_target_width != clear.width || render.render_target_height != clear.height ||
-      render.render_target_array_length != clear.array_length)
+  if (!clear.attachment || clear.width < render.render_target_width || clear.height < render.render_target_height)
+    return 0;
+  uint32_t render_layers = render.render_target_array_length ? render.render_target_array_length : 1u;
+  uint32_t clear_layers = clear.array_length ? clear.array_length : 1u;
+  if (clear_layers < render_layers)
     return 0;
   return clear.clear_dsv & ((render.depth.attachment.ptr() == clear.attachment.ptr() ? kDepthPlane : 0) |
                             (render.stencil.attachment.ptr() == clear.attachment.ptr() ? kStencilPlane : 0));
@@ -91,17 +106,12 @@ overwrittenDS(const Render &render, const Clear &clear) {
 
 template <typename OM>
 bool
-matchingTargets(const OM &om) {
-  auto matches = [&](const auto &desc) {
-    return desc.Width == om.RenderTargetWidth && desc.Height == om.RenderTargetHeight &&
-           desc.SampleCount == 1 && desc.RenderTargetArrayLength == om.ArrayLength;
-  };
-  if (!om.DSV || !matches(om.DSV->description()))
+dsvCoversTarget(const OM &om) {
+  if (!om.DSV)
     return false;
-  for (unsigned i = 0; i < om.NumRTVs; ++i)
-    if (om.RTVs[i] && !matches(om.RTVs[i]->description()))
-      return false;
-  return true;
+  auto &desc = om.DSV->description();
+  return desc.Width == om.RenderTargetWidth && desc.Height == om.RenderTargetHeight &&
+         desc.RenderTargetArrayLength == om.ArrayLength;
 }
 
 }
