@@ -30,7 +30,9 @@
 # artifact: the installable build of the commit (as build-dxmt.zsh stages it: x86_64-windows,
 #   i386-windows, x86_64-unix, VERSION), kept 7 days, for scripts/dxmt-use.zsh save. A pull
 #   request's has no i386-windows.
-# publish (#194, #215): after every other job is green, packs dxmt-arm64-<commit> into
+# publish (#194, #215, #416): waits for Build arm64, Lint and Native tests to pass. On a push,
+#   Tested tree can confirm a green pull request already ran the tests on this tree. In that case
+#   Native tests may be skipped. Publish packs dxmt-arm64-<commit> into
 #   dxmt-arm64-<commit>.tar.xz and prints its files and sha256. For a push to gw2-on-mac it adds the
 #   archive to the pre-release arm64-builds, the one release this workflow makes, never marked latest,
 #   never replaces an asset, and keeps the 30 newest. The only job with contents: write.
@@ -92,7 +94,7 @@ jobs:
       fail-fast: false
       matrix:
         # gw2 (#347): i386 for a push only. A pull request's run has no Build i386 job, so
-        # Artifact and Publish don't wait for one.
+        # Artifact doesn't wait for one.
         include: >-
           ${{ fromJSON(github.event_name == 'push' &&
           '[{"arch":"x86_64","cross":"build-win64.txt"},{"arch":"i386","cross":"build-win32.txt"}]' ||
@@ -601,11 +603,10 @@ jobs:
 
   publish:
     name: Publish
-    needs: [tested, build, artifact, arm64, tests, lint]
+    needs: [tested, arm64, tests, lint]
     # Native tests may be skipped, and only when a green pull request ran them on this tree
     if: >-
-      ${{ !cancelled() && needs.build.result == 'success' && needs.artifact.result == 'success' &&
-      needs.arm64.result == 'success' && needs.lint.result == 'success' &&
+      ${{ !cancelled() && needs.arm64.result == 'success' && needs.lint.result == 'success' &&
       (needs.tests.result == 'success' ||
       (needs.tests.result == 'skipped' && needs.tested.outputs.green == '1')) }}
     runs-on: ubuntu-24.04
