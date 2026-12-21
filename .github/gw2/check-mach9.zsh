@@ -23,8 +23,9 @@
 # - winemetal.so is an arm64-only dylib, no newer macOS than the engine's own needs, and loads only
 #   the system's libraries and @rpath/winemac.so and @rpath/ntdll.so
 # - every symbol it imports from winemac.so and ntdll.so is exported by the engine's files, and so
-#   is macdrv_functions, which it looks up at run time (the table's layout can't be read off a file;
-#   docs/gw2/README.md says where it was checked)
+#   are the names it looks up at run time: macdrv_functions (the table's layout can't be read off a
+#   file; docs/gw2/README.md says where it was checked) and the two calls for the layer of a window
+#   of another process (#422), without which Steam's GPU process gets no swap chain
 # - d3d11.dll carries the version that VERSION names
 emulate -L zsh
 setopt err_exit pipe_fail no_unset
@@ -206,12 +207,14 @@ else
       ok "winemetal.so imports ${#imports} symbols from $lib.so, all exported by the engine's"
     fi
   done
-  if strings -a "$so" | grep -x macdrv_functions >/dev/null &&
-    nm -gU "$engine_unix/winemac.so" | grep ' _macdrv_functions$' >/dev/null; then
-    ok "winemetal.so looks up macdrv_functions, and the engine's winemac.so exports it"
-  else
-    fail "macdrv_functions: not looked up by winemetal.so, or not exported by the engine's winemac.so"
-  fi
+  for name in macdrv_functions macdrv_create_remote_metal_layer macdrv_release_remote_metal_layer; do
+    if strings -a "$so" | grep -x $name >/dev/null &&
+      nm -gU "$engine_unix/winemac.so" | grep " _$name\$" >/dev/null; then
+      ok "winemetal.so looks up $name, and the engine's winemac.so exports it"
+    else
+      fail "$name: not looked up by winemetal.so, or not exported by the engine's winemac.so"
+    fi
+  done
 fi
 
 version=$(head -1 "$dist/VERSION" 2>/dev/null || true)

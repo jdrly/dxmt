@@ -1818,9 +1818,29 @@ struct macdrv_functions_t {
   void (*on_main_thread)(dispatch_block_t b);
 };
 
+/* gw2 (#422): port of athei 1308b66e930. For a window of another process, or one whose toplevel
+   another process owns, winemac hands out a layer that the toplevel's process shows. It returns
+   none for any other window, and an older winemac has no such export: then the view goes into the
+   window through macdrv_functions. */
+typedef CAMetalLayer *(*create_remote_metal_layer_fn)(HWND hwnd, void **swapchain);
+typedef void (*release_remote_metal_layer_fn)(void *swapchain);
+
 static NTSTATUS
 _CreateMetalViewFromHWND(void *obj) {
   struct unixcall_create_metal_view_from_hwnd *params = obj;
+
+  /* gw2 (#422) */
+  create_remote_metal_layer_fn pfn_create_remote_metal_layer =
+      dlsym(RTLD_DEFAULT, "macdrv_create_remote_metal_layer");
+  if (pfn_create_remote_metal_layer) {
+    void *swapchain = NULL;
+    CAMetalLayer *layer = pfn_create_remote_metal_layer((HWND)params->hwnd, &swapchain);
+    if (layer) {
+      params->ret_view = (obj_handle_t)swapchain;
+      params->ret_layer = (obj_handle_t)layer;
+      return STATUS_SUCCESS;
+    }
+  }
 
   struct macdrv_win_data *(*pfn_get_win_data)(HWND hwnd) = NULL;
   void (*pfn_release_win_data)(struct macdrv_win_data *data) = NULL;
@@ -1843,6 +1863,8 @@ _CreateMetalViewFromHWND(void *obj) {
   if (pfn_get_win_data && pfn_release_win_data && pfn_macdrv_view_create_metal_view &&
       pfn_macdrv_view_get_metal_layer) {
     struct macdrv_win_data *win_data = pfn_get_win_data((HWND)params->hwnd);
+    if (!win_data) /* gw2 (#422) */
+      return STATUS_SUCCESS;
     macdrv_metal_view view =
         pfn_macdrv_view_create_metal_view(win_data->client_cocoa_view, (macdrv_metal_device)params->device);
     params->ret_view = (obj_handle_t)view;
@@ -1868,6 +1890,9 @@ _MetalView_visibility(void *obj) {
   NSView *view = (NSView *)params->handle;
   params->ret = 0;
   if (!view)
+    return STATUS_SUCCESS;
+  /* gw2 (#422): the swapchain that holds a remote layer has no window here: unknown, so visible */
+  if (![(id)params->handle isKindOfClass:NSView.class])
     return STATUS_SUCCESS;
 
   struct wmt_visibility_lookup r = wmt_visibility_lookup(&g_visibility, view);
@@ -1906,6 +1931,15 @@ _ReleaseMetalView(void *obj) {
 
   /* gw2 (#1, #20): free the view's visibility slot; a refresh still in flight for it is dropped */
   wmt_visibility_release(&g_visibility, (const void *)params->handle);
+
+  /* gw2 (#422): a view of macdrv_view_create_metal_view, or the swapchain that holds a remote layer */
+  if (params->handle && ![(id)params->handle isKindOfClass:NSView.class]) {
+    release_remote_metal_layer_fn pfn_release_remote_metal_layer =
+        dlsym(RTLD_DEFAULT, "macdrv_release_remote_metal_layer");
+    if (pfn_release_remote_metal_layer)
+      pfn_release_remote_metal_layer((void *)params->handle);
+    return STATUS_SUCCESS;
+  }
 
   void (*pfn_macdrv_view_release_metal_view)(macdrv_metal_view v) = NULL;
 
