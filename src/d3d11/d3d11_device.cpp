@@ -75,7 +75,13 @@ public:
   // gw2 (#316): also with DXMT_UNRETAINED=0, where the command buffers retain what they use:
   // the encode thread may still be in GetPipeline, waiting on a compile job, and the pipeline
   // cache's stop would wake it into a compile service and a pipeline that are about to go.
+  // gw2 (#424): port of athei 9a0af65: commits what the last Flush left, too. The chunk still being
+  // recorded was dropped with its work, and only ~CommandQueue destroyed its commands: a replayed
+  // command list then went back to this device's pool, which was gone. With DXMT_MTL4_DEVICE_LOSS=1
+  // gw2Quarantine has done it already, where a loss can still keep the device.
   ~MTLD3D11DeviceImpl() {
+    if (!this_thread::isInModuleDetachment() && !device_.queue().deviceLoss())
+      context_->WaitUntilGPUIdle();
     d3d10_.reset();
     context_.reset();
     // gw2 (#391): port of athei 4b20d95's detach guard: during DLL detach at process exit the
@@ -1243,7 +1249,7 @@ public:
       return false;
     if (this_thread::isInModuleDetachment())
       return true;
-    cmd_queue_.WaitCommittedRetired();
+    d3d11_device_.context_->WaitUntilGPUIdle(); // gw2 (#424): with the chunk still being recorded
     return cmd_queue_.removed();
   }
 

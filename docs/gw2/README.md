@@ -797,7 +797,10 @@ totals (2 s). It shows the check is running; the
 What a chunk uses and who holds it until the finish thread retires the chunk
 (`src/dxmt/dxmt_gw2_lifetime.hpp`). The retirement ledger's holds (`src/dxmt/dxmt_gw2_retirement.hpp`) and the Metal 3 drain's teardown waits act only
 with `DXMT_UNRETAINED=1` (the default) or the check; with both off the retained command buffers hold those objects,
-as upstream. The device's wait for its committed chunks before its caches go runs either way (#316):
+as upstream. The device's wait for its committed chunks before its caches go runs either way (#316).
+Since #424 (athei `9a0af65`) the device first commits the chunk still being recorded, so work after the
+last `Flush` reaches the GPU and its commands are destroyed while the device is whole; CMDS counts that
+commit as `idle`. During DLL detach at process exit it does neither, because the queue's threads are gone:
 
 | Object | Stamped as | Held by |
 |---|---|---|
