@@ -277,6 +277,17 @@ public:
     return E_NOINTERFACE;
   }
 
+  // gw2 (#424): ComObject's, but the last reference gives the resource to the device's list first
+  void
+  ReleasePrivate() final {
+    if (likely(--this->m_refPrivate))
+      return;
+    if (gw2_deferred_.keep(this, this->m_refPrivate))
+      return;
+    this->m_refPrivate += 0x80000000;
+    delete this;
+  }
+
   void STDMETHODCALLTYPE GetDesc(void *pDesc) final {
     ::dxmt::DowngradeResourceDescription(desc, (typename tag::DESC *)pDesc);
   }
@@ -352,6 +363,7 @@ public:
 
 protected:
   tag::DESC1 desc;
+  gw2::DeferredRelease<D3D11ResourceCommon> gw2_deferred_{this->m_parent->gw2_deferred}; // gw2 (#424)
   MTLDXGIResource<TResourceBase<tag, Base...>> dxgi_resource;
   MTLDXGIKeyedMutex<TResourceBase<tag, Base...>, IMTLD3D11DeviceContext> keyed_mutex;
   tag::D3D10_IMPL d3d10;

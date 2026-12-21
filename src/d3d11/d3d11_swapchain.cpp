@@ -401,6 +401,8 @@ public:
     if (this_thread::isInModuleDetachment())
       return true;
     device_context_->WaitUntilGPUIdle();
+    if (queue.removed() && device_->gw2_deferred) // gw2 (#424): nothing commits any more
+      device_->gw2_deferred->close();
     return queue.removed();
   }
 

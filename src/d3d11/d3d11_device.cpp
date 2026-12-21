@@ -1,6 +1,7 @@
 #include "com/com_guid.hpp"
 #include "dxmt_gw2_lifetime.hpp"
 #include "dxmt_gw2_stats.hpp"
+#include "dxmt_gw2_switches.hpp" // gw2 (#424)
 #include "d3d11_fence.hpp"
 #include "d3d11_input_layout.hpp"
 #include "d3d11_interfaces.hpp"
@@ -42,6 +43,22 @@ const GUID kGpaUUID = {0xccffef16,
                        0x7b69,
                        0x468f,
                        {0xbc, 0xe3, 0xcd, 0x95, 0x33, 0x69, 0xa3, 0x9a}};
+
+// gw2 (#424): see d3d11_gw2_deferred.hpp
+namespace {
+sw::Switch<bool> kDeferredDestroy{"DXMT_DEFERRED_DESTROY", true, sw::legacy::notZero};
+} // namespace
+
+Rc<gw2::DeferredResources>
+gw2::makeDeferredResources() {
+  if (!kDeferredDestroy()) {
+    Logger::info("Resources: destroyed at their last reference (DXMT_DEFERRED_DESTROY=0)");
+    return nullptr;
+  }
+  Logger::info("Resources: a released buffer or texture is destroyed when the immediate context next commits "
+               "(DXMT_DEFERRED_DESTROY=1, the default)");
+  return new gw2::DeferredResources();
+}
 
 class MTLD3D11DeviceImpl final : public MTLD3D11Device, public IMTLD3D11DeviceExt, public IMTLSwapChainFactory {
 friend class MTLD3D11DXGIDevice;
@@ -1250,10 +1267,16 @@ public:
     if (this_thread::isInModuleDetachment())
       return true;
     d3d11_device_.context_->WaitUntilGPUIdle(); // gw2 (#424): with the chunk still being recorded
+    if (cmd_queue_.removed() && d3d11_device_.gw2_deferred) // gw2 (#424): nothing commits any more
+      d3d11_device_.gw2_deferred->close();
     return cmd_queue_.removed();
   }
 
   ~MTLD3D11DXGIDevice() {
+    // gw2 (#424): released resources go while the device is whole. Not during DLL detach at process
+    // exit: a thread that is gone may have held the list's lock.
+    if (d3d11_device_.gw2_deferred && !this_thread::isInModuleDetachment())
+      d3d11_device_.gw2_deferred->close();
     if (local_kmt_) {
       D3DKMT_DESTROYDEVICE destroy = {};
       destroy.hDevice = local_kmt_;

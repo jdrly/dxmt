@@ -3,6 +3,7 @@
 #include "com/com_guid.hpp"
 #include "com/com_pointer.hpp"
 #include "d3d11_3.h"
+#include "d3d11_gw2_deferred.hpp" // gw2 (#424)
 #include "d3d11_multithread.hpp"
 #include "dxgi_interfaces.h"
 #include "dxmt_device.hpp"
@@ -63,6 +64,9 @@ public:
   virtual IMTLD3D11DeviceContext *GetImmediateContextPrivate() = 0;
 
   virtual unsigned int GetDirectXVersion() = 0;
+
+  // gw2 (#424): the released resources that wait for the immediate context's next commit, or null
+  const Rc<gw2::DeferredResources> gw2_deferred = gw2::makeDeferredResources();
 
   d3d11_device_mutex mutex;
 };
