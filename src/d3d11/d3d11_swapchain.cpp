@@ -61,6 +61,27 @@ sw::Switch<bool> kRefreshRequery{"DXMT_REFRESH_REQUERY", false, sw::legacy::exac
 // gw2 (#314): DXMT_STEADY_SLEEP, =1 only: LimitFrameRate and ThrottleBackground keep their
 // deadlines on QueryPerformanceCounter (dxmt_gw2_cadence.hpp) instead of the wall clock
 sw::Switch<bool> kSteadySleep{"DXMT_STEADY_SLEEP", false, sw::legacy::exactlyOne};
+
+// gw2 (#422): the process of the window's toplevel, 0 when the window is gone
+DWORD
+toplevelProcessId(HWND hWnd) {
+  DWORD pid = 0;
+  if (HWND root = GetAncestor(hWnd, GA_ROOT))
+    GetWindowThreadProcessId(root, &pid);
+  return pid;
+}
+
+// gw2 (#422): one line per swap chain on a window that another process owns or holds in its toplevel
+void
+logForeignWindow(HWND hWnd) {
+  DWORD window_pid = 0, toplevel_pid = toplevelProcessId(hWnd), pid = GetCurrentProcessId();
+  GetWindowThreadProcessId(hWnd, &window_pid);
+  if (window_pid != pid || toplevel_pid != pid)
+    Logger::info(str::format(
+        "CreateSwapChain: window ", (void *)hWnd, " of another process: window pid ", window_pid, ", toplevel pid ",
+        toplevel_pid, ", ours ", pid
+    ));
+}
 } // namespace
 
 WMTPixelFormat ConvertSwapChainFormat(DXGI_FORMAT format) {
@@ -282,12 +303,14 @@ class MTLD3D11SwapChain final : public MTLDXGISubObject<IDXGISwapChain4, MTLD3D1
 public:
   MTLD3D11SwapChain(
       IDXGIFactory1 *pFactory, MTLD3D11Device *pDevice, IMTLDXGIDevice *pDXGIDevice,
-       HWND hWnd, const DXGI_SWAP_CHAIN_DESC1 *pDesc,
+       HWND hWnd, WMT::Object native_view, WMT::MetalLayer layer, const DXGI_SWAP_CHAIN_DESC1 *pDesc,
       const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *pFullscreenDesc
   ) :
       MTLDXGISubObject(pDevice),
       factory_(pFactory),
       dxgi_device_(pDXGIDevice),
+      native_view_(native_view), // gw2 (#422)
+      layer_weak_(layer),
       presentation_count_(0),
       desc_(*pDesc),
       device_context_(pDevice->GetImmediateContextPrivate()),
@@ -300,13 +323,6 @@ public:
       if (!logged.exchange(true))
         Logger::info("Present: frame limiter and background throttle sleep on QueryPerformanceCounter "
                      "(DXMT_STEADY_SLEEP=1)");
-    }
-
-    native_view_ = WMT::CreateMetalViewFromHWND((intptr_t)hWnd, pDevice->GetMTLDevice(), layer_weak_);
-
-    if (!native_view_) {
-      ERR("Failed to create metal view, it seems like your Wine has no exported symbols needed by DXMT.");
-      abort();
     }
 
     if constexpr (EnableMetalFX) {
@@ -1940,13 +1956,6 @@ CreateSwapChain(
     return DXGI_ERROR_INVALID_CALL;
   InitReturnPtr(ppSwapChain);
 
-  DWORD window_process_id;
-  GetWindowThreadProcessId(hWnd, &window_process_id);
-  if (GetProcessId(GetCurrentProcess()) != window_process_id) {
-    ERR("CreateSwapChain: cross-process swapchain not supported yet");
-    return E_FAIL;
-  }
-
   Com<IMTLDXGIDevice> layer_factory;
   if (FAILED(pDevice->QueryInterface(IID_PPV_ARGS(&layer_factory)))) {
     ERR("CreateSwapChain: failed to get IMTLDXGIDevice");
@@ -1960,10 +1969,23 @@ CreateSwapChain(
   if (ConvertSwapChainFormat(pDesc->Format) == WMTPixelFormatInvalid) {
     return E_INVALIDARG;
   }
+  // gw2 (#422): port of athei 1308b66e930: a window of another process gets a layer from winemac. The
+  // view comes last, since nothing but the swap chain releases it.
+  if (!wsi::isWindow(hWnd)) {
+    WARN("CreateSwapChain: invalid window ", hWnd);
+    return DXGI_ERROR_INVALID_CALL;
+  }
+  WMT::MetalLayer layer;
+  WMT::Object native_view = WMT::CreateMetalViewFromHWND((intptr_t)hWnd, pDevice->GetMTLDevice(), layer);
+  if (!native_view) {
+    ERR("CreateSwapChain: no Metal view for window ", hWnd);
+    return E_FAIL;
+  }
+  logForeignWindow(hWnd);
   if (env::getEnvVar("DXMT_METALFX_SPATIAL_SWAPCHAIN") == "1") {
     if (pDevice->GetMTLDevice().supportsFXSpatialScaler()) {
       *ppSwapChain = new MTLD3D11SwapChain<true>(
-          pFactory, pDevice, layer_factory.ptr(), hWnd, pDesc, pFullscreenDesc
+          pFactory, pDevice, layer_factory.ptr(), hWnd, native_view, layer, pDesc, pFullscreenDesc
       );
       return S_OK;
     } else {
@@ -1971,7 +1993,7 @@ CreateSwapChain(
     }
   }
   *ppSwapChain = new MTLD3D11SwapChain<false>(
-      pFactory, pDevice, layer_factory.ptr(), hWnd, pDesc, pFullscreenDesc
+      pFactory, pDevice, layer_factory.ptr(), hWnd, native_view, layer, pDesc, pFullscreenDesc
   );
   return S_OK;
 };

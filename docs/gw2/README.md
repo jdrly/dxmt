@@ -29,7 +29,7 @@ The Status column says where a switch stands, with the issue or note that says s
 | `DXMT_BG_FPS` | 30 | Present sleeps to this rate while another process's window is in the foreground | `=0`: no throttle | `default` |
 | `DXMT_BG_FPS_MINIMIZED` | 10 | The same while GW2's window is minimized | `=0`: no throttle | `default` |
 | `DXMT_DEPTH_PFV` | off | `=1` keeps `PixelFormatView` (no lossless compression) on typeless single-plane depth targets (`R32_TYPELESS`, `R16_TYPELESS` bound as depth), the part `DXMT_STENCIL_PFV` doesn't cover (#2) | unset or not `1`: my fork's behaviour since `9688571`, not upstream's. These targets get no `PixelFormatView`, so Metal compresses them losslessly, and `=1` is upstream's behaviour, as for `DXMT_STENCIL_PFV` above | `default`: off is my fork's behaviour (#2), `=1` is upstream's |
-| `DXMT_BG_POLICY` | `focus` | What "in the background" means for `DXMT_BG_FPS`. `focus`: another process's window is in the foreground, or none is (pid 0, counted as another process). `occlusion`: GW2's window isn't visible on screen (`NSWindow.occlusionState` without `Visible`, read through the bridge at most 10 times a second) or is miniaturized (`DXMT_BG_FPS_MINIMIZED`), whoever has the focus, as d9mt does. A minimized window (`IsIconic`) throttles under both | `focus` | `default` |
+| `DXMT_BG_POLICY` | `focus` | What "in the background" means for `DXMT_BG_FPS`. `focus`: another process's window is in the foreground, or none is (pid 0, counted as another process). `occlusion`: GW2's window isn't visible on screen (`NSWindow.occlusionState` without `Visible`, read through the bridge at most 10 times a second) or is miniaturized (`DXMT_BG_FPS_MINIMIZED`), whoever has the focus, as d9mt does. A window drawn through another process's layer (#422) has no state to read and counts as visible. A minimized window (`IsIconic`) throttles under both | `focus` | `default` |
 | `DXMT_PSO_BLEND_HASH` | on | The pipeline key's hash includes a fingerprint of the blend state (exactly what the key's equality compares: disabled fields left out, one render target without independent blend, else one per color attachment) and `RasterizationEnabled`; computed once per blend state object. The equality rejects keys whose fingerprints differ without reading both blend descriptions | `=0`: the upstream hash (no blend, no `RasterizationEnabled`) and equality | `default` |
 | `DXMT_PSO_MRU` | on | Each context keeps its last 4 plain (VS/PS) pipelines with their keys and checks them, with the cache's own equality, before the device's pipeline cache (its lock, hash and bucket) | `=0`: every pipeline change looks up the cache | `default` |
 | `DXMT_SKIP_SAME_STATE` | on | (#146) Setters that change nothing return before they invalidate the pipeline or emit a command: `IASetInputLayout` with the layout already bound (null included), `XXSetShader(NULL)` on a stage that has no shader (any stage, compute included; with class instances it still logs its error), a vertex buffer slot set again with the same buffer, stride and offset (no `bindVertexBufferOffset`), and `IASetIndexBuffer` with the same buffer, format and offset (no index buffer command). (#206) `XXSetShader` given the pointer the stage was last given, while the stage still holds the shader bound from it, returns before its `QueryInterface` (it returned after it before, so nothing else changes). The state, its references and the encode thread's bindings are what they were, so later draws bind the same. `IASetInputLayout` with another layout stores it without a `QueryInterface`. (#369) `OMSetBlendState` with the blend state, blend factor (bit for bit, null as 1, 1, 1, 1) and sample mask the context has, and `OMSetDepthStencilState` with its state and stencil reference, return before they mark their state, so the next draw emits no blend factor or depth-stencil command for them. The `PSO` line counts these calls either way (`samelayout`, `nullshader`, `sameshader`, `samevb`, `sameib`, `samefactor`, `samedss`) | `=0`: each of these calls invalidates, marks or emits as upstream, and `XXSetShader` runs its `QueryInterface` first | `default` (#146) |
@@ -149,6 +149,7 @@ Sections: a feature registers a function with `gw2::SectionRegistrar` (`src/dxmt
 | `Presenter: display sync on/off` | When `DXMT_DISPLAY_SYNC` switches the layer's vsync |
 | `Presenter: display setting version=V colorspace=C edr=E potential=P` | (#156) When an ask (`DXMT_LAYER_PROPS_POLL_MS`) returns a display setting version, colour space or EDR value other than the last ask's, and once at the first ask. `V` is the HDR setting's version (0: none set), `C` the `WMTColorSpace` number, `E` the screen's current EDR headroom (1 unless the layer wants EDR), `P` its potential headroom. Without a view, window or screen, the layer reports version 0, sRGB and 1 for both headroom values (#191) |
 | `Presenter: layer opaque=1`, `Presenter: layer opaque=0 (DXMT_LAYER_ALPHA=1)` | (#371) Once per swap chain, at its creation (`Presenter::Presenter`): `1` when the layer is forced opaque (default, without naming `DXMT_LAYER_ALPHA`), `0` when `DXMT_LAYER_ALPHA=1` lets back-buffer alpha composite |
+| `CreateSwapChain: window H of another process: window pid N, toplevel pid T, ours M` | (#422) Once per swap chain whose window, or that window's toplevel, belongs to another process, as in Steam's GPU process. Never for GW2's own window |
 | `Present: background throttle policy P (DXMT_BG_POLICY), N fps in the background (DXMT_BG_FPS), M fps minimized (DXMT_BG_FPS_MINIMIZED)` | Once, at the first Present (a warning before it if `DXMT_BG_POLICY` is neither `focus` nor `occlusion`) |
 | `Present: <reason>, throttling to N fps (policy …, <details>)` | The background throttle engages, or its rate or reason changes. Reasons: `window minimized` (details `IsIconic`); `another process in the foreground` (focus: `foreground window H pid N, ours M`, or `no foreground window (pid 0), counted as another process; ours M`); `window not visible (occluded)` and `window miniaturized` (occlusion: `visibility 0x…: visible= miniaturized= activeSpace=`) |
 | `Present: presenting normally again (was: …)` | It lets go |
@@ -1199,14 +1200,24 @@ so only the first run after a version change builds LLVM (about 25 minutes per a
   result with the engine's DXMT, without Wine: every DLL's machine (ARM64X or i386, as the engine's) and
   builtin marker, every export of the engine's DLL of the same name in each view, `winemetal.so`'s
   architecture, macOS floor and libraries, every symbol it imports from `winemac.so` and `ntdll.so`, and
-  `macdrv_functions`. It also compares `winemetal.dll` with the engine's `ntdll.dll`, per view: every
+  the three names it looks up in `winemac.so` at run time (`macdrv_functions` and #422's two). It also compares `winemetal.dll` with the engine's `ntdll.dll`, per view: every
   name it imports from it, and `__wine_unix_call_dispatcher`, which winecrt0 looks up at the first unix
   call (#205). An export counts only with an address.
   For Mach9 0.7.0 I ported Alexander Theißen’s shared port broker and four exports from
   [athei/dxmt 09606d440c0](https://github.com/athei/dxmt/commit/09606d440c0f10c9d9e2496b05df2d8fb1e8f7a4)
   (#409). Bridge calls 206–209 publish, open and revoke a shared port and deallocate a send right.
   The broker starts on first publication. My D3D callers keep using the existing bootstrap calls.
-  I ship both sides of the bridge together. `.github/gw2/exclusive-pairs.py` counts the
+  I ship both sides of the bridge together.
+  For Mach9 0.8.1 I ported athei's cross-process swap chains from
+  [athei/dxmt 1308b66e930](https://github.com/athei/dxmt/commit/1308b66e9304f9f12aa9b36cd196522b50308b0c)
+  (#422). Since 0.8.0 the engine's rule for `steamwebhelper.exe` no longer adds `--in-process-gpu`, so
+  Steam's GPU process draws into a window whose toplevel another process owns. `winemac.so` hands out a
+  layer for such a window through `macdrv_create_remote_metal_layer`, and
+  `macdrv_release_remote_metal_layer` takes it back. My `winemetal.so` looks both up at run time and
+  uses the view in the window when `winemac.so` has no such export or returns no layer, as it does for
+  GW2's own window. `CreateSwapChain` returns `DXGI_ERROR_INVALID_CALL` for a handle that isn't a
+  window, and `E_FAIL` in place of an abort for a window without a view. The port has no switch.
+  `.github/gw2/exclusive-pairs.py` counts the
   `ldxr`/`ldaxr` and `stxr`/`stlxr` in each ARM64X DLL's ARM64 and ARM64EC code (the CHPE code map's
   ranges, so the x64 thunks aren't read), and the script prints the count per DLL and fails above a
   fixed ceiling: the loops of the static libraries built for ARMv8.0, which aren't rebuilt (libc++ and
@@ -1337,7 +1348,8 @@ items here need.
   `-mcpu=apple-m1` without the SEH unwind error.
 - The `macdrv_functions` table and the window data that `winemetal_unix.c` declares. The check sees
   only the name, so I read the new Wine commit's `dlls/winemac.drv/window.c` by hand and move the
-  commit named in "Build arm64" above (athei/wine `ba2c1c0c41e`).
+  commit named in "Build arm64" above (athei/wine `ba2c1c0c41e`). The same goes for the signatures of
+  `macdrv_create_remote_metal_layer` and `macdrv_release_remote_metal_layer` (#422) in that file.
 - The broken-copy step's old build (`UNFLAGGED`, the published 2483559 build in `mach9-builds`).
   It stays valid as long as that release exists. The step requires exactly nine failures, so if the
   new engine's exports make the old `dxgi.dll` fail another check too, the count moves.
