@@ -1378,7 +1378,10 @@ public:
       DWORD fg_pid = 0;
       if (fg)
         GetWindowThreadProcessId(fg, &fg_pid);
-      if (fg_pid != GetCurrentProcessId()) {
+      // gw2 (#422): a swap chain drawn into another process's toplevel (Steam's GPU process) is in
+      // front with that toplevel's process. Looked up only when about to throttle, since a browser
+      // can move the window into its toplevel after the swap chain exists.
+      if (fg_pid != GetCurrentProcessId() && !(fg && fg_pid == toplevelProcessId(hWnd))) {
         fps = config.fps;
         code = fg ? BgReason::Foreground : BgReason::NoForeground;
       }
