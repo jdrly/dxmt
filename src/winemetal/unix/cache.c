@@ -5,6 +5,13 @@
 #define WINEMETAL_API
 #include "../winemetal_thunks.h"
 #include "cache_dir.h"
+// gw2 (#424): AIRCONV_SALT, the build's hash of airconv (tools/gw2/airconv_salt.py). Only the native
+// tests may compile this file without Meson; a DXMT build without the header fails here.
+#if (defined(DXMT_NATIVE) || defined(DXMT_NO_PRIVATE_API)) && !__has_include("airconv_salt.h")
+#define AIRCONV_SALT "unsalted"
+#else
+#include "airconv_salt.h"
+#endif
 
 @interface CacheReader : NSObject
 - (instancetype)initWithPath:(NSString *)path version:(uint64_t)version;
@@ -43,6 +50,17 @@ resolve_cache_dir(NSString *path, bool path_is_file) {
   return path;
 }
 
+// gw2 (#424): the table a cache reads and writes. The AIR cache (shaders_*.db) holds what the airconv
+// linked in here generated, so its table carries that airconv's hash besides AIRCONV_VERSION, and a
+// build never reads another airconv's code. The recipes (recipes_1.db) hold none and have a schema of
+// their own: they keep cache_<version> and outlast an airconv change. _CacheEnumerate reads only them.
+static inline NSString *
+cache_table_name(NSString *path, uint64_t version) {
+  if ([[path lastPathComponent] hasPrefix:@"shaders_"])
+    return [NSString stringWithFormat:@"cache_%llu_" AIRCONV_SALT, version];
+  return [NSString stringWithFormat:@"cache_%llu", version];
+}
+
 @implementation CacheReader
 
 - (instancetype)initWithPath:(NSString *)path version:(uint64_t)version {
@@ -52,7 +70,7 @@ resolve_cache_dir(NSString *path, bool path_is_file) {
       NSLog(@"[CacheReader] Failed to resolve cache path");
       return nil;
     }
-    NSString *tableName = [NSString stringWithFormat:@"cache_%llu", version];
+    NSString *tableName = cache_table_name(path, version); // gw2 (#424)
     if (sqlite3_open_v2([dbPath fileSystemRepresentation], &_db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, NULL) !=
         SQLITE_OK) {
       NSLog(@"[CacheReader] Failed to open DB: %s", sqlite3_errmsg(_db));
@@ -132,7 +150,7 @@ resolve_cache_dir(NSString *path, bool path_is_file) {
     sqlite3_exec(_db, "PRAGMA journal_mode=WAL;", NULL, NULL, NULL);
     sqlite3_exec(_db, "PRAGMA synchronous=NORMAL;", NULL, NULL, NULL);
 
-    NSString *tableName = [NSString stringWithFormat:@"cache_%llu", version];
+    NSString *tableName = cache_table_name(path, version); // gw2 (#424)
     NSString *sqlCreate = [NSString stringWithFormat:@"CREATE TABLE IF NOT EXISTS %@ ("
                                                       "key BLOB PRIMARY KEY, "
                                                       "value BLOB NOT NULL);",

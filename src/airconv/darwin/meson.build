@@ -36,6 +36,25 @@ airconv_dep_darwin = declare_dependency(
   link_args           : [ llvm_ld_flags_darwin, llvm_deps ] # meh
 )
 
+# gw2 (#424): airconv_salt.h, the hash of airconv's sources and LLVM in the name of the AIR cache's
+# table (src/winemetal/unix/cache.c). It runs on every build, because Meson doesn't know a file a hashed
+# directory gains, and writes the header only when the hash changes. The script is outside those
+# directories, so a change to it is no new salt by itself.
+airconv_salt_header = custom_target('airconv_salt',
+  output              : 'airconv_salt.h',
+  command             : [
+    import('python').find_installation(), '-I', files('../../../tools/gw2/airconv_salt.py'),
+    '@OUTPUT@', meson.project_source_root(), join_paths(native_llvm_path, 'include')
+  ],
+  build_always_stale  : true
+)
+
+airconv_dep_darwin = declare_dependency(
+  dependencies        : [ airconv_dep_darwin ],
+  sources             : [ airconv_salt_header ],
+  include_directories : [ include_directories('.') ]
+)
+
 airconv_cli_darwin = executable('airconv', airconv_src + airconv_cli_src,
   include_directories : [ dxmt_include_path, llvm_include_path_darwin ],
   cpp_args            : [ airconv_args ],
