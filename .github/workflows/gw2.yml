@@ -11,7 +11,7 @@
 # arm64 (#182): the build for GW2 on Mac 0.2's engine, Mach9 $MACH9_VERSION, the way Mach9 builds its
 #   DXMT: one ARM64X tree (build-arm64ec.txt, so the arm64 winemetal.so too; the DLLs for armv8.4-a
 #   since #200) and one i386 tree, with llvm-mingw $LLVM_MINGW_VERSION (Mach9's pin), linked against the engine's own Wine files from its
-#   release tarball. unix-call.py checks that the ARM64EC thunks call winecrt0's
+#   -dev release tarball. unix-call.py checks that the ARM64EC thunks call winecrt0's
 #   __wine_unix_call_arm64ec directly (#205). Then .github/gw2/check-mach9.zsh compares the result
 #   with the engine's DXMT and ntdll.dll without running anything, counts the exclusive pairs
 #   left in the ARM64X DLLs (#200) and checks that no x64 entry's ARM64EC code reaches another
@@ -75,8 +75,8 @@ env:
   # Mach9's pins/redist.env (athei/mach9) at the engine's release
   LLVM_MINGW_VERSION: "20261117"
   LLVM_MINGW_SHA256: "98d340bbb8d46b09ad6886ffba88bd9d5415e131c316de48e6bd7647377446aa"
-  MACH9_VERSION: "v0.7.0"
-  MACH9_SHA256: "b161147e6e01605fc6245657f7b8875d249e3a03c0676191186a72c6a51a5fe9"
+  MACH9_VERSION: "v0.8.1"
+  MACH9_SHA256: "7f54d2cf4fe665c07b5ed93a7cbeb1057517bff7c07b75627af0eda7bb4140a9"
   # ccache's own macOS release (a universal binary), for the three builds
   CCACHE_VERSION: 4.14.3
   CCACHE_SHA256: 764dd2a8100ff83e6bbd7b9a1e2016cc401be34bee8a70ea99698186622c34d5
@@ -286,20 +286,22 @@ jobs:
 
       # What the build links against and what the checks compare with: the engine's winemac.so and
       # ntdll.so, its ntdll.dll and import libraries for both arches and its own DXMT (the tree and
-      # the winemetal.so the tree links to). Read, never run.
+      # the winemetal.so the tree links to). Since Mach9 v0.8.0 the import libraries live only in
+      # the -dev tarball and the Wine tree sits inside wine/wine.app/Contents/SharedSupport/wine.
+      # Read, never run.
       - name: Restore Mach9
         id: mach9
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          key: mach9-${{ env.MACH9_VERSION }}-ntdll
+          key: mach9-${{ env.MACH9_VERSION }}-dev-ntdll
           path: toolchains/mach9
       - name: Download Mach9
         if: steps.mach9.outputs.cache-hit != 'true'
         run: |
-          w=wine/lib/wine
+          w=wine/wine.app/Contents/SharedSupport/wine/lib/wine
           .github/gw2/toolchain.zsh fetch \
-            "https://github.com/athei/mach9/releases/download/$MACH9_VERSION/wine-$MACH9_VERSION-macos-arm64.tar.xz" \
-            "$MACH9_SHA256" toolchains/mach9 --strip-components 1 \
+            "https://github.com/athei/mach9/releases/download/$MACH9_VERSION/wine-$MACH9_VERSION-macos-arm64-dev.tar.xz" \
+            "$MACH9_SHA256" toolchains/mach9 --strip-components 5 \
             $w/aarch64-unix/winemac.so $w/aarch64-unix/ntdll.so $w/aarch64-unix/winemetal.so $w/dxgi/dxmt \
             $w/aarch64-windows/libwinecrt0.a $w/aarch64-windows/libntdll.a $w/aarch64-windows/libdbghelp.a \
             $w/i386-windows/libwinecrt0.a $w/i386-windows/libntdll.a $w/i386-windows/libdbghelp.a \
@@ -309,7 +311,7 @@ jobs:
         if: steps.mach9.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          key: mach9-${{ env.MACH9_VERSION }}-ntdll
+          key: mach9-${{ env.MACH9_VERSION }}-dev-ntdll
           path: toolchains/mach9
 
       - name: Restore Wine
@@ -428,11 +430,11 @@ jobs:
           mkdir dist
           mv install/aarch64-windows install/i386-windows install/aarch64-unix dist/
           rmdir install
-          wine=$(strings -a toolchains/mach9/lib/wine/aarch64-unix/ntdll.so | grep -oE 'wine-[0-9]+\.[0-9]+(-[0-9]+-g[0-9a-f]+)?' | sort -u)
+          wine=$(strings -a toolchains/mach9/lib/wine/aarch64-unix/ntdll.so | grep -oE 'wine-[0-9]+\.[0-9]+(-rc[0-9]+)?(-[0-9]+-g[0-9a-f]+)?' | sort -u)
           {
             git -c diff.ignoreSubmodules=all describe --always --dirty
             echo "commit: $COMMIT"
-            echo "engine: Mach9 $MACH9_VERSION (wine-$MACH9_VERSION-macos-arm64.tar.xz, sha256 $MACH9_SHA256), $wine"
+            echo "engine: Mach9 $MACH9_VERSION (wine-$MACH9_VERSION-macos-arm64-dev.tar.xz, sha256 $MACH9_SHA256), $wine"
             echo "toolchain: llvm-mingw $LLVM_MINGW_VERSION, Xcode $XCODE_VERSION (macOS SDK $(xcrun -sdk macosx --show-sdk-version)), LLVM $LLVM_VERSION, macOS $MACOSX_DEPLOYMENT_TARGET, meson $MESON_VERSION"
           } >dist/VERSION
           cp COPYING.LIB LICENSE dist/

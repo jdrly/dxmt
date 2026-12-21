@@ -6,7 +6,8 @@
 #
 # <dist> is the build in the engine's layout (aarch64-windows, i386-windows, aarch64-unix and
 # VERSION, as the arm64 job of .github/workflows/gw2.yml stages it). <engine> is the directory of
-# Mach9's engine that holds lib/wine (the release tarball's wine/). Checked:
+# Mach9's engine that holds lib/wine (extracted from the -dev release tarball's
+# wine/wine.app/Contents/SharedSupport/wine/). Checked:
 #
 # - every DLL has the machine of the engine's DLL of the same name: ARM64X (an ARM64 image with an
 #   ARM64EC view, so a game's x64 process loads its ARM64EC half natively) or i386, and Wine's
