@@ -26,6 +26,7 @@
 #   are the names it looks up at run time: macdrv_functions (the table's layout can't be read off a
 #   file; docs/gw2/README.md says where it was checked) and the two calls for the layer of a window
 #   of another process (#422), without which Steam's GPU process gets no swap chain
+# - winemetal.so names the AIR cache's table with a hash of airconv (#424)
 # - d3d11.dll carries the version that VERSION names
 emulate -L zsh
 setopt err_exit pipe_fail no_unset
@@ -215,6 +216,13 @@ else
       fail "$name: not looked up by winemetal.so, or not exported by the engine's winemac.so"
     fi
   done
+  # cache.c's format string, with the build's hash in it (tools/gw2/airconv_salt.py)
+  table=$(strings -a "$so" | grep -xE 'cache_%llu_[0-9a-f]{16}' || true)
+  if [[ -n $table ]]; then
+    ok "winemetal.so names the AIR cache's table $table"
+  else
+    fail "winemetal.so has no airconv hash for the AIR cache's table"
+  fi
 fi
 
 version=$(head -1 "$dist/VERSION" 2>/dev/null || true)

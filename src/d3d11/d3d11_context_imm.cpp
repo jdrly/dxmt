@@ -760,6 +760,8 @@ public:
       gw2::CommitWhyScope gw2_why(cmd_queue.gw2_commit_why, gw2::CommitWhy::Flush); // gw2 (#4)
       InvalidateCurrentPass(true, gw2::PassClose::Flush);
       Commit();
+    } else if (device->gw2_deferred) { // gw2 (#424): a Flush without work destroys too
+      device->gw2_deferred->destroy();
     }
     if (hEvent) {
       auto shared_event_listener = cmd_queue.GetSharedEventListener();
@@ -889,6 +891,8 @@ public:
     if (gw2_map_.on)      // gw2 (#25; #251: the sequence id MAP's queued.age counts from)
       gw2_map_.publish(ctx_state.cmd_queue.CurrentSeqId());
     gw2_pso_.publish();   // gw2 (#149)
+    if (device->gw2_deferred) // gw2 (#424): last, since a destructor may call into the game
+      device->gw2_deferred->destroy();
   };
 
   HRESULT STDMETHODCALLTYPE Signal(ID3D11Fence *pFence, UINT64 Value) override {

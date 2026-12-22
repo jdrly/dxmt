@@ -16,7 +16,10 @@ Nothing goes the other way: never push, open or comment anything in 3Shain/dxmt.
      conflict (read that diff whole) or one whose upstream change I already ported by hand;
    - a commit already ported by hand (like `0df8610` in #165) adds no second copy: its files show no
      change from that commit in the merge;
-   - `AIRCONV_VERSION` (`src/airconv/airconv_public.h`) is unchanged, or the PR says why not;
+   - `AIRCONV_VERSION` (`src/airconv/airconv_public.h`) is unchanged, or the PR says why not.
+     The AIR cache's table also carries a hash of airconv's sources (`tools/gw2/airconv_salt.py`), so an
+     upstream change there starts a new table by itself. `cache.c` gives that name to files called
+     `shaders_*`, so check it when upstream renames the file (`dxmt_shader_cache.cpp`);
    - `scripts/shader-warm.zsh`'s parity check (GW2 on Mac workspace) and a GW2 session before and
      after, on my Mac.
 4. The PR is merged with a merge commit, not squashed, so upstream's commits stay ancestors and the

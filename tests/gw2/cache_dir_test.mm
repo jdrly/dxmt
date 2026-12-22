@@ -11,11 +11,14 @@
 // - Unset, the base is $(getconf DARWIN_USER_CACHE_DIR), byte for byte.
 // - Empty or relative, it is ignored: the user cache dir again, and no relative directory created.
 // - Longer than the caller's buffer: 0 (the open fails), never a truncated path.
+// - The AIR cache's table carries the airconv hash (#424, "unsalted" here: no Meson, no header), and the
+//   recipes' table doesn't, so an airconv change starts a new AIR table and keeps the recipes.
 // - The PE side's parse (dxmt_gw2_cache_dir.hpp, which logs the choice and shows the base in log
 //   lines) agrees with the unix side for each of those values.
 #import <Foundation/Foundation.h>
 #include <string>
 #include <unistd.h>
+#include "sqlite3.h"
 #define WINEMETAL_API
 #include "winemetal_thunks.h"
 #include "cache_dir.h"
@@ -73,6 +76,22 @@ openCache(const char *rel) {
   return ok;
 }
 
+// The tables of the database at `path`, comma-separated.
+static std::string
+tables(const std::string &path) {
+  std::string names;
+  sqlite3 *db = nullptr;
+  sqlite3_stmt *stmt = nullptr;
+  if (sqlite3_open_v2(path.c_str(), &db, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK &&
+      sqlite3_prepare_v2(db, "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name;", -1, &stmt,
+                         nullptr) == SQLITE_OK)
+    while (sqlite3_step(stmt) == SQLITE_ROW)
+      names += (names.empty() ? "" : ",") + std::string((const char *)sqlite3_column_text(stmt, 0));
+  sqlite3_finalize(stmt);
+  sqlite3_close(db);
+  return names;
+}
+
 static void
 removeTree(const std::string &path) {
   [[NSFileManager defaultManager] removeItemAtPath:@(path.c_str()) error:nil];
@@ -116,6 +135,13 @@ main(void) {
     CHECK(!exists(in_user), "absolute: nothing in the user cache dir (%s)", in_user.c_str());
     CHECK(dxmt::gw2::cacheBaseShown(dxmt::gw2::parseCacheDir(dir.c_str())) == dir + "/",
           "absolute: log lines show %s/", dir.c_str());
+
+    // the tables: the AIR cache's is salted, the recipes' isn't
+    std::string recipes = std::string("dxmt/") + exe + "/recipes_1.db";
+    CHECK(openCache(recipes.c_str()), "the recipes open");
+    std::string air_table = tables(dir + "/" + rel), recipe_table = tables(dir + "/" + recipes);
+    CHECK(air_table == "cache_1_unsalted", "the AIR cache's table is %s", air_table.c_str());
+    CHECK(recipe_table == "cache_1", "the recipes' table is %s", recipe_table.c_str());
 
     // a trailing '/': the same file
     std::string slashed = dir + "//";
