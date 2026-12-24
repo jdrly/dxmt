@@ -1,6 +1,8 @@
 # A push run skips the native tests a green pull request ran on the same tree
 
-Decided 2026-11-16. Status: accepted.
+Decided 2026-11-16. Status: superseded on 2026-12-24 by
+[ADR 0026](0026-one-mac-per-pull-request-and-the-0.1.x-builds-at-night.md). A pull request now runs the
+macOS tests its diff reaches, so a green one no longer shows that every test passed on the tree.
 
 Every push to `gw2-on-mac` ran the Native tests job again, although the pull request it merged had
 run the same tests on the same tree. That job takes 5.5 to 5.7 macOS minutes, a quarter of a push

@@ -78,8 +78,8 @@ GitHub's runner has no Metal 4. Ten tests show something only on a Mac with Meta
 `paired_replay_test`, `presenter_layer_set_test`, `residency_audit_test`, `serialize_test`, and the
 Metal 4 halves of `chunk_submission_test` and `mtl4fx_test`.
 The Mac run is `tests/gw2/run.zsh metal` on such a Mac. It runs those ten and the four Metal
-tests the runner passes too. The pure tests print on a Mac what they print on the runner, so the
-Mac run leaves them out.
+tests the runner passes too. The `pure` and `macos` tests print on my Mac what they print on the
+runner, so the Mac run leaves them out.
 
 A pull request owes the Mac run only when it touches one of these paths:
 
@@ -98,7 +98,7 @@ The present paths are there because of `presenter_layer_set_test`. It compiles t
 shaders from `dxmt_command.metal` and its constants and checks the pixels they write, and it runs
 `DXMT_PRESENT_SKIP_NIL=1` on real Metal, where `dxmt_gw2_present.*` decides the skips. Pure tests
 compile `dxmt_gw2_present.*` too, but only with the switch unset. The two files left out of
-`src/winemetal/` are covered by pure tests the runner runs (`cache_dir_test`,
+`src/winemetal/` are covered by `macos` tests the runner runs (`cache_dir_test`,
 `cache_enumerate_test`, `visibility_slots_test`).
 
 A pull request that owes the run starts with "Needs the Mac run: `tests/gw2/run.zsh metal`" and
@@ -167,8 +167,8 @@ is a place where the next sync can conflict, so most of the rules are about wher
 9. **arm64-clean.** No x86 intrinsics and no inline assembly. The same source builds the ARM64X
    DLLs for the arm64 engine.
 
-The `GW2` workflow prints the fork's footprint in upstream's files for every pull request: the
-files it changes, the lines it adds there, and the upstream lines it rewrites or deletes. A PR
+The `GW2` workflow (Pure tests) prints the fork's footprint in upstream's files for every pull request
+that changes more than docs: the files it changes, the lines it adds there, and the upstream lines it rewrites or deletes. A PR
 that raises the removed lines says why in its description.
 
 The decisions these rules rest on, and the ones a change must stay consistent with:
@@ -200,7 +200,7 @@ The decisions these rules rest on, and the ones a change must stay consistent wi
 - [ADR 0012](../docs/gw2/adr/0012-fork-code-stays-out-of-upstream-files-and-off-their-ends.md):
   fork code stays out of upstream's files, and off the ends upstream appends to.
 - [ADR 0013](../docs/gw2/adr/0013-a-push-run-skips-tests-a-green-pull-request-ran.md): a push
-  run skips the native tests a green pull request ran on the same tree.
+  run skips the native tests a green pull request ran on the same tree. Superseded by ADR 0026.
 - [ADR 0014](../docs/gw2/adr/0014-the-project-rules-that-bind-this-fork.md): the project's
   rules that bind this fork, each pointing to the workspace ADR that holds it.
 - [ADR 0015](../docs/gw2/adr/0015-compile-service-tests-without-the-old-scheduler.md): the
@@ -227,13 +227,15 @@ The decisions these rules rest on, and the ones a change must stay consistent wi
   parts, one class of order each, so a tester's sessions can bisect #353's hang.
 - [ADR 0025](../docs/gw2/adr/0025-metal-4-render-fences-cover-all-render-stages-behind-a-switch.md):
   Metal 4 render fences cover all render stages behind `DXMT_MTL4_RENDER_FENCE_ALL_STAGES`.
+- [ADR 0026](../docs/gw2/adr/0026-one-mac-per-pull-request-and-the-0.1.x-builds-at-night.md): a pull
+  request and a push each take one Mac, the pure tests run on Linux, and the 0.1.x builds run at night.
 
 ## Definition of Done
 
 - [ ] **Clean build.** The `GW2` workflow (`.github/workflows/gw2.yml`) is green on the pull
-      request. It builds x86_64 the way `scripts/build-dxmt.zsh` (GW2 on Mac) does (i386 too, on
-      the push after the merge), without new warnings, builds arm64 for Mach9's engine and runs
-      the native tests. That run is the build gate.
+      request. It builds arm64 for Mach9's engine without new warnings and runs the native tests,
+      the pure ones on Linux and those that need a Mac by the diff. The push after the merge runs
+      every test. 0.1.x's x86_64 and i386 builds run at night. That run is the build gate.
       A local build is only for installing and playing, and the run's artifact can replace it
       ([CI](../docs/gw2/README.md#ci)).
 - [ ] **Logged and switchable.** The change writes a log line when it acts (once, or on each

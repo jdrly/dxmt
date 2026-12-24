@@ -1,4 +1,4 @@
-// gw2-test: pure
+// gw2-test: macos
 // gw2-build: clang -c -x objective-c -std=gnu17 -fno-objc-arc -O1 -DDXMT_NO_PRIVATE_API -Isrc/winemetal -Isrc/winemetal/unix src/winemetal/unix/cache.c -o ${OUT}_cache.o
 // gw2-build: clang++ -x objective-c++ -std=c++20 -fno-objc-arc -O1 -Wall -Wextra -Isrc/winemetal -Isrc/winemetal/unix -Isrc/dxmt tests/gw2/cache_dir_test.mm -x none ${OUT}_cache.o -framework Foundation -lsqlite3 -o $OUT
 //

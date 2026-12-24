@@ -91,6 +91,11 @@ and no pull request step saves one. A rerun of a push finds its commit's key tak
   `util_md5.cpp`) the AArch64 list is a subset of the ARM64EC list. Since a push never reads a cache,
   such an object could only reach a pull request's artifact. The variable covers the whole tree,
   so its native compiles run in depend mode too. Those still hit the objects saved without it.
+- 2026-12-24 (#426, [ADR 0026](0026-one-mac-per-pull-request-and-the-0.1.x-builds-at-night.md)): the native tests compile
+  through ccache too. `Build arm64` runs those that need a Mac after its build, in the same cache, and
+  saves it after them. `Pure tests` has a cache of its own on Linux. x86_64's is saved by the nightly,
+  since a push no longer builds x86_64. The toolchain text now starts with macOS's major version and the
+  runner's architecture. The rule stays: only a run on `gw2-on-mac` saves, and only a pull request reads.
 - Letting pushes read the cache is one edit, dropping the `if:` of "Restore the compiler cache", and
   the save would then skip on an exact hit. It needs an answer to the two stale cases above first,
   such as preprocessor mode for every tree that allows it and a fresh compile of the ARM64X tree.

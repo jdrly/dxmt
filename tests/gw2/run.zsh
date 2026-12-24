@@ -1,17 +1,18 @@
 #!/bin/zsh
 # gw2 (X1, architecture council): the fork's native test runner. Not part of the DLL build. The CI
-# (.github/workflows/gw2.yml) runs pure and metal on a runner without Metal 4, where the Metal 4 tests
-# skip (docs/gw2/README.md, CI). Run it on the Mac from anywhere in the checkout:
+# (.github/workflows/gw2.yml) runs pure on Linux, and macos and metal on a Mac without Metal 4, where
+# the Metal 4 tests skip (docs/gw2/README.md, CI). Run it from anywhere in the checkout:
 #
-#   tests/gw2/run.zsh [pure|metal|display|all] [--scope auto|<area>,...|full]
+#   tests/gw2/run.zsh [pure|macos|metal|display|all]... [--scope auto|<area>,...|full]
 #                     [--base <ref>] [--filter <glob>]... [--list] [--build-only]
 #                     [--meson <build dir>]...
 #
 # A test registers in its own header. Every tests/gw2/*_test.* with these lines is one test:
 #
-#   // gw2-test: pure          (no Metal device needed) or: metal (a Metal device, or a real Mac; the
-#                              Mac run), or: display (a window on a display in a GUI session; only
-#                              by name, never in all)
+#   // gw2-test: pure          (plain C or C++: builds and runs on Linux and on a Mac), or: macos
+#                              (#426: macOS headers or frameworks, but no Metal device), or: metal (a
+#                              Metal device, or a real Mac; the Mac run), or: display (a window on a
+#                              display in a GUI session; only by name, never in all)
 #   // gw2-build: <command>    zsh, run from the checkout's root; several lines run as one script.
 #                              $OUT is the test's output path (a file in the runner's directory; a
 #                              test may write $OUT_<suffix> files too), $T that directory
@@ -20,13 +21,13 @@
 # A failed build, or a nonzero exit, fails the run. Exit 77 is "skipped" (unsupported hardware or
 # OS), and a skipped test is never counted as passed. --build-only builds the selected tests and runs
 # none (the CI's check of the display tests). --list prints the selected tests without building or
-# running. A test without the lines is listed as unregistered. Lines of a test's log that start with
+# running. A test without the lines, or of another kind, is listed as unregistered. Lines of a test's log that start with
 # "RESULT " are printed under its status line.
-# --meson <dir> also runs `meson test -C <dir> --suite gw2` (pure: the gw2 suite minus gw2-metal;
-# metal: gw2-metal), e.g. B1's bridge-native-smoke in <build>/x64.
+# --meson <dir> also runs `meson test -C <dir> --suite gw2` (without metal: the gw2 suite minus
+# gw2-metal; without pure: gw2-metal), e.g. B1's bridge-native-smoke in <build>/x64.
 #
 # Selection (#401):
-#   --scope full               default: run every registered test of the chosen kind
+#   --scope full               default: run every registered test of the chosen kinds
 #   --scope auto               classify changed files (git diff --name-only <base>...HEAD plus
 #                              working-tree edits) via each test's gw2-build sources and transitive
 #                              #include graph; falls back to full for core headers (src/winemetal/*.h,
@@ -61,16 +62,16 @@ setopt pipefail nullglob
 ROOT=${0:A:h:h:h}
 cd "$ROOT" || exit 2
 
-KIND=all
 BUILD_ONLY=0
 LIST_ONLY=0
 BASE_REF=""
 BASE_EXPLICIT=0
-typeset -a MESON SCOPES FILTERS
+typeset -a KINDS MESON SCOPES FILTERS
 
 while (( $# )); do
   case $1 in
-    pure|metal|display|all) KIND=$1 ;;
+    pure|macos|metal|display) KINDS+=($1) ;;
+    all) KINDS+=(pure macos metal) ;;
     --meson)
       (( $# >= 2 )) || { print -u2 "run.zsh: --meson requires an argument"; exit 2; }
       shift; MESON+=("$1")
@@ -106,6 +107,7 @@ while (( $# )); do
   esac
   shift
 done
+(( ${#KINDS} )) || KINDS=(pure macos metal)
 
 # --- Diff-scoped and area-based test selection (#401) ---
 
@@ -382,11 +384,11 @@ for f in tests/gw2/*_test.*; do
   kind=$(sed -n 's|^// gw2-test: *\([a-z]*\).*|\1|p' "$f" | head -1)
   build=$(sed -n 's|^// gw2-build: \{0,1\}||p' "$f")
   run=$(sed -n 's|^// gw2-run: \{0,1\}||p' "$f")
-  if [[ -z $kind || -z $build ]]; then
+  if [[ $kind != (pure|macos|metal|display) || -z $build ]]; then
     unregistered+=("$name")
     continue
   fi
-  [[ $KIND == "$kind" || ( $KIND == all && $kind != display ) ]] || continue
+  (( ${KINDS[(Ie)$kind]} )) || continue
   if (( SCOPE_ACTIVE && ! SCOPE_ALL )) && (( ! $+SCOPED_SET[$name] )); then
     continue
   fi
@@ -721,12 +723,11 @@ for dir in $MESON; do
     print "none  meson test -C $dir: --build-only runs no test"
     continue
   fi
-  case $KIND in
-    pure) args=(--suite gw2 --no-suite gw2-metal) ;;
-    metal) args=(--suite gw2-metal) ;;
-    all) args=(--suite gw2) ;;
-    display) print "none  meson test -C $dir: no display suite"; continue ;;
-  esac
+  if (( ${KINDS[(Ie)pure]} && ${KINDS[(Ie)metal]} )); then args=(--suite gw2)
+  elif (( ${KINDS[(Ie)pure]} )); then args=(--suite gw2 --no-suite gw2-metal)
+  elif (( ${KINDS[(Ie)metal]} )); then args=(--suite gw2-metal)
+  else print "none  meson test -C $dir: no $KINDS suite"; continue
+  fi
   log=$T/meson-${dir:t}.log
   if meson test -C "$dir" $args >"$log" 2>&1; then
     if grep -q '^No suitable tests defined' "$log"; then

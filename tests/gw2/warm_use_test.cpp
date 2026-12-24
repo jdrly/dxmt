@@ -1,4 +1,4 @@
-// gw2-test: pure
+// gw2-test: macos
 // gw2-build: clang -c -O1 src/util/sha1/sha1.c -o ${OUT}_sha1.o
 // gw2-build: clang -c -x objective-c -std=gnu17 -fno-objc-arc -O1 -DDXMT_NO_PRIVATE_API -Isrc/winemetal -Isrc/winemetal/unix src/winemetal/unix/cache.c -o ${OUT}_cache.o
 // gw2-build: clang -c -x objective-c -std=gnu17 -fno-objc-arc -O1 -DDXMT_NO_PRIVATE_API -Isrc/winemetal -Isrc/winemetal/unix tests/gw2/warm_use_db.m -o ${OUT}_db.o

@@ -1,4 +1,4 @@
-// gw2-test: pure
+// gw2-test: macos
 // gw2-build: clang -std=c11 -O2 -Isrc/winemetal/unix tests/gw2/visibility_slots_test.c -o $OUT
 //
 // gw2 (#20): host-side test of the visibility slots behind MetalView_visibility (bridge call 147,
