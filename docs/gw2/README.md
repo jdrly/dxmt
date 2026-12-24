@@ -1177,8 +1177,28 @@ GitHub's runners, so nothing has to build on my Mac. The macOS jobs run on the `
 with Xcode 27.2, the one I build with. The toolchains are cached under their versions,
 so only the first run after a version change builds LLVM (about 25 minutes per architecture).
 
-- **Build x86_64, Build i386**: the build `scripts/build-dxmt.zsh` (GW2 on Mac) makes. Build i386
-  runs for a push only (#347): it builds 0.1.x's i386 DLLs, and 0.2's come from Build arm64. Release,
+A pull request and a push each take one Mac (#426,
+[ADR 0026](adr/0026-one-mac-per-pull-request-and-the-0.1.x-builds-at-night.md)):
+
+| | Pull request | Push | Nightly, or by hand |
+|---|---|---|---|
+| **Changes**, **Lint** | yes | yes | yes |
+| **Pure tests** (Linux) | unless only docs changed | yes | yes |
+| **Build arm64** (Mac) | unless only docs changed; the macOS tests by the diff | every test | every test |
+| its broken-copy check | when the check or a pin changed | yes | yes |
+| **Build x86_64** (Mac) | when its inputs changed | no | yes |
+| **Build i386** (Mac), **Artifact** | no | no | yes |
+| **Publish** | no | yes | no |
+
+- **Changes**: `.github/gw2/changes.py` turns the event and the pull request's file list into those
+  flags. Only docs means every file is Markdown or under `docs/`. The check is `check-mach9.zsh`,
+  its Python scripts (`exclusive-pairs.py`, `patchable-calls.py`, `zero-export.py`) and `gw2.yml`, which holds the pins. The x86_64 inputs are
+  `build-win64.txt`, `build-win32.txt`, `warnings-x86_64.txt` and `ci.yml`. When I can't list the files,
+  everything runs. The nightly (03:23 UTC) runs once per commit: on one that a nightly already passed it
+  starts no other job but Lint. `gh workflow run gw2.yml -R jdrly/dxmt --ref <branch>` runs everything
+  but Publish on any branch, which is how I try a change to the 0.1.x builds before its merge.
+- **Build x86_64, Build i386**: the build `scripts/build-dxmt.zsh` (GW2 on Mac) makes for 0.1.x. 0.2's
+  i386 DLLs come from Build arm64. No job but Artifact waits for these two (#426). Release,
   stripped, NVEXT off, Homebrew's mingw-w64 (GCC 16.2, which the job checks: `MINGW_GCC_VERSION`),
   meson 1.12.1, LLVM 15.0.7 built for macOS 26.0 as airconv needs it. Wine's import libraries,
   `winebuild`, `winemac.so` and `ntdll.so` come from 3Shain's Wine 8.16, as in upstream's CI. My
@@ -1251,37 +1271,41 @@ so only the first run after a version change builds LLVM (about 25 minutes per a
   in an ARM64 one), and the routine ends in winecrt0's `br x16`. The
   i386 tree keeps `__wine_unix_call_dispatcher`. The engine's table has the 10 entries in the order `winemetal_unix.c` declares,
   and its window data the same first four fields (athei/wine `ba2c1c0c41e`,
-  `dlls/winemac.drv/window.c`, which asserts both). No warnings list for this job yet: llvm-mingw's clang
-  warns differently from GCC.
-- **Native tests**: `zsh -n` on the zsh scripts and self-checks of `.github/gw2/warnings.zsh` and
-  `tools/gw2/airconv_salt.py` (#424), then
-  `tests/gw2/run.zsh all`, pure and metal in one call. `.github/gw2/switch-table.py` fails the job when
-  the [switch table](#switches) and the `DXMT_*` names `src/` reads differ, when a declared bool or
-  number default differs from the table's Default column, or when a row's Status doesn't start with
-  one of the five words. The zsh checks run here because macOS has zsh,
-  so they install nothing (#174). The runner's GPU is an Apple Paravirtual device
+  `dlls/winemac.drv/window.c`, which asserts both). A pull request runs the broken-copy part only when it changes the check or a
+  pin (#426). A compiler or linker warning of either tree fails the job unless
+  `.github/gw2/warnings-arm64.txt` lists it (#426), by the rules above. llvm-mingw's clang words some
+  warnings differently from GCC, so the list is this job's own.
+  Then, on the same Mac, the tests that need one. The meson `gw2` suite runs from `build-arm64`:
+  `bridge-native-smoke` on the runner's Metal 3 device, `bridge-manifest` and `airconv-gs-vertex`. A pull
+  request runs `tests/gw2/run.zsh macos metal`, with `--scope auto`, or with `--scope full` when it
+  changes the workflow, its ccache or toolchain scripts, `changes.py` or `run.zsh`. A push and a nightly
+  run `tests/gw2/run.zsh all`, so the pure tests also run built by Apple's clang with libc++ on arm64.
+  These steps run even when a check before them failed, so one run shows everything there is to fix.
+  The runner's GPU is an Apple Paravirtual device
   with Metal 3 and no Metal 4. There, `autorelease_count_test`, `commit_record_metal_test`,
   `presenter_layer_alpha_test` and `shared_event_listener_test` pass. `chunk_submission_test` and `mtl4fx_test` run their Metal 3 half and
   skip, while `mtl4_bridge_test`, `mtl4_queue_test`, `mtl4_specialize_test` and `paired_replay_test` skip
   outright (no Metal 4). A skip shows as `skip`
   with the test's reason. It never counts as a pass. The Metal 4 paths are still tested only on my Mac.
   The display tests (`present_cursor_test`) only build here, with `tests/gw2/run.zsh display --build-only`.
-  A push skips this job when a green pull request run tested the same tree (the `tested` job, #273).
-  The push's parent also has to be an ancestor of that pull request's head (#310). Every job checks out
-  the head, but a pull request's run takes its workflow from GitHub's merge into `gw2-on-mac`, so only
-  then did it run the head's own steps.
-- **ccache** (#305, [ADR 0016](adr/0016-ccache-for-pull-request-builds.md)): the three builds compile
+- **Pure tests** (#426): `zsh -n` on the zsh scripts, the self-check of `.github/gw2/warnings.zsh`, the
+  footprint of my fork in upstream's files (#318), then `tests/gw2/run.zsh pure` on `ubuntu-24.04`, with
+  its clang 18 and GCC 14's libstdc++. It installs zsh and ccache from Ubuntu's mirror.
+- **ccache** (#305, [ADR 0016](adr/0016-ccache-for-pull-request-builds.md)): the builds and the native tests compile
   through ccache 4.14.3, ccache's own macOS release pinned by sha256, set up by `.github/gw2/ccache.zsh`.
   The cross files name their compilers, so a directory of links named like them, ahead of `PATH` in the
   `Build` step, puts ccache in front. meson adds it to Apple's `cc` and `c++` by itself, since it finds
-  ccache on `PATH`. There is one cache per job, toolchain and commit (#346). Every push to
-  `gw2-on-mac` saves one, `Build i386`'s excepted, and only a pull request reads one, the newest of its
-  job and toolchain. The toolchain text (Xcode and its clang, the macOS floor, the llvm-mingw pin,
+  ccache on `PATH`, and `run.zsh` finds it there too (#426), so `Build arm64`'s cache holds the macOS
+  tests' objects as well. There is one cache per job, toolchain and commit (#346). Every push to
+  `gw2-on-mac` saves `Build arm64`'s and `Pure tests`', the nightly saves `Build x86_64`'s, nothing saves
+  `Build i386`'s, and only a pull request reads one, the newest of its
+  job and toolchain. The toolchain text (macOS's major version, Xcode and its clang, the macOS floor, the llvm-mingw pin,
   each cross compiler's resolved path and version line, not the runner image's version) is in the
   cache key and, as `CCACHE_COMPILERCHECK`, in every object's hash.
   ccache's own check looks at the file it runs, which is a wrapper for llvm-mingw, a link for Homebrew's
   GCC and a shim for Apple's clang, so it wouldn't see a compiler change. llvm-mingw's path holds no
-  version, so its pin is in every job's text, and a new pin starts new caches for all three. A push
+  version, so its pin is in every Mac job's text, and a new pin starts new caches for all three. `Pure tests` has a
+  key of its own, a hash of `clang -v`, and Ubuntu's ccache. A push
   never reads a cache: it compiles through an empty ccache and saves it, so a published archive is
   always its commit's own compile. A hit trusts headers recorded at an earlier compile, and ADR 0016
   says where that can go stale. Each build job prints ccache's statistics for its own run and the
@@ -1299,25 +1323,28 @@ so only the first run after a version change builds LLVM (about 25 minutes per a
   exports `CCACHE_DEPEND=1` for that shell (which also covers any x86 tree built in the same shell;
   pass `build-win64.txt` explicitly to omit it).
 - **Lint**: actionlint on the workflow (`.github/actionlint.yaml` names the `xcode-27` label it doesn't
-  know yet).
-- **Artifact** `dxmt-<commit>`: the build as `build-dxmt.zsh` stages it (`x86_64-windows`,
-  `i386-windows`, `x86_64-unix`, `VERSION`, the licenses), kept 7 days. A pull request's has no
-  `i386-windows` (#347). On a pull request the commit is the branch's head, not GitHub's merge
-  commit, so `VERSION` and the startup line name it. To play it, unzip it into a directory, then
+  know yet), and the self-tests of `changes.py`, `tools/gw2/upstream-bridge-calls.py` and
+  `tools/gw2/airconv_salt.py` (#424). `.github/gw2/switch-table.py` fails it when
+  the [switch table](#switches) and the `DXMT_*` names `src/` reads differ, when a declared bool or
+  number default differs from the table's Default column, or when a row's Status doesn't start with
+  one of the five words. It runs for a docs-only pull request too, since that can change the table.
+- **Artifact** `dxmt-<commit>`: the 0.1.x build as `build-dxmt.zsh` stages it (`x86_64-windows`,
+  `i386-windows`, `x86_64-unix`, `VERSION`, the licenses), kept 7 days. Only a nightly or a run by hand
+  makes it (#426). To play it, unzip it into a directory, then
   run `scripts/dxmt-use.zsh save <name> <dir>` and `scripts/dxmt-use.zsh <name>`.
 - **Artifact** `dxmt-arm64-<commit>` (#182, #215): the arm64 build in the layout of the engine's
   `lib/wine/dxgi/dxmt` (`aarch64-windows`, `i386-windows`, `aarch64-unix`), the licenses and `VERSION`:
   its first line is the `git describe` that `d3d11.dll` carries, then `commit:`, `engine:` (the tarball,
-  its SHA-256 and the Wine version its `ntdll.so` carries) and `toolchain:`. Kept 7 days. In the engine
+  its SHA-256 and the Wine version its `ntdll.so` carries) and `toolchain:`. Kept 7 days. A pull request
+  has it too, to play before the merge. Its commit is the branch's head, not GitHub's merge
+  commit, so `VERSION` and the startup line name it. In the engine
   the tree's `aarch64-unix/winemetal.so` is a link to `lib/wine/aarch64-unix/winemetal.so`, which serves
   the i386 DLLs too.
-- **Publish** (#194, #416) waits for **Build arm64**, **Lint** and **Native tests** to pass.
-  On a push, **Native tests** may be skipped only when **Tested tree** confirms that a green
-  pull request run tested the same tree. Publish runs independently of **Build x86_64**,
-  **Build i386** and **Artifact**. It packs `dxmt-arm64-<commit>` into
+- **Publish** (#194, #416) runs only on a push (#426), after **Build arm64**, **Lint** and
+  **Pure tests** passed. It packs `dxmt-arm64-<commit>` into
   `dxmt-arm64-<commit>.tar.xz` (the same files at the archive's root, owner 0, directories and `.so`
   755, the rest 644), checks that it unpacks to the artifact's files sha256 for sha256, and prints the
-  list and the archive's sha256. For a push to `gw2-on-mac` it adds the archive to the pre-release
+  list and the archive's sha256. Then it adds the archive to the pre-release
   `arm64-builds` of my fork, so a build stays downloadable past the artifact's 7 days, without a
   token:
   `https://github.com/jdrly/dxmt/releases/download/arm64-builds/dxmt-arm64-<sha>.tar.xz`, with the
@@ -1347,6 +1374,9 @@ items here need.
   above it, which names both versions. They move when llvm-mingw's static libraries or Mach9's
   winecrt0 do. I take the new counts from the first run's printed numbers and say in the pull
   request why they moved.
+- `.github/gw2/warnings-arm64.txt`. Two of its lines are the linker's, and they name the macOS that
+  the engine's `ntdll.so` and `winemac.so` were built for (27.0 in Mach9 0.8.1). llvm-mingw's clang can
+  bring new ones.
 - The link-order comment at the top of `src/winemetal/meson.build`. It names Wine 11.21, whose
   winebuild generates the CHPE metadata that decided the order. If the new Wine's winebuild or
   winecrt0 changed there, the link may fail on a symbol defined twice again.
@@ -1369,7 +1399,7 @@ items here need.
 
 Two things need no edit. The footprint step reads `origin/main`, upstream's mirror, so Mach9 doesn't
 touch it. ccache's key holds the llvm-mingw pin and each cross compiler's resolved path and version
-line, read on the runner: a new llvm-mingw pin starts new caches for all three builds, and a new
+line, read on the runner: a new llvm-mingw pin starts new caches for all three Mac builds, and a new
 Homebrew GCC for the two GCC builds, by themselves. The Mach9 version isn't in the key.
 
 I keep the shared deployment target at macOS 26.0. `check-mach9.zsh` requires my
@@ -1391,9 +1421,9 @@ open buffers, concurrent CPU waiters, drain, slow success and switch-off reuse. 
 I run `tests/gw2/run.zsh metal`, then `DXMT_MTL4_DEVICE_LOSS=1 tests/gw2/run.zsh metal --filter chunk_submission_test --filter presenter_layer_set_test`
 to exercise the new waits and present callback on both architectures.
 
-`tests/gw2/run.zsh [pure|metal|display|all] [--scope auto|<area>,...|full] [--base <ref>]`
+`tests/gw2/run.zsh [pure|macos|metal|display|all]... [--scope auto|<area>,...|full] [--base <ref>]`
 `(also [--filter <glob>]... [--list] [--build-only] [--meson <build dir>])` (X1, #401) builds and
-runs registered tests under `tests/gw2/`, on the Mac, with no Wine and no game. The CI runs it too
+runs registered tests under `tests/gw2/`, with no Wine and no game: the pure ones on a Mac or on Linux, the others on a Mac. The CI runs it too
 ([CI](#ci)). `--scope auto` classifies `git diff --name-only <base>...HEAD` (default base
 `origin/gw2-on-mac`) plus working-tree edits via each test's `gw2-build` sources and transitive
 `#include` graph, falling back to `full` for core headers (`src/winemetal/*.h`, `include/*`),
@@ -1403,7 +1433,7 @@ building. When `ccache` is on `PATH` (unless `GW2_TEST_NO_CCACHE=1` or `CCACHE_D
 `run.zsh` wraps the compilers through `$T/ccache-bin` using the shared host cache at
 `${GW2_ON_MAC_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/gw2-on-mac}/ccache`, splits compile-and-link
 test commands into per-source `ccache -c` calls plus a link step (with `dsymutil` for `-g` on
-macOS), and prints a `ccache:` hit/miss summary line after the build phase. A test registers in its header: `// gw2-test: pure` (no Metal device), `metal` (a Metal
+macOS), and prints a `ccache:` hit/miss summary line after the build phase. A test registers in its header: `// gw2-test: pure` (plain C or C++, which has to build and pass on Linux too), `macos` (#426: macOS headers or frameworks, but no Metal device), `metal` (a Metal
 device; `run.zsh metal` is the Mac run in
 [CONTRIBUTING](../../.github/CONTRIBUTING.md#the-mac-run)), or `display` (a full-screen window in a GUI session; run only by name, never by `all`). `--build-only`
 builds the selected tests and runs none. Then come one or more `// gw2-build:` lines (zsh, from the
@@ -1556,7 +1586,7 @@ phase's wall time, the builds by class (both functions new, one seen, …) and a
 wall=` line. Its header has the build line and where Metal keeps the tool's own cache, which has to
 be deleted before each cold run. It started as the perf review's one-thread `stagecache` (2026-11-10).
 
-`cache_dir_test.mm` (pure, #134) checks `DXMT_CACHE_DIR` through the bridge's unix side: absolute, a
+`cache_dir_test.mm` (macos, #134) checks `DXMT_CACHE_DIR` through the bridge's unix side: absolute, a
 cache open (`CacheWriter`, `CacheReader`) creates `<dir>/dxmt/<exe>/<file>` and nothing in the user cache
 dir, a trailing `/` changes nothing; unset, the base is `$(getconf DARWIN_USER_CACHE_DIR)`; empty or
 relative, it is ignored (no directory created relative to the working directory); longer than the

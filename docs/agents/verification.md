@@ -27,13 +27,17 @@ Keep the feedback loop short while holding the fork's quality bar.
     edits against `origin/gw2-on-mac` via each test's `gw2-build` sources and transitive `#include`
     graph, falling back to `full` for core headers such as `src/winemetal/*.h` and `include/*`,
     `run.zsh`, `tests/gw2/shim/`, or unmatched paths).
-  - `tests/gw2/run.zsh pure --scope auto` on Linux or when only pure tests apply.
+  - `tests/gw2/run.zsh pure --scope auto` on Linux or when only pure tests apply. A `pure` test has to
+    build and pass on Linux with clang (#426); one that needs a macOS header or framework but no Metal
+    device is `macos`.
   - `tests/gw2/run.zsh --scope <area>[,<area>...]` (`bridge`, `cache`, `visibility`, `mtl4`,
     `residency`, `present`, `stats`, `compile`, `submission`, `deps`, `context`, `switches`, `util`).
   - `tests/gw2/run.zsh --filter <glob>` (repeatable) to run specific test names, or `--list` to
     preview selection without building.
 - Run `tests/gw2/run.zsh all` (or `--scope full`) when verifying a final change that touches shared
-  headers or the runner, and let `GW2` CI run the full suite on the PR.
+  headers or the runner. On the PR, `GW2` CI runs every pure test on Linux and the `macos` and `metal`
+  tests with `--scope auto`. The push after the merge runs the full suite on a Mac
+  ([CI](../gw2/README.md#ci)).
 
 ## Lean verification discipline
 
