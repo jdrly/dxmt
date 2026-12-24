@@ -1,6 +1,6 @@
 #!/bin/zsh
-# gw2 (#305, #401): ccache for the three builds of my CI (.github/workflows/gw2.yml) and for local
-# meson/ninja builds, so a pull request or local rebuild compiles only what changed.
+# gw2 (#305, #401): ccache for the builds of my CI (.github/workflows/gw2.yml), for the native
+# tests its Mac runs (#426, tests/gw2/run.zsh finds it on PATH) and for local meson/ninja builds, so a pull request or local rebuild compiles only what changed.
 #
 #   ccache.zsh setup <name> <cross file>...
 #       CI mode: requires the pinned $PWD/toolchains/ccache/ccache binary; puts ccache in front of
@@ -25,7 +25,8 @@
 #       A Build step with two trees gives each its own log, named <$CCACHE_STATSLOG without
 #       .log>-<tree>.log (#307), and each log is printed under its name
 #
-# A cache is valid for one toolchain: Xcode and its clang, the macOS floor, the llvm-mingw pin and
+# A cache is valid for one toolchain: macOS's major version and the runner's architecture (#426),
+# Xcode with its SDK and clang, the macOS floor, the llvm-mingw pin and
 # the cross compilers, each by its resolved path and version line. The runner image's version isn't
 # in it (#346): a new image with the same compilers keeps the cache. That text is
 # in the cache's key and, as CCACHE_COMPILERCHECK, in every object's hash. ccache's own check is the
@@ -69,6 +70,7 @@ setup() {
   done
   "$ccache" --version | head -1
   {
+    print -r -- "macOS ${$(sw_vers -productVersion)%%.*} $(uname -m)"
     xcodebuild -version | tr '\n' ' '
     print
     print -r -- "cc: $(/usr/bin/cc --version | head -1)"
