@@ -1,4 +1,4 @@
-// gw2-test: pure
+// gw2-test: macos
 // gw2-build: clang -x objective-c -std=gnu17 -fno-objc-arc -O1 -DDXMT_NO_PRIVATE_API -Isrc/winemetal -Isrc/winemetal/unix src/winemetal/unix/cache.c tests/gw2/cache_enumerate_test.m -framework Foundation -lsqlite3 -o $OUT
 //
 // gw2 (W2/W3): native test of bridge call 193, CacheEnumerate (src/winemetal/unix/cache.c), through its
